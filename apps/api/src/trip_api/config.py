@@ -87,6 +87,9 @@ class Settings(BaseSettings):
     strava_webhook_subscription_id: int | None = Field(default=None, ge=1)
     strava_api_base_url: str = "https://www.strava.com"
 
+    visual_crossing_api_key: str = ""
+    weather_sync_budget_s: float = Field(default=20.0, ge=0.0)
+
     google_auth_client_id: str = ""
     google_auth_client_secret: str = ""
     google_auth_redirect_uri: str = "http://localhost:5173/auth/google/callback"
@@ -155,6 +158,8 @@ class Settings(BaseSettings):
     rate_limit_render_window_s: int = 60
     rate_limit_voucher_redeem_max: int = 10
     rate_limit_voucher_redeem_window_s: int = 900
+    rate_limit_weather_sync_max: int = 10
+    rate_limit_weather_sync_window_s: int = 3600
 
     @field_validator("marked_trails_base_url")
     @classmethod

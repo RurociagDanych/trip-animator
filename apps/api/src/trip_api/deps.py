@@ -15,6 +15,7 @@ from trip_object_store import ObjectStore
 from trip_api.config import Settings
 from trip_api.db import SessionRecord, User
 from trip_api.security import hash_session_token, verify_csrf_token
+from trip_api.weather_provider import WeatherProvider, build_weather_provider
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,11 @@ def get_client_ip(request: Request) -> str:
     if request.client and request.client.host:
         return request.client.host
     return "unknown"
+
+
+def get_weather_provider(request: Request) -> WeatherProvider | None:
+    """Return the configured weather provider, or None when no API key is set."""
+    return build_weather_provider(cast(Settings, request.app.state.settings))
 
 
 AppSettings = Annotated[Settings, Depends(get_settings_dep)]

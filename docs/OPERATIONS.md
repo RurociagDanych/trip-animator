@@ -10,6 +10,7 @@ Sections:
 - Local development setup
 - Strava OAuth2 setup
 - Docker Compose deployment
+- Weather Sync
 - Quotas, scaling, and VPS backups
 - Marked Trails build in Airflow (under Apache Airflow 3 Orchestration)
 
@@ -224,6 +225,19 @@ In Docker Compose, the `ingest` service runs periodic retention reaping every ho
 ```bash
 docker compose -f infra/compose.yaml exec -T api python -m trip_api.cli reap
 ```
+
+## Weather Sync
+
+Weather Sync fills a shared hourly weather cache for a project's stages from the Visual Crossing Timeline API. The ingest worker (`process-ingest-jobs --loop`) runs it, in the same loop as Strava ingest.
+
+- **Key**: set `VISUAL_CROSSING_API_KEY` for the API and the ingest worker. An empty key disables the feature: the start endpoint answers 409 and `GET /weather-sync` reports `weather_available: false`. The key is sent in the request query string, so it is redacted from httpx log records and never appears in errors, audit events or API responses.
+- **Cost**: one request bills one record, one per cache cell and hour. Cells are 0.05 degrees and are shared by all users, so a cell and hour that is already cached is never fetched again. Stages longer than 336 hours and stages without timestamps or GPS are skipped.
+- **Free quota**: the free plan has a daily record limit set by Visual Crossing; see your account page for the current value. Visual Crossing answers every exhausted limit with HTTP 429, and only that status makes a sync fail with `quota_exhausted`. A new sync after the limit resets fetches only the missing hours from the cache.
+- **Error codes**: `quota_exhausted` means HTTP 429 from the provider. `provider_error` means any other provider failure (other 4xx or 5xx status, network error, response without current conditions), a missing key at run time, or a sync that used up its attempts.
+- **Time budget**: one loop iteration spends at most `WEATHER_SYNC_BUDGET_S` seconds (default 20) on weather work. A longer sync is put back in the queue and resumes at the next poll from the cache, so Strava ingest is not blocked. A single provider request can overrun the budget by up to its 10 second timeout, and reading one stage's Silver file for its plan has no timeout.
+- **Attempts and leases**: a running sync holds a 180 second lease that each stored result renews. If the worker dies, the sync is claimed again after the lease expires. A claim that ends in a yield is refunded; claims lost to a crash or an unexpected error count, and once three claims have used up their attempts the next claim ends the sync with `provider_error`. Every write of a claimed sync carries a claim token, so a worker that lost its lease stops without touching the job.
+- **Stored plan**: the sync stores each stage's hourly cells with a fingerprint of the Silver object key, ETL version and trims. `GET /weather` reads only these rows and the cache, never Silver. A stage whose fingerprint changed (for example after a trim edit) is reported as `needs_sync` until the next sync.
+- **Not covered**: the cache and finished sync jobs are never pruned.
 
 ## Quotas, scaling, and VPS backups
 
