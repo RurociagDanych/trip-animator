@@ -32,9 +32,9 @@ which makes it commercial use under weather provider terms.
 - Weather is served through one provider interface. The provider is the Visual Crossing
   Timeline API: commercial use is allowed on all plans, one request returns one hour at an
   exact point for one billed record, and it returns a condition icon directly.
-- Attribution ("Weather Data Provided by Visual Crossing", with a link) is shown on the credits
-  and share pages and as a small caption next to the weather metrics in the film, as the
-  provider's terms require on plans below Corporate.
+- Attribution ("Weather Data Provided by Visual Crossing", with a link) is shown in the
+  editor and on the share page, and a small caption sits next to the weather metrics in the
+  film, as the provider's terms require on plans below Corporate.
 
 ## Considered options
 
