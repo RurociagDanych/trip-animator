@@ -48,6 +48,7 @@ import {
 } from "../../lib/geo/format";
 import {
   clampFitTrackPadding,
+  firstDrawnStatisticsPanelIndex,
   projectLngLatToScreen,
   solveStageLayout,
   type MeasuredHudSize,
@@ -1191,6 +1192,8 @@ export function TripStageCanvas({
     viewportSize.height,
   ]);
 
+  const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
+
   const layout = useMemo(
     () =>
       solveStageLayout({
@@ -2233,6 +2236,7 @@ export function TripStageCanvas({
         <StatisticsHud
           key={index}
           config={panel}
+          showActivityChip={index === chipPanelIndex}
           units={spec.units}
           state={evaluated}
           compact={renderMode === "interactive"}

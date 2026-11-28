@@ -8,6 +8,7 @@ import {
 } from "../lib/api/types";
 import {
   projectLngLatToScreen,
+  estimateStatisticsHudSize,
   rectsIntersect,
   solveStageLayout,
 } from "../lib/geo/layout";
@@ -441,6 +442,22 @@ describe("Layout solver with two statistics panels", () => {
     }
   });
 
+  it("reserves activity chip space only for the first enabled panel", () => {
+    const spec = twoPanelSpec("top", "bottom");
+    const [firstConfig, secondConfig] = spec.statistics_panels;
+    const withChip = estimateStatisticsHudSize(firstConfig!, false, true);
+    const withoutChip = estimateStatisticsHudSize(secondConfig!, false, false, 1920, null, 1080);
+    expect(withChip.width).toBeGreaterThan(withoutChip.width);
+
+    const layout = solve(spec);
+    expect(layout.huds[0]!.rect.width).toBe(withChip.width);
+    expect(layout.huds[1]!.rect.width).toBe(withoutChip.width);
+
+    spec.statistics_panels[0]!.enabled = false;
+    const afterDisable = solve(spec);
+    expect(afterDisable.huds[1]!.rect.width).toBe(withChip.width);
+  });
+
   it("never overlaps panels and the elevation overlay across viewports and positions", () => {
     fc.assert(
       fc.property(
@@ -469,6 +486,72 @@ describe("Layout solver with two statistics panels", () => {
         },
       ),
       { numRuns: 60 },
+    );
+  });
+
+  const EXPORT_SIZES: [number, number][] = [
+    [1920, 1080],
+    [1280, 720],
+    [1080, 1080],
+    [1080, 1920],
+    [720, 1280],
+  ];
+
+  it("keeps cards and legend clear of both panels at the export sizes", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...EXPORT_SIZES),
+        fc.constantFrom<[PanelPosition, PanelPosition]>(
+          ["top", "bottom"],
+          ["bottom", "top"],
+          ["top", "left"],
+          ["top", "right"],
+          ["bottom", "left"],
+          ["bottom", "right"],
+          ["left", "right"],
+        ),
+        fc.constantFrom("fit-track" as const, "follow-marker" as const),
+        fc.constantFrom("corner" as const, "polaroid" as const, "cinematic" as const),
+        fc.boolean(),
+        fc.boolean(),
+        fc.double({ min: 0.05, max: 0.95, noNaN: true }),
+        ([viewportW, viewportH], [first, second], cameraMode, cardStyle, elev, compact, progress) => {
+          const spec = twoPanelSpec(first, second);
+          spec.camera_mode = cameraMode;
+          spec.photo_card_style = cardStyle;
+          spec.elevation_chart_overlay = elev;
+          spec.color_by = "grade";
+          const evaluated = evaluateTimeline([stage], spec, progress);
+          const layout = solveStageLayout({
+            stages: [stage],
+            spec,
+            evaluated,
+            viewportW,
+            viewportH,
+            compact,
+            isPreview: false,
+            hasActivePhoto: true,
+            hasActiveChapterCard: true,
+            followCamera:
+              cameraMode === "follow-marker"
+                ? { center: evaluated.markerPosition, zoom: 9.5, pitch: 0, bearing: 0 }
+                : undefined,
+          });
+          const panelRects = layout.huds.map((hud) => hud!.rect);
+          const elevationRect = layout.elevation?.rect;
+          for (const card of [
+            layout.photoCard!.rect,
+            layout.chapterCard!.rect,
+            layout.colorLegend!.rect,
+          ]) {
+            for (const panelRect of panelRects) {
+              expect(rectsIntersect(card, panelRect)).toBe(false);
+            }
+            if (elevationRect) expect(rectsIntersect(card, elevationRect)).toBe(false);
+          }
+        },
+      ),
+      { numRuns: 400 },
     );
   });
 });

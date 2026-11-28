@@ -28,6 +28,7 @@ export interface StatisticsHudProps {
   units: UnitsMode;
   state: EvaluatedTimelineState;
   compact?: boolean;
+  showActivityChip?: boolean;
   layoutPlacement?: StatisticsHudLayoutPlacement | null;
   onMeasuredUnscaledSize?: (size: MeasuredHudSize) => void;
 }
@@ -92,6 +93,7 @@ export function StatisticsHud({
   units,
   state,
   compact = false,
+  showActivityChip = true,
   layoutPlacement = null,
   onMeasuredUnscaledSize,
 }: StatisticsHudProps) {
@@ -189,7 +191,7 @@ export function StatisticsHud({
             : "flex flex-col gap-2.5 px-3.5 py-3 min-w-[132px]"
         }
       >
-        {activeActivity && state.activeStage ? (
+        {showActivityChip && activeActivity && state.activeStage ? (
           <div
             data-testid="hud-activity-chip"
             className="inline-flex items-center gap-1.5 self-start rounded-full border border-white/20 bg-black/25 px-2.5 py-1 leading-none"
