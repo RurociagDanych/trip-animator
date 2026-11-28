@@ -438,6 +438,7 @@ def run_ingest_worker_loop(
                             store,
                             weather,
                             should_stop=shutdown_event.is_set,
+                            budget_s=cfg.weather_sync_budget_s,
                         )
                 except Exception as exc:
                     logger.warning("Weather sync processing failed: %s", type(exc).__name__)

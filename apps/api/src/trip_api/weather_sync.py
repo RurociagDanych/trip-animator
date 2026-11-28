@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from bisect import bisect_left
 from collections.abc import Callable, Sequence
@@ -24,6 +25,7 @@ from trip_api.weather_provider import (
     WeatherProvider,
     WeatherProviderError,
     WeatherQuotaError,
+    WeatherRecord,
 )
 
 logger = logging.getLogger(__name__)
@@ -33,6 +35,7 @@ _CELLS_PER_DEGREE = 20
 _HOUR = timedelta(hours=1)
 
 WEATHER_LEASE_SECONDS = 180
+DEFAULT_BUDGET_S = 20.0
 DEFAULT_MAX_ATTEMPTS = 3
 ACTIVE_STATUSES = ("queued", "running")
 
@@ -187,9 +190,17 @@ def _finish(job: WeatherSyncJob, status: str, error_code: str | None, now: datet
     job.finished_at = now
 
 
+@dataclass(frozen=True, slots=True)
+class _Claim:
+    """A job id with the token that proves this worker still owns its lease."""
+
+    job_id: uuid.UUID
+    token: uuid.UUID
+
+
 def _claim(
     db: Session, *, batch_size: int, max_attempts: int, now: datetime
-) -> tuple[list[uuid.UUID], int]:
+) -> tuple[list[_Claim], int]:
     """Lease queued or lease-expired jobs and commit, so no row lock outlives this call."""
     stmt = (
         select(WeatherSyncJob)
@@ -199,51 +210,84 @@ def _claim(
     )
     if db.get_bind().dialect.name == "postgresql":
         stmt = stmt.with_for_update(skip_locked=True)
-    claimed: list[uuid.UUID] = []
+    claimed: list[_Claim] = []
     exhausted = 0
     for job in db.scalars(stmt).all():
         if job.attempt_count >= max_attempts:
             _finish(job, "failed", "provider_error", now)
+            job.claim_token = None
             exhausted += 1
             continue
         job.status = "running"
         job.attempt_count += 1
+        job.claim_token = uuid.uuid4()
         job.lease_expires_at = now + timedelta(seconds=WEATHER_LEASE_SECONDS)
         job.started_at = job.started_at or now
-        claimed.append(job.id)
+        claimed.append(_Claim(job.id, job.claim_token))
     db.commit()
     return claimed, exhausted
 
 
-def _load_job(db: Session, job_id: uuid.UUID) -> WeatherSyncJob | None:
-    return db.scalar(
+def _load_job(db: Session, claim: _Claim) -> WeatherSyncJob | None:
+    """Return the job only while this worker's claim token still owns it.
+
+    On PostgreSQL the row stays locked until the caller commits. Callers write and
+    commit at once, so no lock spans provider or object-store I/O.
+    """
+    stmt = (
         select(WeatherSyncJob)
-        .where(WeatherSyncJob.id == job_id)
+        .where(
+            WeatherSyncJob.id == claim.job_id,
+            WeatherSyncJob.status == "running",
+            WeatherSyncJob.claim_token == claim.token,
+        )
         .execution_options(populate_existing=True)
     )
+    if db.get_bind().dialect.name == "postgresql":
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
+
+
+def _lost(db: Session) -> str:
+    db.rollback()
+    return "lost"
+
+
+def _yield_job(db: Session, claim: _Claim) -> str:
+    """Return a running job to the queue; the claim it used is refunded."""
+    job = _load_job(db, claim)
+    if job is None:
+        return _lost(db)
+    job.status = "queued"
+    job.lease_expires_at = None
+    job.claim_token = None
+    job.attempt_count = max(0, job.attempt_count - 1)
+    db.commit()
+    return "requeued"
 
 
 def _run_job(
     db: Session,
     store: ObjectStore,
     provider: WeatherProvider | None,
-    job_id: uuid.UUID,
+    claim: _Claim,
     *,
     should_stop: Callable[[], bool],
+    budget_spent: Callable[[], bool],
 ) -> str:
-    """Run one claimed job; returns succeeded, failed, requeued or gone.
+    """Run one claimed job; returns succeeded, failed, requeued, lost or gone.
 
     Every database transaction is committed before the next provider call, so no row
-    lock or open transaction spans network I/O.
+    lock or open transaction spans network I/O. The job yields (requeued, attempt
+    refunded) on a stop request or once the time budget is spent after some progress.
     """
-    job = _load_job(db, job_id)
+    job = db.get(WeatherSyncJob, claim.job_id)
     if job is None:
         return "gone"
     project_id = job.project_id
+    db.rollback()
     if provider is None:
-        _finish(job, "failed", "provider_error", datetime.now(UTC))
-        db.commit()
-        return "failed"
+        return _fail(db, claim, "provider_error")
 
     stages = get_project_stages(db, project_id)
     db.commit()
@@ -276,82 +320,99 @@ def _run_job(
     def done_count() -> int:
         return sum(1 for missing in remaining.values() if not missing)
 
-    job = _load_job(db, job_id)
+    job = _load_job(db, claim)
     if job is None:
-        return "gone"
+        return _lost(db)
     job.stages_total = len(plans)
     job.stages_done = done_count()
     job.skipped_stage_ids = skipped
     job.lease_expires_at = datetime.now(UTC) + timedelta(seconds=WEATHER_LEASE_SECONDS)
     db.commit()
 
+    fetched = 0
     for sample in queue:
-        if should_stop():
-            job = _load_job(db, job_id)
-            if job is None:
-                return "gone"
-            job.status = "queued"
-            job.lease_expires_at = None
-            db.commit()
-            return "requeued"
+        if should_stop() or (fetched > 0 and budget_spent()):
+            return _yield_job(db, claim)
         try:
             record = provider.fetch_hour(sample.lat_cell, sample.lon_cell, sample.hour)
         except WeatherQuotaError:
-            return _fail(db, job_id, "quota_exhausted")
+            return _fail(db, claim, "quota_exhausted")
         except WeatherProviderError:
-            return _fail(db, job_id, "provider_error")
+            return _fail(db, claim, "provider_error")
+        fetched += 1
 
         key = _key(sample)
         for stage_id in owners[key]:
             remaining[stage_id].discard(key)
         now = datetime.now(UTC)
-        row = WeatherCache(
-            lat_cell=sample.lat_cell,
-            lon_cell=sample.lon_cell,
-            hour_utc=sample.hour,
-            temperature_c=record.temperature_c,
-            wind_speed_kmh=record.wind_speed_kmh,
-            wind_direction_deg=record.wind_direction_deg,
-            precipitation_mm=record.precipitation_mm,
-            condition=record.condition,
-            icon=record.icon,
-            provider=provider.name,
-            fetched_at=now,
-        )
-        if db.get(WeatherCache, (sample.lat_cell, sample.lon_cell, sample.hour)) is None:
-            db.add(row)
-        job = _load_job(db, job_id)
+        job = _load_job(db, claim)
         if job is None:
             db.rollback()
-            return "gone"
+            _store_unowned_record(db, sample, record, provider.name, now)
+            return "lost"
         job.stages_done = done_count()
         job.lease_expires_at = now + timedelta(seconds=WEATHER_LEASE_SECONDS)
+        if db.get(WeatherCache, (sample.lat_cell, sample.lon_cell, sample.hour)) is None:
+            db.add(_cache_row(sample, record, provider.name, now))
         try:
             db.commit()
         except IntegrityError:
             # Another sync stored the same hour first; its row is equivalent, keep progress.
             db.rollback()
-            job = _load_job(db, job_id)
+            job = _load_job(db, claim)
             if job is None:
-                return "gone"
+                return _lost(db)
             job.stages_done = done_count()
             job.lease_expires_at = now + timedelta(seconds=WEATHER_LEASE_SECONDS)
             db.commit()
 
-    job = _load_job(db, job_id)
+    job = _load_job(db, claim)
     if job is None:
-        return "gone"
+        return _lost(db)
     job.stages_done = job.stages_total
     _finish(job, "succeeded", None, datetime.now(UTC))
+    job.claim_token = None
     db.commit()
     return "succeeded"
 
 
-def _fail(db: Session, job_id: uuid.UUID, error_code: str) -> str:
-    job = _load_job(db, job_id)
+def _cache_row(
+    sample: HourSample, record: WeatherRecord, provider_name: str, now: datetime
+) -> WeatherCache:
+    return WeatherCache(
+        lat_cell=sample.lat_cell,
+        lon_cell=sample.lon_cell,
+        hour_utc=sample.hour,
+        temperature_c=record.temperature_c,
+        wind_speed_kmh=record.wind_speed_kmh,
+        wind_direction_deg=record.wind_direction_deg,
+        precipitation_mm=record.precipitation_mm,
+        condition=record.condition,
+        icon=record.icon,
+        provider=provider_name,
+        fetched_at=now,
+    )
+
+
+def _store_unowned_record(
+    db: Session, sample: HourSample, record: WeatherRecord, provider_name: str, now: datetime
+) -> None:
+    """Keep a billed record that a worker fetched just before it lost its job."""
+    if db.get(WeatherCache, (sample.lat_cell, sample.lon_cell, sample.hour)) is not None:
+        return
+    db.add(_cache_row(sample, record, provider_name, now))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+
+
+def _fail(db: Session, claim: _Claim, error_code: str) -> str:
+    job = _load_job(db, claim)
     if job is None:
-        return "gone"
+        return _lost(db)
     _finish(job, "failed", error_code, datetime.now(UTC))
+    job.claim_token = None
     db.commit()
     return "failed"
 
@@ -365,24 +426,44 @@ def process_pending_weather_syncs(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     should_stop: Callable[[], bool] | None = None,
     now: datetime | None = None,
+    budget_s: float = DEFAULT_BUDGET_S,
+    clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, int]:
-    """Claim queued or lease-expired Weather Syncs and run them one after another.
+    """Claim queued or lease-expired Weather Syncs and run them for at most `budget_s`.
 
-    Provider requests are strictly sequential. An unexpected error leaves the job
-    leased, so it is retried after the lease expires, up to `max_attempts` claims.
+    Provider requests are strictly sequential. Once the budget is spent a job is put
+    back in the queue and resumes from the cache on the next call, so weather work never
+    holds the shared ingest loop for long. One request still runs to its own timeout, and
+    every job makes at least one request per call. A claim counts as an attempt unless the
+    job yields, so only a crash (an expired lease) or an unexpected error uses attempts, up
+    to `max_attempts`.
     """
     stop = should_stop or (lambda: False)
+    deadline = clock() + budget_s
     current = ensure_utc(now) if now is not None else datetime.now(UTC)
-    claimed_ids, exhausted = _claim(
-        db, batch_size=batch_size, max_attempts=max_attempts, now=current
-    )
-    counts = {"claimed": len(claimed_ids), "succeeded": 0, "failed": exhausted, "requeued": 0}
-    for job_id in claimed_ids:
+    claims, exhausted = _claim(db, batch_size=batch_size, max_attempts=max_attempts, now=current)
+    counts = {
+        "claimed": len(claims),
+        "succeeded": 0,
+        "failed": exhausted,
+        "requeued": 0,
+        "lost": 0,
+    }
+    for claim in claims:
         try:
-            outcome = _run_job(db, store, provider, job_id, should_stop=stop)
+            outcome = _run_job(
+                db,
+                store,
+                provider,
+                claim,
+                should_stop=stop,
+                budget_spent=lambda: clock() >= deadline,
+            )
         except Exception as exc:
             db.rollback()
-            logger.warning("Weather sync %s failed unexpectedly: %s", job_id, type(exc).__name__)
+            logger.warning(
+                "Weather sync %s failed unexpectedly: %s", claim.job_id, type(exc).__name__
+            )
             continue
         if outcome in counts:
             counts[outcome] += 1

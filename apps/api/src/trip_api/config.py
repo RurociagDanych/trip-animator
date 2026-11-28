@@ -88,6 +88,7 @@ class Settings(BaseSettings):
     strava_api_base_url: str = "https://www.strava.com"
 
     visual_crossing_api_key: str = ""
+    weather_sync_budget_s: float = Field(default=20.0, ge=0.0)
 
     google_auth_client_id: str = ""
     google_auth_client_secret: str = ""

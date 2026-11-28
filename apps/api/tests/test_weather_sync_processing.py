@@ -134,6 +134,18 @@ def _hours(provider: FakeProvider) -> list[int]:
     return [hour.hour for _, _, hour in provider.calls]
 
 
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    def ticking(self, provider: FakeProvider, seconds: float = 1.0) -> FakeProvider:
+        provider.on_call = lambda number: setattr(self, "now", self.now + seconds)
+        return provider
+
+
 def test_sync_fetches_each_hour_one_by_one_and_succeeds(sync_harness: AppHarness) -> None:
     world = World(sync_harness)
     world.add_stage(make_gpx(_START, 3))
@@ -516,3 +528,124 @@ def test_concurrent_workers_claim_a_queued_sync_only_once(
         release.set()
         worker.join(timeout=10)
     assert len(first.calls) == 3
+
+
+def test_budget_yield_requeues_keeps_progress_and_does_not_count_an_attempt(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 9))
+    job_id = world.queue_sync()
+    clock = FakeClock()
+    provider = clock.ticking(FakeProvider())
+
+    outcomes = []
+    for _ in range(4):
+        outcomes.append(world.run(provider, budget_s=2.0, clock=clock))
+        job = world.job(job_id)
+        assert (job.status, job.attempt_count, job.lease_expires_at) == ("queued", 0, None)
+        clock.now = 0.0
+
+    assert [o["requeued"] for o in outcomes] == [1, 1, 1, 1]
+    assert len(provider.calls) == 8
+    assert world.cache_count() == 8
+
+    final = world.run(provider, budget_s=2.0, clock=clock)
+
+    assert final["succeeded"] == 1
+    assert world.job(job_id).status == "succeeded"
+    assert len(provider.calls) == 10
+    assert len({hour for _, _, hour in provider.calls}) == 10
+
+
+def test_a_spent_budget_still_allows_one_request_per_run(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 2))
+    job_id = world.queue_sync()
+    provider = FakeProvider()
+
+    for expected in (1, 2):
+        world.run(provider, budget_s=0.0)
+        assert len(provider.calls) == expected
+        assert world.job(job_id).status == "queued"
+
+    world.run(provider, budget_s=0.0)
+
+    assert world.job(job_id).status == "succeeded"
+    assert len(provider.calls) == 3
+
+
+def test_worker_loop_applies_the_configured_budget_per_iteration(harness: AppHarness) -> None:
+    world = World(harness)
+    world.add_stage(make_gpx(_START, 4))
+    job_id = world.queue_sync()
+    provider = FakeProvider()
+
+    run_ingest_worker_loop(
+        harness.settings.model_copy(update={"weather_sync_budget_s": 0.0}),
+        poll_interval_s=0.01,
+        max_iterations=2,
+        weather_provider=provider,
+    )
+
+    assert len(provider.calls) == 2
+    assert world.job(job_id).status == "queued"
+
+
+def test_stale_worker_stops_writing_after_its_job_was_reclaimed(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3))
+    job_id = world.queue_sync()
+    second = FakeProvider()
+    inner: list[dict[str, int]] = []
+
+    def expire_and_let_another_worker_take_over(call_number: int) -> None:
+        if call_number != 1:
+            return
+        with sync_harness.session_factory() as db:
+            job = db.get(WeatherSyncJob, job_id)
+            assert job is not None
+            job.lease_expires_at = datetime.now(UTC) - timedelta(seconds=1)
+            db.commit()
+        inner.append(world.run(second, should_stop=lambda: len(second.calls) >= 1))
+
+    first = FakeProvider(on_call=expire_and_let_another_worker_take_over)
+
+    outer = world.run(first)
+
+    assert inner[0]["requeued"] == 1
+    assert (outer["lost"], outer["succeeded"]) == (1, 0)
+    assert len(first.calls) == 1
+    job = world.job(job_id)
+    assert (job.status, job.lease_expires_at) == ("queued", None)
+    assert job.attempt_count == 1
+
+
+@pytest.mark.postgres
+def test_claim_skips_a_queued_row_that_another_session_has_locked(
+    harness: AppHarness, request: pytest.FixtureRequest
+) -> None:
+    app, settings, engine, sessions, store = request.getfixturevalue("pg_app_factory")()
+    h = type(harness)(app, settings, engine, sessions, store, db_path=harness.db_path)
+    world = World(h)
+    world.add_stage(make_gpx(_START, 2))
+    job_id = world.queue_sync()
+    provider = FakeProvider()
+    results: list[dict[str, int]] = []
+
+    with sessions() as holder:
+        holder.execute(
+            text("SELECT id FROM weather_sync_jobs WHERE id = :id FOR UPDATE"), {"id": job_id}
+        )
+        worker = threading.Thread(target=lambda: results.append(world.run(provider)))
+        worker.start()
+        worker.join(timeout=5)
+        finished = not worker.is_alive()
+        holder.rollback()
+    worker.join(timeout=10)
+
+    assert finished
+    assert results[0]["claimed"] == 0
+    assert provider.calls == []
