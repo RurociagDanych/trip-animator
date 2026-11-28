@@ -1,6 +1,6 @@
 # 0003 On-demand Activity Weather behind a provider interface
 
-> Purpose: Record how Activity Weather is retrieved, cached and licensed, and how the provider is chosen.
+> Purpose: Record how Activity Weather is retrieved, cached and licensed.
 > Audience: contributors, reviewers
 > Last reviewed: 2026-11-28
 
@@ -29,22 +29,18 @@ which makes it commercial use under weather provider terms.
   samples are interpolated; the condition icon switches stepwise.
 - Results are cached globally, keyed by location cell and UTC hour, with no user data in
   the cache. Any trip or stage that passes the same cell and hour reuses the entry.
-- Weather is served through one provider interface. The provider is chosen by a spike
-  that runs both candidates on the same set of real activities:
+- Weather is served through one provider interface with two candidates:
   - ERA5 point time series from the Copernicus Climate Data Store (CC-BY 4.0, free,
     asynchronous request queue, about 5 days latency, 0.25 degree grid).
   - Visual Crossing Timeline API (commercial use allowed on all plans, synchronous,
     point-based, metered above the free daily quota).
-  Selection criteria: p95 sync time per trip (ERA5 is dropped above about 3 minutes),
-  agreement with temperatures recorded by Strava where available, and the amount of
-  provider-specific logic needed.
 - Attribution is shown on the credits and share pages and as a small caption next to the
   weather metrics in the film, which satisfies both candidates' terms.
 
 ## Considered options
 
 - Free Open-Meteo API: rejected, its terms allow non-commercial use only.
-- Open-Meteo paid plan: kept as fallback if both spike candidates fail.
+- Open-Meteo paid plan: kept as fallback if neither candidate fits.
 - Backfill of the whole Activity Library plus a daily Airflow sync: rejected. Most
   activities never appear in a trip film, so it spends quota on unused data, and recent
   activities would need re-fetching once reanalysis data is final.
