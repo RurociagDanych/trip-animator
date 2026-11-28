@@ -976,6 +976,11 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       expect(onUpdateHud).toHaveBeenCalledWith(1, { collision_avoidance: false });
     });
 
+    it("renders a single timezone datalist for two panels", () => {
+      renderHudSection(twoPanelSpec());
+      expect(document.querySelectorAll("datalist#iana-timezones")).toHaveLength(1);
+    });
+
     it("disables the position taken by the other panel", () => {
       renderHudSection(twoPanelSpec());
       const first = screen.getByRole("group", { name: "Statistics panel 1" });
