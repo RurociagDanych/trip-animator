@@ -172,12 +172,12 @@ def test_render_spec_v2_new_fields_and_keyframe_validation() -> None:
     )
     assert [kf.progress for kf in spec.camera_keyframes] == [0.2, 0.8]
     assert spec.color_by == "grade"
-    assert spec.statistics_panel.enabled is True
+    assert spec.statistics_panels[0].enabled is True
 
     spec_hud = RenderSpecV2(
         statistics_panel={"metrics": ["grade", "hr", "power", "vam"]}  # type: ignore[arg-type]
     )
-    assert spec_hud.statistics_panel.metrics == ["grade", "hr", "power", "vam"]
+    assert spec_hud.statistics_panels[0].metrics == ["grade", "hr", "power", "vam"]
 
     with pytest.raises(ValueError):
         CameraKeyframe(progress=0.5, pitch_deg=float("nan"))
@@ -851,3 +851,59 @@ def test_split_silver_dataframe_by_distance_elapsed_trimmed_and_untimed() -> Non
     )
     assert j1_df.get_column("lat").to_list() == pytest.approx([0.1000, 0.1010])
     assert j2_df.get_column("lat").to_list() == pytest.approx([0.1020, 0.1030, 0.1040])
+
+
+def test_render_spec_defaults_to_one_top_statistics_panel() -> None:
+    spec = RenderSpecV2()
+    assert spec.version == 2
+    assert [panel.position for panel in spec.statistics_panels] == ["top"]
+
+
+def test_render_spec_upgrades_legacy_statistics_panel_into_one_element_list() -> None:
+    spec = RenderSpecV2.model_validate(
+        {"version": 2, "statistics_panel": {"position": "bottom", "metrics": ["speed"]}}
+    )
+    assert len(spec.statistics_panels) == 1
+    assert spec.statistics_panels[0].position == "bottom"
+    assert spec.statistics_panels[0].metrics == ["speed"]
+    assert "statistics_panel" not in spec.model_dump()
+
+
+def test_render_spec_keeps_statistics_panels_when_legacy_field_is_also_present() -> None:
+    spec = RenderSpecV2.model_validate(
+        {
+            "statistics_panel": {"position": "bottom"},
+            "statistics_panels": [{"position": "top"}, {"position": "bottom"}],
+        }
+    )
+    assert [panel.position for panel in spec.statistics_panels] == ["top", "bottom"]
+
+
+def test_render_spec_accepts_two_panels_at_distinct_positions() -> None:
+    spec = RenderSpecV2(
+        statistics_panels=[{"position": "top"}, {"position": "bottom"}]  # type: ignore[list-item]
+    )
+    assert len(spec.statistics_panels) == 2
+
+
+def test_render_spec_rejects_more_than_two_panels() -> None:
+    with pytest.raises(ValueError):
+        RenderSpecV2(
+            statistics_panels=[  # type: ignore[list-item]
+                {"position": "top"},
+                {"position": "bottom"},
+                {"position": "top"},
+            ]
+        )
+
+
+def test_render_spec_rejects_two_panels_at_the_same_position() -> None:
+    with pytest.raises(ValueError, match="position"):
+        RenderSpecV2(
+            statistics_panels=[{"position": "top"}, {"position": "top"}]  # type: ignore[list-item]
+        )
+
+
+def test_render_spec_rejects_empty_panel_list() -> None:
+    with pytest.raises(ValueError):
+        RenderSpecV2(statistics_panels=[])

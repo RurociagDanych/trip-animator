@@ -3,7 +3,7 @@
 import math
 import re
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -770,7 +770,9 @@ class RenderSpecV2(BaseModel):
     stage_settlement_label_modes: dict[str, Literal["uniform", "follow_zoom"]] = Field(
         default_factory=dict
     )
-    statistics_panel: StatisticsPanelConfig = Field(default_factory=StatisticsPanelConfig)
+    statistics_panels: list[StatisticsPanelConfig] = Field(
+        default_factory=lambda: [StatisticsPanelConfig()], min_length=1, max_length=2
+    )
     is_preview: bool = False
 
     color_by: ColorByMode = "stage"
@@ -785,6 +787,28 @@ class RenderSpecV2(BaseModel):
     climb_callout_duration_s: float = Field(default=4.0, ge=0.0, le=30.0)
     photo_card_style: PhotoCardStyle = "corner"
     telemetry_smoothing: int = Field(default=5, ge=1, le=31)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _upgrade_legacy_statistics_panel(cls, data: Any) -> Any:
+        """Turn a stored single `statistics_panel` into a one-element `statistics_panels`."""
+        if isinstance(data, dict) and "statistics_panel" in data:
+            upgraded = dict(data)
+            legacy = upgraded.pop("statistics_panel")
+            if "statistics_panels" not in upgraded:
+                upgraded["statistics_panels"] = [legacy]
+            return upgraded
+        return data
+
+    @field_validator("statistics_panels")
+    @classmethod
+    def _reject_duplicate_panel_positions(
+        cls, value: list[StatisticsPanelConfig]
+    ) -> list[StatisticsPanelConfig]:
+        positions = [panel.position for panel in value]
+        if len(set(positions)) != len(positions):
+            raise ValueError("statistics_panels must use distinct position values")
+        return value
 
     @field_validator("marked_trail_types")
     @classmethod
