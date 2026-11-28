@@ -35,10 +35,10 @@ function cloneSpec(spec: RenderSpecV2): RenderSpecV2 {
     ),
     stage_settlement_label_modes: { ...spec.stage_settlement_label_modes },
     camera_keyframes: (spec.camera_keyframes ?? []).map((kf) => ({ ...kf })),
-    statistics_panel: {
-      ...spec.statistics_panel,
-      metrics: [...spec.statistics_panel.metrics],
-    },
+    statistics_panels: spec.statistics_panels.map((panel) => ({
+      ...panel,
+      metrics: [...panel.metrics],
+    })),
   };
 }
 
@@ -106,7 +106,11 @@ export interface EditorState {
   setShareState: (share: ProjectShareOut) => void;
   setTitle: (title: string) => void;
   updateSpec: (patch: Partial<RenderSpecV2>, coalesceKey?: string) => void;
-  updateStatisticsPanel: (patch: Partial<StatisticsPanelConfig>, coalesceKey?: string) => void;
+  updateStatisticsPanel: (
+    index: number,
+    patch: Partial<StatisticsPanelConfig>,
+    coalesceKey?: string,
+  ) => void;
   setStageColor: (stageId: string, colorHex: string) => void;
   setStageTransition: (stageId: string, transition: TransitionIcon) => void;
   setStageCameraOverride: (
@@ -168,7 +172,7 @@ function inferSpecCoalesceKey(patch: Partial<RenderSpecV2>): string | null {
   return null;
 }
 
-function inferHudCoalesceKey(patch: Partial<StatisticsPanelConfig>): string | null {
+function inferHudCoalesceKey(index: number, patch: Partial<StatisticsPanelConfig>): string | null {
   const keys = Object.keys(patch);
   if (keys.length === 1) {
     const key = keys[0]!;
@@ -180,7 +184,7 @@ function inferHudCoalesceKey(patch: Partial<StatisticsPanelConfig>): string | nu
       key === "background_color" ||
       key === "time_zone"
     ) {
-      return `hud:${key}`;
+      return `hud:${index}:${key}`;
     }
   }
   return null;
@@ -276,18 +280,22 @@ export const useEditorStore = create<EditorState>((set) => ({
       hasUnsavedChanges: true,
     })),
 
-  updateStatisticsPanel: (patch, coalesceKey) =>
-    set((state) => ({
-      ...pushUndoHistory(state, coalesceKey ?? inferHudCoalesceKey(patch)),
-      spec: {
-        ...state.spec,
-        statistics_panel: {
-          ...state.spec.statistics_panel,
-          ...patch,
+  updateStatisticsPanel: (index, patch, coalesceKey) =>
+    set((state) => {
+      if (index < 0 || index >= state.spec.statistics_panels.length) {
+        return state;
+      }
+      return {
+        ...pushUndoHistory(state, coalesceKey ?? inferHudCoalesceKey(index, patch)),
+        spec: {
+          ...state.spec,
+          statistics_panels: state.spec.statistics_panels.map((panel, i) =>
+            i === index ? { ...panel, ...patch } : panel,
+          ),
         },
-      },
-      hasUnsavedChanges: true,
-    })),
+        hasUnsavedChanges: true,
+      };
+    }),
 
   setStageColor: (stageId, colorHex) =>
     set((state) => ({

@@ -135,13 +135,60 @@ describe("editor-store.ts", () => {
     useEditorStore.getState().updateSpec({ camera_pitch_deg: 35 });
     expect(useEditorStore.getState().undoStack).toHaveLength(1);
 
-    useEditorStore.getState().updateStatisticsPanel({ text_size: 16 });
+    useEditorStore.getState().updateStatisticsPanel(0, { text_size: 16 });
     expect(useEditorStore.getState().undoStack).toHaveLength(2);
 
     // Advancing past COALESCE_WINDOW_MS starts a new snapshot
     vi.advanceTimersByTime(700);
-    useEditorStore.getState().updateStatisticsPanel({ text_size: 18 });
+    useEditorStore.getState().updateStatisticsPanel(0, { text_size: 18 });
     expect(useEditorStore.getState().undoStack).toHaveLength(3);
+  });
+
+  it("updates only the addressed statistics panel and ignores an unknown index", () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.statistics_panels = [
+      { ...spec.statistics_panels[0]!, position: "top" },
+      { ...spec.statistics_panels[0]!, position: "bottom" },
+    ];
+    useEditorStore.getState().hydrateProject(makeProject({ settings: spec }));
+
+    useEditorStore.getState().updateStatisticsPanel(1, { text_size: 40 });
+    const panels = useEditorStore.getState().spec.statistics_panels;
+    expect(panels.map((panel) => panel.text_size)).toEqual([24, 40]);
+
+    const undoDepth = useEditorStore.getState().undoStack.length;
+    useEditorStore.getState().updateStatisticsPanel(2, { text_size: 50 });
+    expect(useEditorStore.getState().undoStack).toHaveLength(undoDepth);
+    expect(useEditorStore.getState().spec.statistics_panels).toHaveLength(2);
+  });
+
+  it("coalesces edits per panel and keeps panels apart in undo history", () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.statistics_panels = [
+      { ...spec.statistics_panels[0]!, position: "top" },
+      { ...spec.statistics_panels[0]!, position: "bottom" },
+    ];
+    useEditorStore.getState().hydrateProject(makeProject({ settings: spec }));
+
+    useEditorStore.getState().updateStatisticsPanel(0, { text_size: 16 });
+    vi.advanceTimersByTime(100);
+    useEditorStore.getState().updateStatisticsPanel(0, { text_size: 18 });
+    expect(useEditorStore.getState().undoStack).toHaveLength(1);
+    vi.advanceTimersByTime(100);
+    useEditorStore.getState().updateStatisticsPanel(1, { text_size: 30 });
+    expect(useEditorStore.getState().undoStack).toHaveLength(2);
+  });
+
+  it("upgrades a stored single statistics_panel when hydrating a project", () => {
+    const legacy = {
+      ...createDefaultRenderSpecV2(),
+      statistics_panels: undefined,
+      statistics_panel: { position: "bottom", metrics: ["speed"] },
+    };
+    useEditorStore.getState().hydrateProject(makeProject({ settings: legacy as never }));
+    const panels = useEditorStore.getState().spec.statistics_panels;
+    expect(panels).toHaveLength(1);
+    expect(panels[0]).toMatchObject({ position: "bottom", metrics: ["speed"] });
   });
 
   it("coalesces rapid photo_group_gap_seconds edits into one undo step", () => {

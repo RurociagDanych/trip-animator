@@ -23,8 +23,8 @@ describe("Deterministic Render Harness (/render/$jobId)", () => {
     spec.outro_hold_seconds = 0;
     spec.is_preview = true;
     spec.elevation_chart_overlay = true;
-    spec.statistics_panel.enabled = true;
-    spec.statistics_panel.metrics = ["trip-day", "distance-travelled", "elevation"];
+    spec.statistics_panels[0]!.enabled = true;
+    spec.statistics_panels[0]!.metrics = ["trip-day", "distance-travelled", "elevation"];
 
     const manifest: RenderManifest = {
       job_id: "job-det-1",
