@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import subprocess
+import sys
+import traceback
 from datetime import UTC, datetime
 
 import httpx
@@ -166,7 +169,7 @@ def test_transport_failure_is_a_provider_error_without_leaking_the_key() -> None
     assert _KEY not in str(exc_info.value)
     assert _KEY not in repr(exc_info.value)
     assert exc_info.value.__cause__ is None
-    assert exc_info.value.__suppress_context__ is True
+    assert exc_info.value.__context__ is None
 
 
 def test_http_error_messages_never_contain_the_key() -> None:
@@ -179,17 +182,41 @@ def test_http_error_messages_never_contain_the_key() -> None:
     assert "weather.visualcrossing.com" not in str(exc_info.value)
 
 
-def test_fetching_does_not_log_the_key(caplog: pytest.LogCaptureFixture) -> None:
+def test_no_log_record_contains_the_key_even_with_httpx_request_logging_on(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     provider = _provider(httpx.MockTransport(lambda r: httpx.Response(200, json=_RECORDED)))
 
     with caplog.at_level(logging.DEBUG):
         provider.fetch_hour(1.0, 2.0, _hour())
 
+    assert any(r.name == "httpx" for r in caplog.records)
+    for record in caplog.records:
+        assert _KEY not in record.getMessage()
+        assert _KEY not in str(record.args)
     assert _KEY not in caplog.text
 
 
-def test_httpx_request_logging_is_silenced_below_warning() -> None:
-    assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
+def test_failed_requests_leave_the_key_out_of_logs_and_exception_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = _provider(httpx.MockTransport(lambda r: httpx.Response(500, text="boom")))
+
+    with caplog.at_level(logging.DEBUG), pytest.raises(WeatherProviderError) as exc_info:
+        provider.fetch_hour(1.0, 2.0, _hour())
+
+    assert _KEY not in caplog.text
+    assert _KEY not in str(exc_info.value)
+    assert _KEY not in "".join(traceback.format_exception(exc_info.value))
+
+
+def test_importing_the_provider_does_not_change_the_httpx_log_level() -> None:
+    code = "import logging, trip_api.weather_provider as m;print(logging.getLogger('httpx').level)"
+    result = subprocess.run(  # noqa: S603  # fixed argv
+        [sys.executable, "-c", code], capture_output=True, text=True, check=True
+    )
+
+    assert result.stdout.strip() == str(logging.NOTSET)
 
 
 def test_build_provider_returns_none_without_a_key() -> None:

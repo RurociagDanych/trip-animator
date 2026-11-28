@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
@@ -12,15 +13,34 @@ import httpx
 if TYPE_CHECKING:
     from trip_api.config import Settings
 
-# httpx logs every request URL at INFO and the Visual Crossing key travels in the query string.
-logging.getLogger("httpx").setLevel(logging.WARNING)
+_KEY_PARAM = re.compile(r"([?&]key=)[^&\s\"']*")
+
+
+class _RedactKeyFilter(logging.Filter):
+    """Mask the `key` query parameter in httpx log records, which print every request URL."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = _KEY_PARAM.sub(r"\1REDACTED", str(record.msg))
+        if record.args:
+            record.args = tuple(
+                _KEY_PARAM.sub(r"\1REDACTED", str(arg)) if "key=" in str(arg) else arg
+                for arg in (record.args if isinstance(record.args, tuple) else (record.args,))
+            )
+        return True
+
+
+# The Visual Crossing key travels in the query string and httpx logs request URLs at INFO.
+# A filter keeps the key out of every record whatever level or handlers the host configures.
+_httpx_logger = logging.getLogger("httpx")
+if not any(isinstance(f, _RedactKeyFilter) for f in _httpx_logger.filters):
+    _httpx_logger.addFilter(_RedactKeyFilter())
 
 VISUAL_CROSSING_NAME = "visualcrossing"
 _TIMELINE_URL = (
     "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline"
 )
 _ELEMENTS = "datetime,temp,conditions,icon,windspeed,winddir,precip"
-_TIMEOUT_S = 20.0
+_TIMEOUT_S = 10.0
 
 
 class WeatherProviderError(Exception):
@@ -100,12 +120,16 @@ class VisualCrossingProvider:
             "elements": _ELEMENTS,
             "key": self._api_key,
         }
+        failure: str | None = None
         try:
             if self._client is None:
                 self._client = httpx.Client(timeout=_TIMEOUT_S)
             response = self._client.get(url, params=params)
         except httpx.HTTPError as exc:
-            raise WeatherProviderError(f"Weather request failed: {type(exc).__name__}") from None
+            failure = type(exc).__name__
+        if failure is not None:
+            # Raised outside the except block so __context__ cannot carry the URL with the key.
+            raise WeatherProviderError(f"Weather request failed: {failure}")
 
         if response.status_code == 429:
             raise WeatherQuotaError("Weather provider quota or rate limit reached")
