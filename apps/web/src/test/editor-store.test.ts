@@ -179,6 +179,49 @@ describe("editor-store.ts", () => {
     expect(useEditorStore.getState().undoStack).toHaveLength(2);
   });
 
+  it("undoes and redoes edits one panel at a time", () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.statistics_panels = [
+      { ...spec.statistics_panels[0]!, position: "top" },
+      { ...spec.statistics_panels[0]!, position: "bottom" },
+    ];
+    useEditorStore.getState().hydrateProject(makeProject({ settings: spec }));
+    const textSizes = () =>
+      useEditorStore.getState().spec.statistics_panels.map((panel) => panel.text_size);
+
+    useEditorStore.getState().updateStatisticsPanel(1, { text_size: 30 });
+    vi.advanceTimersByTime(700);
+    useEditorStore.getState().updateStatisticsPanel(0, { text_size: 16 });
+    expect(textSizes()).toEqual([16, 30]);
+
+    useEditorStore.getState().undo();
+    expect(textSizes()).toEqual([24, 30]);
+    useEditorStore.getState().undo();
+    expect(textSizes()).toEqual([24, 24]);
+    useEditorStore.getState().redo();
+    expect(textSizes()).toEqual([24, 30]);
+    useEditorStore.getState().redo();
+    expect(textSizes()).toEqual([16, 30]);
+  });
+
+  it("undoes removing the first panel and restores both panels in order", () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.statistics_panels = [
+      { ...spec.statistics_panels[0]!, position: "top", text_size: 16 },
+      { ...spec.statistics_panels[0]!, position: "bottom", text_size: 30 },
+    ];
+    useEditorStore.getState().hydrateProject(makeProject({ settings: spec }));
+    const before = useEditorStore.getState().spec.statistics_panels;
+
+    useEditorStore.getState().updateSpec({ statistics_panels: [before[1]!] });
+    expect(useEditorStore.getState().spec.statistics_panels).toEqual([before[1]]);
+
+    useEditorStore.getState().undo();
+    expect(useEditorStore.getState().spec.statistics_panels).toEqual(before);
+    useEditorStore.getState().redo();
+    expect(useEditorStore.getState().spec.statistics_panels).toEqual([before[1]]);
+  });
+
   it("upgrades a stored single statistics_panel when hydrating a project", () => {
     const legacy = {
       ...createDefaultRenderSpecV2(),

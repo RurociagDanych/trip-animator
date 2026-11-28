@@ -791,11 +791,14 @@ class RenderSpecV2(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _upgrade_legacy_statistics_panel(cls, data: Any) -> Any:
-        """Turn a stored single `statistics_panel` into a one-element `statistics_panels`."""
+        """Turn a stored single `statistics_panel` into a one-element `statistics_panels`.
+
+        The legacy field is discarded when `statistics_panels` is present and not null.
+        """
         if isinstance(data, dict) and "statistics_panel" in data:
             upgraded = dict(data)
             legacy = upgraded.pop("statistics_panel")
-            if "statistics_panels" not in upgraded:
+            if upgraded.get("statistics_panels") is None:
                 upgraded["statistics_panels"] = [legacy]
             return upgraded
         return data

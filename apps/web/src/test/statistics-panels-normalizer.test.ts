@@ -35,6 +35,14 @@ describe("normalizeRenderSpecV2 statistics panels", () => {
     expect(spec.statistics_panels.map((panel) => panel.position)).toEqual(["left"]);
   });
 
+  it("upgrades the legacy panel when statistics_panels is null", () => {
+    const spec = normalizeRenderSpecV2({
+      statistics_panels: null,
+      statistics_panel: { position: "bottom" },
+    } as never);
+    expect(spec.statistics_panels.map((panel) => panel.position)).toEqual(["bottom"]);
+  });
+
   it("keeps two panels in order", () => {
     const top = createDefaultStatisticsPanelConfig();
     const bottom = { ...createDefaultStatisticsPanelConfig(), position: "bottom" as const };

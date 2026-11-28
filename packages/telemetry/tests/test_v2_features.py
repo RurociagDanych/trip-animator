@@ -887,14 +887,21 @@ def test_render_spec_accepts_two_panels_at_distinct_positions() -> None:
 
 
 def test_render_spec_rejects_more_than_two_panels() -> None:
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="at most 2"):
         RenderSpecV2(
             statistics_panels=[  # type: ignore[list-item]
                 {"position": "top"},
                 {"position": "bottom"},
-                {"position": "top"},
+                {"position": "left"},
             ]
         )
+
+
+def test_render_spec_upgrades_legacy_panel_when_statistics_panels_is_null() -> None:
+    spec = RenderSpecV2.model_validate(
+        {"statistics_panels": None, "statistics_panel": {"position": "bottom"}}
+    )
+    assert [panel.position for panel in spec.statistics_panels] == ["bottom"]
 
 
 def test_render_spec_rejects_two_panels_at_the_same_position() -> None:
