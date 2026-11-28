@@ -11,7 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from trip_api.db import Project, WeatherCache, WeatherSyncJob, create_db_engine
 from trip_api.db import User as UserRow
 from trip_api.security import hash_password
-from trip_api.weather_sync import weather_cell
+from trip_api.weather_plan import weather_cell
 
 
 def _migrated_engine(tmp_path: Path):

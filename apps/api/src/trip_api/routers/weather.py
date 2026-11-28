@@ -16,7 +16,6 @@ from trip_api.deps import (
     CsrfAuth,
     CurrentAuth,
     DbSession,
-    StoreDep,
     ensure_utc,
     get_weather_provider,
 )
@@ -142,17 +141,18 @@ def get_activity_weather(
     project_id: uuid.UUID,
     auth: CurrentAuth,
     db: DbSession,
-    store: StoreDep,
 ) -> ActivityWeatherOut:
-    """Return the cached hourly weather of every stage of the project."""
+    """Return the stored hourly weather of every stage; never reads Silver telemetry."""
     project = get_owned_project(db, project_id, auth.user.id)
     stages = get_project_stages(db, project.id)
-    resolved = load_stage_weather(db, store, stages)
+    resolved = load_stage_weather(db, stages)
     return ActivityWeatherOut(
         project_id=project.id,
         stages=[
             StageWeatherOut(
-                stage_id=stage.id,
+                stage_id=item.stage.id,
+                state=item.state,
+                skip_reason=item.skip_reason,
                 samples=[
                     WeatherSampleOut(
                         hour_utc=ensure_utc(row.hour_utc),
@@ -164,9 +164,9 @@ def get_activity_weather(
                         icon=row.icon,
                         provider=row.provider,
                     )
-                    for row in rows
+                    for row in item.rows
                 ],
             )
-            for stage, rows in resolved
+            for item in resolved
         ],
     )

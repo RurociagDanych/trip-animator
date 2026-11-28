@@ -32,6 +32,43 @@ def upgrade() -> None:
     )
 
     op.create_table(
+        "weather_stage_plans",
+        sa.Column(
+            "stage_id",
+            sa.Uuid(as_uuid=True),
+            sa.ForeignKey("stages.id", ondelete="CASCADE"),
+            primary_key=True,
+            nullable=False,
+        ),
+        sa.Column("fingerprint", sa.String(64), nullable=False),
+        sa.Column("skip_reason", sa.String(24), nullable=True),
+        sa.Column(
+            "planned_at",
+            sa.DateTime(timezone=True),
+            server_default=sa.func.now(),
+            nullable=False,
+        ),
+        sa.CheckConstraint(
+            "skip_reason IS NULL OR skip_reason IN ('no_data', 'too_long', 'unreadable')",
+            name="ck_weather_stage_plans_skip_reason",
+        ),
+    )
+
+    op.create_table(
+        "weather_stage_samples",
+        sa.Column(
+            "stage_id",
+            sa.Uuid(as_uuid=True),
+            sa.ForeignKey("stages.id", ondelete="CASCADE"),
+            nullable=False,
+        ),
+        sa.Column("hour_utc", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("lat_cell", sa.Float(), nullable=False),
+        sa.Column("lon_cell", sa.Float(), nullable=False),
+        sa.PrimaryKeyConstraint("stage_id", "hour_utc"),
+    )
+
+    op.create_table(
         "weather_sync_jobs",
         sa.Column("id", sa.Uuid(as_uuid=True), primary_key=True, nullable=False),
         sa.Column(
@@ -102,4 +139,6 @@ def downgrade() -> None:
     op.drop_index("ix_weather_sync_jobs_status_lease_created", table_name="weather_sync_jobs")
     op.drop_index("ix_weather_sync_jobs_project_id", table_name="weather_sync_jobs")
     op.drop_table("weather_sync_jobs")
+    op.drop_table("weather_stage_samples")
+    op.drop_table("weather_stage_plans")
     op.drop_table("weather_cache")

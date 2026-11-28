@@ -472,6 +472,40 @@ class WeatherCache(Base):
     )
 
 
+class WeatherStagePlan(Base):
+    """What a Weather Sync decided for a stage, valid while the fingerprint still matches."""
+
+    __tablename__ = "weather_stage_plans"
+    __table_args__ = (
+        CheckConstraint(
+            "skip_reason IS NULL OR skip_reason IN ('no_data', 'too_long', 'unreadable')",
+            name="ck_weather_stage_plans_skip_reason",
+        ),
+    )
+
+    stage_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("stages.id", ondelete="CASCADE"), primary_key=True
+    )
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    skip_reason: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    planned_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class WeatherStageSample(Base):
+    """One full UTC hour of a planned stage and the cache cell where the marker was."""
+
+    __tablename__ = "weather_stage_samples"
+
+    stage_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("stages.id", ondelete="CASCADE"), primary_key=True
+    )
+    hour_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    lat_cell: Mapped[float] = mapped_column(Float, nullable=False)
+    lon_cell: Mapped[float] = mapped_column(Float, nullable=False)
+
+
 class WeatherSyncJob(Base):
     """One Weather Sync of a project; at most one queued or running job per project."""
 

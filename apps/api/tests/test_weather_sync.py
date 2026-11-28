@@ -3,10 +3,11 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from trip_api.weather_sync import (
+from trip_api.weather_plan import (
     MAX_HOURS_PER_STAGE,
     TrackSample,
     sample_hours,
+    weather_cell,
 )
 
 
@@ -88,3 +89,20 @@ def test_stage_longer_than_the_hour_cap_is_not_sampled() -> None:
 
     with pytest.raises(ValueError, match="hours"):
         sample_hours(points)
+
+
+@pytest.mark.parametrize(
+    ("lat", "lon", "cell"),
+    [
+        (0.025, -0.025, (0.0, 0.0)),
+        (0.075, -0.075, (0.1, -0.1)),
+        (47.0249, 8.0251, (47.0, 8.05)),
+        (-33.85, 151.2, (-33.85, 151.2)),
+    ],
+)
+def test_cell_rounding_is_symmetric_around_zero_and_never_negative_zero(
+    lat: float, lon: float, cell: tuple[float, float]
+) -> None:
+    assert weather_cell(lat, lon) == cell
+    assert str(weather_cell(lat, lon)[0]) == str(cell[0])
+    assert str(weather_cell(lat, lon)[1]) == str(cell[1])

@@ -5,22 +5,27 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from bisect import bisect_left
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from typing import Literal, cast
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.elements import ColumnElement
 from trip_object_store import ObjectStore
-from trip_telemetry import query_stage_telemetry_rows
-from trip_telemetry.stage_timeline import iso_to_epoch_ms
 
-from trip_api.db import Stage, WeatherCache, WeatherSyncJob
+from trip_api.db import Stage, WeatherCache, WeatherStagePlan, WeatherStageSample, WeatherSyncJob
 from trip_api.deps import ensure_utc
-from trip_api.services import get_project_stages, materialize_silver_parquet
+from trip_api.services import get_project_stages
+from trip_api.weather_plan import (
+    HourSample,
+    SkipReason,
+    StagePlan,
+    plan_stage,
+    stage_fingerprint,
+)
 from trip_api.weather_provider import (
     WeatherProvider,
     WeatherProviderError,
@@ -30,121 +35,13 @@ from trip_api.weather_provider import (
 
 logger = logging.getLogger(__name__)
 
-CELL_DEGREES = 0.05
-_CELLS_PER_DEGREE = 20
-_HOUR = timedelta(hours=1)
-
 WEATHER_LEASE_SECONDS = 180
-DEFAULT_BUDGET_S = 20.0
 DEFAULT_MAX_ATTEMPTS = 3
+DEFAULT_BUDGET_S = 20.0
 ACTIVE_STATUSES = ("queued", "running")
-
-# A stage longer than this is almost always bad timestamps, and every hour costs a billed record.
-MAX_HOURS_PER_STAGE = 24 * 14
-
-
-@dataclass(frozen=True, slots=True)
-class TrackSample:
-    """One Silver point: UTC time and raw position."""
-
-    ts: datetime
-    lat: float
-    lon: float
-
-
-@dataclass(frozen=True, slots=True)
-class HourSample:
-    """One full UTC hour of a stage and the cache cell where the marker was at that hour."""
-
-    hour: datetime
-    lat_cell: float
-    lon_cell: float
-
-
-def weather_cell(lat: float, lon: float) -> tuple[float, float]:
-    """Round a point to its 0.05 degree cache cell.
-
-    Computed as an integer cell index divided by 20 so equal cells always give
-    bit-identical floats, which the cache uses as primary key parts.
-    """
-    return (
-        round(lat * _CELLS_PER_DEGREE) / _CELLS_PER_DEGREE,
-        round(lon * _CELLS_PER_DEGREE) / _CELLS_PER_DEGREE,
-    )
-
-
-def _floor_hour(ts: datetime) -> datetime:
-    return ts.astimezone(UTC).replace(minute=0, second=0, microsecond=0)
-
-
-def sample_hours(points: Sequence[TrackSample]) -> list[HourSample]:
-    """Sample a stage at every full UTC hour from the hour at or before its first point.
-
-    The last sample is the hour at or after the last point. The position of an hour is
-    the point closest in time, which clamps to the first or last point at the ends.
-    Raises ValueError when the stage spans more than MAX_HOURS_PER_STAGE hours.
-    """
-    if not points:
-        return []
-    ordered = sorted(points, key=lambda p: p.ts)
-    first_hour = _floor_hour(ordered[0].ts)
-    last_floor = _floor_hour(ordered[-1].ts)
-    last_hour = last_floor if last_floor == ordered[-1].ts.astimezone(UTC) else last_floor + _HOUR
-    hour_count = int((last_hour - first_hour) / _HOUR) + 1
-    if hour_count > MAX_HOURS_PER_STAGE:
-        raise ValueError(f"Stage spans {hour_count} hours, above the {MAX_HOURS_PER_STAGE} cap")
-
-    epochs = [p.ts.timestamp() for p in ordered]
-    samples: list[HourSample] = []
-    for offset in range(hour_count):
-        hour = first_hour + offset * _HOUR
-        target = hour.timestamp()
-        idx = bisect_left(epochs, target)
-        if idx == 0:
-            nearest = ordered[0]
-        elif idx == len(ordered):
-            nearest = ordered[-1]
-        else:
-            before, after = ordered[idx - 1], ordered[idx]
-            nearest = before if target - epochs[idx - 1] <= epochs[idx] - target else after
-        lat_cell, lon_cell = weather_cell(nearest.lat, nearest.lon)
-        samples.append(HourSample(hour=hour, lat_cell=lat_cell, lon_cell=lon_cell))
-    return samples
 
 
 _CacheKey = tuple[float, float, datetime]
-
-
-def plan_stage_samples(store: ObjectStore, stage: Stage) -> list[HourSample] | None:
-    """Return the hourly samples of a stage from its Silver telemetry, honouring trims.
-
-    Returns None when the stage cannot have weather: no timestamps, no GPS, an empty
-    trim window or a time span above the hour cap.
-    """
-    if not stage.has_timestamps or stage.min_lat is None:
-        return None
-    try:
-        with materialize_silver_parquet(store, stage) as parquet_path:
-            _, rows = query_stage_telemetry_rows(
-                parquet_path,
-                trim_start_s=stage.trim_start_s,
-                trim_end_s=stage.trim_end_s,
-            )
-    except ValueError:
-        return None
-    points = [
-        TrackSample(
-            ts=datetime.fromtimestamp(iso_to_epoch_ms(row.ts_utc) / 1000, UTC),
-            lat=row.lat,
-            lon=row.lon,
-        )
-        for row in rows
-        if row.ts_utc is not None
-    ]
-    try:
-        return sample_hours(points) or None
-    except ValueError:
-        return None
 
 
 def _key(sample: HourSample) -> _CacheKey:
@@ -285,22 +182,33 @@ def _run_job(
     if job is None:
         return "gone"
     project_id = job.project_id
+    created_at = ensure_utc(job.created_at)
     db.rollback()
     if provider is None:
         return _fail(db, claim, "provider_error")
 
     stages = get_project_stages(db, project_id)
+    stored = {
+        plan.stage_id: plan
+        for plan in db.scalars(
+            select(WeatherStagePlan).where(WeatherStagePlan.stage_id.in_([s.id for s in stages]))
+        )
+    }
     db.commit()
 
-    plans: dict[uuid.UUID, list[HourSample]] = {}
-    skipped: list[str] = []
+    units = 0
     for stage in stages:
-        samples = plan_stage_samples(store, stage)
-        if samples is None:
-            skipped.append(str(stage.id))
-        else:
-            plans[stage.id] = samples
+        if _plan_is_current(stored.get(stage.id), stage, created_at):
+            continue
+        if should_stop() or (units > 0 and budget_spent()):
+            return _yield_job(db, claim)
+        plan = plan_stage(store, stage)
+        outcome = _save_plan(db, claim, stage, plan)
+        if outcome is not None:
+            return outcome
+        units += 1
 
+    plans, skipped = _load_plans(db, stages)
     all_samples = [s for samples in plans.values() for s in samples]
     cached = set(load_cached_weather(db, all_samples))
     remaining: dict[uuid.UUID, set[_CacheKey]] = {
@@ -329,9 +237,8 @@ def _run_job(
     job.lease_expires_at = datetime.now(UTC) + timedelta(seconds=WEATHER_LEASE_SECONDS)
     db.commit()
 
-    fetched = 0
     for sample in queue:
-        if should_stop() or (fetched > 0 and budget_spent()):
+        if should_stop() or (units > 0 and budget_spent()):
             return _yield_job(db, claim)
         try:
             record = provider.fetch_hour(sample.lat_cell, sample.lon_cell, sample.hour)
@@ -339,7 +246,7 @@ def _run_job(
             return _fail(db, claim, "quota_exhausted")
         except WeatherProviderError:
             return _fail(db, claim, "provider_error")
-        fetched += 1
+        units += 1
 
         key = _key(sample)
         for stage_id in owners[key]:
@@ -374,6 +281,76 @@ def _run_job(
     job.claim_token = None
     db.commit()
     return "succeeded"
+
+
+def _plan_is_current(plan: WeatherStagePlan | None, stage: Stage, job_created_at: datetime) -> bool:
+    """Tell whether a stored plan can be reused instead of reading Silver again.
+
+    An unreadable stage is retried by each new sync (the failure may be transient) but
+    not by every slice of the same sync.
+    """
+    if plan is None or plan.fingerprint != stage_fingerprint(stage):
+        return False
+    if plan.skip_reason == "unreadable":
+        return ensure_utc(plan.planned_at) >= job_created_at
+    return True
+
+
+def _save_plan(db: Session, claim: _Claim, stage: Stage, plan: StagePlan) -> str | None:
+    """Store a stage plan and renew the lease; returns an outcome when the job is lost."""
+    job = _load_job(db, claim)
+    if job is None:
+        return _lost(db)
+    now = datetime.now(UTC)
+    stage_id = stage.id
+    db.execute(delete(WeatherStageSample).where(WeatherStageSample.stage_id == stage_id))
+    row = db.get(WeatherStagePlan, stage_id)
+    if row is None:
+        row = WeatherStagePlan(stage_id=stage_id)
+        db.add(row)
+    row.fingerprint = stage_fingerprint(stage)
+    row.skip_reason = plan.skip_reason
+    row.planned_at = now
+    db.add_all(
+        WeatherStageSample(
+            stage_id=stage_id, hour_utc=s.hour, lat_cell=s.lat_cell, lon_cell=s.lon_cell
+        )
+        for s in plan.samples
+    )
+    job.lease_expires_at = now + timedelta(seconds=WEATHER_LEASE_SECONDS)
+    try:
+        db.commit()
+    except IntegrityError:
+        # The stage was deleted while its Silver file was read; nothing to plan for it.
+        db.rollback()
+    return None
+
+
+def _load_plans(
+    db: Session, stages: Sequence[Stage]
+) -> tuple[dict[uuid.UUID, list[HourSample]], list[str]]:
+    """Return the stored samples of planned stages and the ids of the skipped stages."""
+    ids = [s.id for s in stages]
+    skip = {
+        plan.stage_id: plan.skip_reason
+        for plan in db.scalars(select(WeatherStagePlan).where(WeatherStagePlan.stage_id.in_(ids)))
+    }
+    by_stage: dict[uuid.UUID, list[HourSample]] = {
+        s.id: [] for s in stages if s.id in skip and skip[s.id] is None
+    }
+    rows = db.execute(
+        select(WeatherStageSample)
+        .where(WeatherStageSample.stage_id.in_(list(by_stage)))
+        .order_by(WeatherStageSample.stage_id, WeatherStageSample.hour_utc)
+    ).scalars()
+    for row in rows:
+        by_stage[row.stage_id].append(
+            HourSample(ensure_utc(row.hour_utc), row.lat_cell, row.lon_cell)
+        )
+    plans = {stage_id: samples for stage_id, samples in by_stage.items() if samples}
+    skipped = [str(s.id) for s in stages if s.id not in plans]
+    db.commit()
+    return plans, skipped
 
 
 def _cache_row(
@@ -470,20 +447,59 @@ def process_pending_weather_syncs(
     return counts
 
 
-def load_stage_weather(
-    db: Session, store: ObjectStore, stages: Sequence[Stage]
-) -> list[tuple[Stage, list[WeatherCache]]]:
-    """Return the cached hourly weather of each stage in hour order.
+@dataclass(frozen=True, slots=True)
+class StageWeather:
+    """Stored weather of one stage: its state, skip reason and the cached hours in order."""
 
-    Hours not yet in the cache are left out; stages that cannot have weather get an
-    empty list. Reads Silver telemetry, so it must not run inside a write transaction.
+    stage: Stage
+    state: Literal["ready", "needs_sync", "skipped"]
+    skip_reason: SkipReason | None
+    rows: list[WeatherCache]
+
+
+def load_stage_weather(db: Session, stages: Sequence[Stage]) -> list[StageWeather]:
+    """Return the cached hourly weather of each stage from its stored Weather Sync plan.
+
+    Never reads Silver. A stage with no plan, or whose plan fingerprint no longer matches
+    the stage, is `needs_sync`. Hours the provider has not delivered yet are left out.
     """
-    result: list[tuple[Stage, list[WeatherCache]]] = []
+    ids = [s.id for s in stages]
+    plans = {
+        plan.stage_id: plan
+        for plan in db.scalars(select(WeatherStagePlan).where(WeatherStagePlan.stage_id.in_(ids)))
+    }
+    ready = {
+        s.id
+        for s in stages
+        if (plan := plans.get(s.id)) is not None
+        and plan.skip_reason is None
+        and plan.fingerprint == stage_fingerprint(s)
+    }
+    rows_by_stage: dict[uuid.UUID, list[WeatherCache]] = {stage_id: [] for stage_id in ready}
+    if ready:
+        joined = db.execute(
+            select(WeatherStageSample.stage_id, WeatherCache)
+            .join(
+                WeatherCache,
+                and_(
+                    WeatherCache.lat_cell == WeatherStageSample.lat_cell,
+                    WeatherCache.lon_cell == WeatherStageSample.lon_cell,
+                    WeatherCache.hour_utc == WeatherStageSample.hour_utc,
+                ),
+            )
+            .where(WeatherStageSample.stage_id.in_(list(ready)))
+            .order_by(WeatherStageSample.stage_id, WeatherStageSample.hour_utc)
+        )
+        for stage_id, cache_row in joined:
+            rows_by_stage[stage_id].append(cache_row)
+
+    result: list[StageWeather] = []
     for stage in stages:
-        samples = plan_stage_samples(store, stage)
-        if samples is None:
-            result.append((stage, []))
-            continue
-        cached = load_cached_weather(db, samples)
-        result.append((stage, [cached[_key(s)] for s in samples if _key(s) in cached]))
+        plan = plans.get(stage.id)
+        if plan is None or plan.fingerprint != stage_fingerprint(stage):
+            result.append(StageWeather(stage, "needs_sync", None, []))
+        elif plan.skip_reason is not None:
+            result.append(StageWeather(stage, "skipped", cast(SkipReason, plan.skip_reason), []))
+        else:
+            result.append(StageWeather(stage, "ready", None, rows_by_stage[stage.id]))
     return result

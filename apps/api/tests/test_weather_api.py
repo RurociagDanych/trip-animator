@@ -10,10 +10,10 @@ from test_postgres_concurrency import (  # noqa: F401  # registers isolated Post
     pg_app_factory,
     pg_temp_db_url,
 )
-from test_weather_sync_processing import FakeProvider, World, make_gpx
-from trip_api.db import AuditEvent, WeatherSyncJob
+from trip_api.db import AuditEvent, Stage, WeatherSyncJob
 from trip_api.deps import get_weather_provider
 from trip_api.weather_provider import WeatherQuotaError
+from weather_support import FakeProvider, World, make_gpx
 
 if TYPE_CHECKING:
     from conftest import AppHarness
@@ -246,6 +246,10 @@ def test_activity_weather_lists_hourly_cached_values_per_stage(api_harness: AppH
     by_stage = {s["stage_id"]: s for s in body["stages"]}
     assert list(by_stage) == [str(first), str(second)]
     assert by_stage[str(second)]["samples"] == []
+    assert (by_stage[str(second)]["state"], by_stage[str(second)]["skip_reason"]) == (
+        "skipped",
+        "no_data",
+    )
     samples = by_stage[str(first)]["samples"]
     assert [s["hour_utc"] for s in samples] == [
         "2026-06-19T08:00:00Z",
@@ -253,6 +257,7 @@ def test_activity_weather_lists_hourly_cached_values_per_stage(api_harness: AppH
         "2026-06-19T10:00:00Z",
         "2026-06-19T11:00:00Z",
     ]
+    assert by_stage[str(first)]["state"] == "ready"
     assert samples[0] == {
         "hour_utc": "2026-06-19T08:00:00Z",
         "temperature_c": 8.5,
@@ -289,11 +294,110 @@ def test_activity_weather_reuses_cache_filled_by_another_users_sync(
     owner.run(provider)
     neighbour = World(api_harness, "neighbour@example.test")
     stage = neighbour.add_stage(make_gpx(_START, 3))
+    _start(neighbour)
+    second = FakeProvider()
 
+    neighbour.run(second)
     body = neighbour.client.get(f"/api/v1/projects/{neighbour.project_id}/weather").json()
 
+    assert second.calls == []
     assert body["stages"][0]["stage_id"] == str(stage)
     assert len(body["stages"][0]["samples"]) == 4
+
+
+def test_activity_weather_reports_needs_sync_before_the_first_sync(
+    api_harness: AppHarness,
+) -> None:
+    _available(api_harness)
+    world = World(api_harness)
+    stage = world.add_stage(make_gpx(_START, 3))
+
+    body = world.client.get(f"/api/v1/projects/{world.project_id}/weather").json()
+
+    assert body["stages"] == [
+        {"stage_id": str(stage), "state": "needs_sync", "skip_reason": None, "samples": []}
+    ]
+
+
+def test_activity_weather_reports_ready_and_skip_reasons_per_stage(
+    api_harness: AppHarness,
+) -> None:
+    provider = _available(api_harness)
+    world = World(api_harness)
+    ready = world.add_stage(make_gpx(_START, 3))
+    untimed = world.add_stage(make_gpx(None, 2))
+    too_long = world.add_stage(make_gpx(_START, 2, step_min=60 * 24 * 15))
+    _start(world)
+    world.run(provider)
+
+    body = world.client.get(f"/api/v1/projects/{world.project_id}/weather").json()
+
+    states = {s["stage_id"]: (s["state"], s["skip_reason"]) for s in body["stages"]}
+    assert states == {
+        str(ready): ("ready", None),
+        str(untimed): ("skipped", "no_data"),
+        str(too_long): ("skipped", "too_long"),
+    }
+
+
+def test_activity_weather_reports_needs_sync_after_the_trim_changed(
+    api_harness: AppHarness,
+) -> None:
+    provider = _available(api_harness)
+    world = World(api_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3))
+    _start(world)
+    world.run(provider)
+    with api_harness.session_factory() as db:
+        stage = db.get(Stage, stage_id)
+        assert stage is not None
+        stage.trim_start_s = 600.0
+        db.commit()
+
+    body = world.client.get(f"/api/v1/projects/{world.project_id}/weather").json()
+
+    assert body["stages"][0]["state"] == "needs_sync"
+    assert body["stages"][0]["samples"] == []
+
+
+def test_activity_weather_does_not_read_silver_and_survives_a_missing_object(
+    api_harness: AppHarness,
+) -> None:
+    provider = _available(api_harness)
+    world = World(api_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3))
+    other = world.add_stage(make_gpx(_START, 2, lat0=48.0))
+    _start(world)
+    world.run(provider)
+    with api_harness.session_factory() as db:
+        for sid in (stage_id, other):
+            stage = db.get(Stage, sid)
+            assert stage is not None
+            api_harness.store.delete(stage.silver_object_key)
+
+    response = world.client.get(f"/api/v1/projects/{world.project_id}/weather")
+
+    assert response.status_code == 200
+    assert [len(s["samples"]) for s in response.json()["stages"]] == [4, 3]
+
+
+def test_activity_weather_shows_an_unreadable_stage_as_skipped(api_harness: AppHarness) -> None:
+    provider = _available(api_harness)
+    world = World(api_harness)
+    good = world.add_stage(make_gpx(_START, 2))
+    broken = world.add_stage(make_gpx(_START, 2, lat0=48.0))
+    with api_harness.session_factory() as db:
+        stage = db.get(Stage, broken)
+        assert stage is not None
+        api_harness.store.delete(stage.silver_object_key)
+    _start(world)
+    world.run(provider)
+
+    response = world.client.get(f"/api/v1/projects/{world.project_id}/weather")
+
+    assert response.status_code == 200
+    states = {s["stage_id"]: (s["state"], s["skip_reason"]) for s in response.json()["stages"]}
+    assert states == {str(good): ("ready", None), str(broken): ("skipped", "unreadable")}
 
 
 def test_activity_weather_is_empty_for_a_project_without_stages(api_harness: AppHarness) -> None:

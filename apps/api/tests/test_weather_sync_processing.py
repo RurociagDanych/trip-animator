@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import threading
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -14,112 +12,15 @@ from test_postgres_concurrency import (  # noqa: F401  # registers isolated Post
     pg_temp_db_url,
 )
 from trip_api.cli import run_ingest_worker_loop
-from trip_api.db import Stage, WeatherCache, WeatherSyncJob
-from trip_api.weather_provider import WeatherProviderError, WeatherQuotaError, WeatherRecord
-from trip_api.weather_sync import process_pending_weather_syncs
+from trip_api.db import Stage, WeatherStagePlan, WeatherStageSample, WeatherSyncJob
+from trip_api.weather_plan import stage_fingerprint
+from trip_api.weather_provider import WeatherProviderError, WeatherQuotaError
+from weather_support import FakeClock, FakeProvider, World, hours_of, make_gpx
 
 if TYPE_CHECKING:
     from conftest import AppHarness
 
 _START = datetime(2026, 6, 19, 8, 20, tzinfo=UTC)
-
-
-def make_gpx(
-    start: datetime | None,
-    count: int,
-    *,
-    step_min: int = 60,
-    lat0: float = 47.0,
-    lon0: float = 8.0,
-    dlat: float = 0.1,
-) -> bytes:
-    points = []
-    for i in range(count):
-        stamp = (
-            f"<time>{(start + timedelta(minutes=step_min * i)):%Y-%m-%dT%H:%M:%SZ}</time>"
-            if start is not None
-            else ""
-        )
-        points.append(
-            f'<trkpt lat="{lat0 + dlat * i:.5f}" lon="{lon0:.5f}"><ele>500</ele>{stamp}</trkpt>'
-        )
-    body = "".join(points)
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>'
-        '<gpx version="1.1" creator="pytest" xmlns="http://www.topografix.com/GPX/1/1">'
-        f"<trk><name>Weather stage</name><trkseg>{body}</trkseg></trk></gpx>"
-    ).encode()
-
-
-@dataclass
-class FakeProvider:
-    name: str = "fake"
-    errors: dict[int, Exception] = field(default_factory=dict)
-    on_call: Callable[[int], None] | None = None
-    calls: list[tuple[float, float, datetime]] = field(default_factory=list)
-
-    def fetch_hour(self, lat: float, lon: float, hour: datetime) -> WeatherRecord:
-        self.calls.append((lat, lon, hour))
-        number = len(self.calls)
-        if self.on_call is not None:
-            self.on_call(number)
-        if number in self.errors:
-            raise self.errors[number]
-        return WeatherRecord(
-            temperature_c=hour.hour + 0.5,
-            wind_speed_kmh=12.0,
-            wind_direction_deg=270.0,
-            precipitation_mm=0.0,
-            condition="Clear",
-            icon="clear-day",
-        )
-
-
-class World:
-    """One owner with one project in a harness, plus helpers to add stages and sync jobs."""
-
-    def __init__(self, harness: AppHarness, email: str = "weather@example.test") -> None:
-        self.harness = harness
-        self.user = harness.create_user(email)
-        self.client, csrf = harness.login_client(email)
-        self.headers = {"X-CSRF-Token": csrf}
-        self.project_id = uuid.UUID(
-            self.client.post(
-                "/api/v1/projects", json={"title": "Weather trip"}, headers=self.headers
-            ).json()["id"]
-        )
-
-    def add_stage(self, gpx: bytes) -> uuid.UUID:
-        response = self.client.post(
-            f"/api/v1/projects/{self.project_id}/gpx",
-            files={"file": ("stage.gpx", gpx, "application/gpx+xml")},
-            headers=self.headers,
-        )
-        assert response.status_code == 201, response.text
-        return uuid.UUID(response.json()["id"])
-
-    def queue_sync(self, **overrides: Any) -> uuid.UUID:
-        with self.harness.session_factory() as db:
-            job = WeatherSyncJob(
-                project_id=self.project_id, owner_user_id=self.user.id, **overrides
-            )
-            db.add(job)
-            db.commit()
-            return job.id
-
-    def run(self, provider: FakeProvider | None, **kwargs: Any) -> dict[str, int]:
-        with self.harness.session_factory() as db:
-            return process_pending_weather_syncs(db, self.harness.store, provider, **kwargs)
-
-    def job(self, job_id: uuid.UUID) -> WeatherSyncJob:
-        with self.harness.session_factory() as db:
-            job = db.get(WeatherSyncJob, job_id)
-            assert job is not None
-            return job
-
-    def cache_count(self) -> int:
-        with self.harness.session_factory() as db:
-            return int(db.scalar(select(func.count()).select_from(WeatherCache)) or 0)
 
 
 @pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])
@@ -128,22 +29,6 @@ def sync_harness(request: pytest.FixtureRequest, harness: AppHarness) -> AppHarn
         return harness
     app, settings, engine, sessions, store = request.getfixturevalue("pg_app_factory")()
     return type(harness)(app, settings, engine, sessions, store, db_path=harness.db_path)
-
-
-def _hours(provider: FakeProvider) -> list[int]:
-    return [hour.hour for _, _, hour in provider.calls]
-
-
-class FakeClock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def __call__(self) -> float:
-        return self.now
-
-    def ticking(self, provider: FakeProvider, seconds: float = 1.0) -> FakeProvider:
-        provider.on_call = lambda number: setattr(self, "now", self.now + seconds)
-        return provider
 
 
 def test_sync_fetches_each_hour_one_by_one_and_succeeds(sync_harness: AppHarness) -> None:
@@ -160,13 +45,13 @@ def test_sync_fetches_each_hour_one_by_one_and_succeeds(sync_harness: AppHarness
     assert job.skipped_stage_ids == []
     assert job.finished_at is not None
     assert job.lease_expires_at is None
-    assert _hours(provider) == [8, 9, 10, 11]
+    assert hours_of(provider) == [8, 9, 10, 11]
     assert world.cache_count() == 4
     assert result["claimed"] == 1
     assert result["succeeded"] == 1
 
 
-def test_provider_is_called_with_cell_coordinates_and_full_hours(
+def test_provider_is_called_with_cell_coordinates_and_fullhours_of(
     sync_harness: AppHarness,
 ) -> None:
     world = World(sync_harness)
@@ -233,7 +118,7 @@ def test_stage_without_gps_is_skipped(sync_harness: AppHarness) -> None:
     assert provider.calls == []
 
 
-def test_trims_limit_the_sampled_hours(sync_harness: AppHarness) -> None:
+def test_trims_limit_the_sampledhours_of(sync_harness: AppHarness) -> None:
     world = World(sync_harness)
     stage_id = world.add_stage(
         make_gpx(datetime(2026, 6, 19, 8, 0, tzinfo=UTC), 24, step_min=10, dlat=0.001)
@@ -249,7 +134,7 @@ def test_trims_limit_the_sampled_hours(sync_harness: AppHarness) -> None:
 
     world.run(provider)
 
-    assert _hours(provider) == [9, 10, 11]
+    assert hours_of(provider) == [9, 10, 11]
 
 
 def test_quota_error_fails_the_sync_keeps_cached_hours_and_a_retry_fetches_the_rest(
@@ -272,7 +157,7 @@ def test_quota_error_fails_the_sync_keeps_cached_hours_and_a_retry_fetches_the_r
     world.queue_sync()
     retry = FakeProvider()
     world.run(retry)
-    assert _hours(retry) == [10, 11]
+    assert hours_of(retry) == [10, 11]
     assert world.cache_count() == 4
 
 
@@ -374,7 +259,7 @@ def test_running_job_with_an_expired_lease_is_reclaimed_and_resumes_from_the_cac
     job = world.job(job_id)
     assert job.status == "succeeded"
     assert job.attempt_count == 2
-    assert _hours(provider) == [10, 11]
+    assert hours_of(provider) == [10, 11]
 
 
 def test_job_past_the_attempt_cap_fails_without_calling_the_provider(
@@ -422,7 +307,7 @@ def test_stop_request_requeues_the_job_and_keeps_its_progress(sync_harness: AppH
 
     resumed = FakeProvider()
     world.run(resumed)
-    assert _hours(resumed) == [9, 10, 11]
+    assert hours_of(resumed) == [9, 10, 11]
     assert world.job(job_id).status == "succeeded"
 
 
@@ -460,7 +345,7 @@ def test_worker_loop_picks_up_a_queued_sync(harness: AppHarness) -> None:
     )
 
     assert world.job(job_id).status == "succeeded"
-    assert _hours(provider) == [8, 9, 10]
+    assert hours_of(provider) == [8, 9, 10]
 
 
 @pytest.mark.postgres
@@ -558,13 +443,13 @@ def test_budget_yield_requeues_keeps_progress_and_does_not_count_an_attempt(
     assert len({hour for _, _, hour in provider.calls}) == 10
 
 
-def test_a_spent_budget_still_allows_one_request_per_run(sync_harness: AppHarness) -> None:
+def test_a_spent_budget_still_allows_one_unit_of_work_per_run(sync_harness: AppHarness) -> None:
     world = World(sync_harness)
     world.add_stage(make_gpx(_START, 2))
     job_id = world.queue_sync()
     provider = FakeProvider()
 
-    for expected in (1, 2):
+    for expected in (0, 1, 2):
         world.run(provider, budget_s=0.0)
         assert len(provider.calls) == expected
         assert world.job(job_id).status == "queued"
@@ -584,7 +469,7 @@ def test_worker_loop_applies_the_configured_budget_per_iteration(harness: AppHar
     run_ingest_worker_loop(
         harness.settings.model_copy(update={"weather_sync_budget_s": 0.0}),
         poll_interval_s=0.01,
-        max_iterations=2,
+        max_iterations=3,
         weather_provider=provider,
     )
 
@@ -649,3 +534,145 @@ def test_claim_skips_a_queued_row_that_another_session_has_locked(
     assert finished
     assert results[0]["claimed"] == 0
     assert provider.calls == []
+
+
+def test_sync_stores_the_stage_samples_with_the_stage_fingerprint(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3, lat0=47.0123, lon0=8.0471))
+    world.queue_sync()
+
+    world.run(FakeProvider())
+
+    with sync_harness.session_factory() as db:
+        stage = db.get(Stage, stage_id)
+        assert stage is not None
+        plan = db.get(WeatherStagePlan, stage_id)
+        samples = db.scalars(
+            select(WeatherStageSample)
+            .where(WeatherStageSample.stage_id == stage_id)
+            .order_by(WeatherStageSample.hour_utc)
+        ).all()
+        assert plan is not None
+        assert (plan.fingerprint, plan.skip_reason) == (stage_fingerprint(stage), None)
+        assert [s.hour_utc.hour for s in samples] == [8, 9, 10, 11]
+        assert (samples[0].lat_cell, samples[0].lon_cell) == (47.0, 8.05)
+
+
+def test_resumed_slices_do_not_read_silver_again(
+    sync_harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.weather_sync as weather_sync
+
+    planned: list[uuid.UUID] = []
+    real = weather_sync.plan_stage
+
+    def counting(store: Any, stage: Stage) -> Any:
+        planned.append(stage.id)
+        return real(store, stage)
+
+    monkeypatch.setattr(weather_sync, "plan_stage", counting)
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3))
+    world.add_stage(make_gpx(_START, 3, lat0=48.0))
+    job_id = world.queue_sync()
+    provider = FakeProvider()
+
+    for _ in range(20):
+        world.run(provider, budget_s=0.0)
+        if world.job(job_id).status == "succeeded":
+            break
+
+    assert world.job(job_id).status == "succeeded"
+    assert len(planned) == 2
+    assert len(provider.calls) == 8
+
+
+def test_planning_counts_against_the_budget_and_keeps_its_progress(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    for lat0 in (47.0, 48.0, 49.0):
+        world.add_stage(make_gpx(_START, 2, lat0=lat0))
+    job_id = world.queue_sync()
+    provider = FakeProvider()
+
+    first = world.run(provider, budget_s=0.0)
+
+    assert first["requeued"] == 1
+    assert provider.calls == []
+    with sync_harness.session_factory() as db:
+        assert db.scalar(select(func.count()).select_from(WeatherStagePlan)) == 1
+    assert world.job(job_id).attempt_count == 0
+
+
+def test_unreadable_silver_skips_only_that_stage(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    good = world.add_stage(make_gpx(_START, 2))
+    broken = world.add_stage(make_gpx(_START, 2, lat0=48.0))
+    with sync_harness.session_factory() as db:
+        stage = db.get(Stage, broken)
+        assert stage is not None
+        sync_harness.store.delete(stage.silver_object_key)
+    job_id = world.queue_sync()
+    provider = FakeProvider()
+
+    world.run(provider)
+
+    job = world.job(job_id)
+    assert (job.status, job.error_code) == ("succeeded", None)
+    assert job.skipped_stage_ids == [str(broken)]
+    assert (job.stages_total, job.stages_done) == (1, 1)
+    assert hours_of(provider) == [8, 9, 10]
+    with sync_harness.session_factory() as db:
+        plan = db.get(WeatherStagePlan, broken)
+        assert plan is not None
+        assert plan.skip_reason == "unreadable"
+        assert db.get(WeatherStagePlan, good) is not None
+
+
+def test_stage_over_the_hour_cap_is_skipped_and_not_counted(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    long_stage = world.add_stage(make_gpx(_START, 2, step_min=60 * 24 * 15))
+    short_stage = world.add_stage(make_gpx(_START, 2))
+    job_id = world.queue_sync()
+    provider = FakeProvider()
+
+    world.run(provider)
+
+    job = world.job(job_id)
+    assert job.skipped_stage_ids == [str(long_stage)]
+    assert str(short_stage) not in job.skipped_stage_ids
+    assert (job.stages_total, job.stages_done) == (1, 1)
+    assert hours_of(provider) == [8, 9, 10]
+    with sync_harness.session_factory() as db:
+        plan = db.get(WeatherStagePlan, long_stage)
+        assert plan is not None
+        assert plan.skip_reason == "too_long"
+
+
+def test_a_changed_trim_replans_the_stage_on_the_next_sync(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(
+        make_gpx(datetime(2026, 6, 19, 8, 0, tzinfo=UTC), 24, step_min=10, dlat=0.001)
+    )
+    world.queue_sync()
+    world.run(FakeProvider())
+    with sync_harness.session_factory() as db:
+        stage = db.get(Stage, stage_id)
+        assert stage is not None
+        stage.trim_start_s = 75 * 60.0
+        stage.trim_end_s = 150 * 60.0
+        db.commit()
+    world.queue_sync()
+
+    world.run(FakeProvider())
+
+    with sync_harness.session_factory() as db:
+        hours = db.scalars(
+            select(WeatherStageSample.hour_utc)
+            .where(WeatherStageSample.stage_id == stage_id)
+            .order_by(WeatherStageSample.hour_utc)
+        ).all()
+    assert [h.hour for h in hours] == [9, 10, 11]

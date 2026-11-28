@@ -953,8 +953,14 @@ class WeatherSampleOut(BaseModel):
     provider: str
 
 
+WeatherStageState = Literal["ready", "needs_sync", "skipped"]
+WeatherSkipReason = Literal["no_data", "too_long", "unreadable"]
+
+
 class StageWeatherOut(BaseModel):
     stage_id: uuid.UUID
+    state: WeatherStageState
+    skip_reason: WeatherSkipReason | None = None
     samples: list[WeatherSampleOut]
 
 
