@@ -290,7 +290,7 @@ export interface RenderSpecV2 {
   stage_camera_overrides: Record<string, StageCameraOverride>;
   settlement_label_mode: SettlementLabelMode;
   stage_settlement_label_modes: Record<string, SettlementLabelMode>;
-  statistics_panel: StatisticsPanelConfig;
+  statistics_panels: StatisticsPanelConfig[];
   is_preview: boolean;
   color_by: ColorByMode;
   terrain_exaggeration: number;
@@ -1068,7 +1068,7 @@ export function createDefaultRenderSpecV2(): RenderSpecV2 {
     stage_camera_overrides: {},
     settlement_label_mode: "uniform",
     stage_settlement_label_modes: {},
-    statistics_panel: createDefaultStatisticsPanelConfig(),
+    statistics_panels: [createDefaultStatisticsPanelConfig()],
     is_preview: false,
     color_by: "stage",
     terrain_exaggeration: 1.4,
@@ -1222,13 +1222,51 @@ function normalizeMarkedTrailTypes(raw: unknown): MarkedTrailType[] {
   return [...unique];
 }
 
-export function normalizeRenderSpecV2(raw?: Partial<RenderSpecV2> | null): RenderSpecV2 {
+export const MAX_STATISTICS_PANELS = 2;
+
+type LegacyRenderSpecInput = Partial<RenderSpecV2> & {
+  statistics_panel?: Partial<StatisticsPanelConfig> | null;
+};
+
+function normalizeStatisticsPanel(rawPanel: unknown): StatisticsPanelConfig {
+  const defaults = createDefaultStatisticsPanelConfig();
+  const panel: Partial<StatisticsPanelConfig> =
+    rawPanel && typeof rawPanel === "object" ? (rawPanel as Partial<StatisticsPanelConfig>) : {};
+  const metrics = Array.isArray(panel.metrics)
+    ? panel.metrics.filter((m): m is StatisticMetric => VALID_STATISTIC_METRIC_SET.has(m))
+    : [];
+  return {
+    ...defaults,
+    ...panel,
+    collision_avoidance:
+      typeof panel.collision_avoidance === "boolean"
+        ? panel.collision_avoidance
+        : defaults.collision_avoidance,
+    metrics: metrics.length > 0 ? metrics : [...defaults.metrics],
+  };
+}
+
+function normalizeStatisticsPanels(raw: LegacyRenderSpecInput): StatisticsPanelConfig[] {
+  const rawPanels: unknown[] = Array.isArray(raw.statistics_panels)
+    ? raw.statistics_panels
+    : raw.statistics_panel
+      ? [raw.statistics_panel]
+      : [];
+  const panels: StatisticsPanelConfig[] = [];
+  for (const rawPanel of rawPanels) {
+    const panel = normalizeStatisticsPanel(rawPanel);
+    if (panels.some((existing) => existing.position === panel.position)) continue;
+    panels.push(panel);
+    if (panels.length === MAX_STATISTICS_PANELS) break;
+  }
+  return panels.length > 0 ? panels : [createDefaultStatisticsPanelConfig()];
+}
+
+export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): RenderSpecV2 {
   const defaults = createDefaultRenderSpecV2();
   if (!raw || typeof raw !== "object") {
     return defaults;
   }
-  const panelDefaults = defaults.statistics_panel;
-  const rawPanel = raw.statistics_panel;
   const fps: RenderFps =
     typeof raw.fps === "number" && VALID_FPS_SET.has(raw.fps as RenderFps)
       ? (raw.fps as RenderFps)
@@ -1308,13 +1346,11 @@ export function normalizeRenderSpecV2(raw?: Partial<RenderSpecV2> | null): Rende
         .filter((kf): kf is CameraKeyframe => kf !== null)
         .sort((a, b) => a.progress - b.progress)
     : [];
-  const filteredMetrics = Array.isArray(rawPanel?.metrics)
-    ? rawPanel.metrics.filter((m): m is StatisticMetric => VALID_STATISTIC_METRIC_SET.has(m))
-    : [];
-
+  const rest = { ...raw };
+  delete rest.statistics_panel;
   return {
     ...defaults,
-    ...raw,
+    ...rest,
     version: 2,
     resolution,
     fps,
@@ -1368,14 +1404,6 @@ export function normalizeRenderSpecV2(raw?: Partial<RenderSpecV2> | null): Rende
         ([, mode]) => mode === "uniform" || mode === "follow_zoom",
       ),
     ),
-    statistics_panel: {
-      ...panelDefaults,
-      ...(rawPanel ?? {}),
-      collision_avoidance:
-        typeof rawPanel?.collision_avoidance === "boolean"
-          ? rawPanel.collision_avoidance
-          : panelDefaults.collision_avoidance,
-      metrics: filteredMetrics.length > 0 ? filteredMetrics : [...panelDefaults.metrics],
-    },
+    statistics_panels: normalizeStatisticsPanels(raw),
   };
 }

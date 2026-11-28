@@ -5,7 +5,7 @@ import {
   createRouter,
   RouterProvider,
 } from "@tanstack/react-router";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ExportPanel } from "../components/editor/ExportPanel";
 import { InspectorPanel } from "../components/editor/InspectorPanel";
@@ -15,6 +15,7 @@ import { StatisticsHud } from "../components/stage/StatisticsHud";
 import {
   ALL_STATISTIC_METRICS,
   createDefaultRenderSpecV2,
+  type RenderSpecV2,
   type StageCameraOverride,
   type StageOut,
 } from "../lib/api/types";
@@ -176,14 +177,14 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       );
       expect(hudColorInputs).toHaveLength(2);
       fireEvent.change(hudColorInputs[0]!, { target: { value: "#f8fafc" } });
-      expect(onUpdateHud).toHaveBeenCalledWith({ text_color: "#f8fafc" });
+      expect(onUpdateHud).toHaveBeenCalledWith(0, { text_color: "#f8fafc" });
 
       fireEvent.change(hudColorInputs[1]!, { target: { value: "#020617" } });
-      expect(onUpdateHud).toHaveBeenCalledWith({ background_color: "#020617" });
+      expect(onUpdateHud).toHaveBeenCalledWith(0, { background_color: "#020617" });
 
       const collisionToggle = screen.getByLabelText(/Auto-avoid route collision/i);
       fireEvent.click(collisionToggle);
-      expect(onUpdateHud).toHaveBeenCalledWith({ collision_avoidance: false });
+      expect(onUpdateHud).toHaveBeenCalledWith(0, { collision_avoidance: false });
 
       rerender(
         <QueryClientProvider client={qc}>
@@ -728,7 +729,7 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
 
       const { container, rerender } = render(
         <StatisticsHud
-          config={{ ...spec.statistics_panel, enabled: false }}
+          config={{ ...spec.statistics_panels[0]!, enabled: false }}
           units="metric"
           state={state}
         />,
@@ -738,7 +739,7 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       rerender(
         <StatisticsHud
           config={{
-            ...spec.statistics_panel,
+            ...spec.statistics_panels[0]!,
             enabled: true,
             position: "top",
             time_zone: "UTC",
@@ -761,7 +762,7 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       rerender(
         <StatisticsHud
           config={{
-            ...spec.statistics_panel,
+            ...spec.statistics_panels[0]!,
             enabled: true,
             position: "right",
             time_zone: "UTC",
@@ -915,6 +916,80 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
     });
   });
 
+  describe("InspectorPanel statistics panels", () => {
+    function renderHudSection(spec: RenderSpecV2, onUpdateSpec = vi.fn(), onUpdateHud = vi.fn()) {
+      render(
+        <QueryClientProvider client={makeQueryClient()}>
+          <InspectorPanel
+            projectId="proj-1"
+            section="hud"
+            spec={spec}
+            stageCount={1}
+            onSelectSection={vi.fn()}
+            onUpdateSpec={onUpdateSpec}
+            onUpdateHud={onUpdateHud}
+            onFlushSave={async () => true}
+          />
+        </QueryClientProvider>,
+      );
+      return { onUpdateSpec, onUpdateHud };
+    }
+
+    function twoPanelSpec(): RenderSpecV2 {
+      const spec = createDefaultRenderSpecV2();
+      spec.statistics_panels = [
+        { ...spec.statistics_panels[0]!, position: "top" },
+        { ...spec.statistics_panels[0]!, position: "bottom" },
+      ];
+      return spec;
+    }
+
+    it("shows one section for a default spec, with an add control and no remove control", () => {
+      renderHudSection(createDefaultRenderSpecV2());
+      expect(screen.getAllByRole("group", { name: /Statistics panel/ })).toHaveLength(1);
+      expect(screen.queryByRole("button", { name: /Remove statistics panel/ })).toBeNull();
+      expect(screen.getByRole("button", { name: "Add statistics panel" })).toBeInTheDocument();
+    });
+
+    it("adds a second panel at the free position with default settings", () => {
+      const { onUpdateSpec } = renderHudSection(createDefaultRenderSpecV2());
+      fireEvent.click(screen.getByRole("button", { name: "Add statistics panel" }));
+      expect(onUpdateSpec).toHaveBeenCalledTimes(1);
+      const patch = onUpdateSpec.mock.calls[0]![0] as Partial<RenderSpecV2>;
+      expect(patch.statistics_panels?.map((panel) => panel.position)).toEqual(["top", "bottom"]);
+    });
+
+    it("hides the add control at two panels and removes the addressed panel", () => {
+      const { onUpdateSpec } = renderHudSection(twoPanelSpec());
+      expect(screen.getAllByRole("group", { name: /Statistics panel/ })).toHaveLength(2);
+      expect(screen.queryByRole("button", { name: "Add statistics panel" })).toBeNull();
+
+      fireEvent.click(screen.getByRole("button", { name: "Remove statistics panel 1" }));
+      const patch = onUpdateSpec.mock.calls[0]![0] as Partial<RenderSpecV2>;
+      expect(patch.statistics_panels?.map((panel) => panel.position)).toEqual(["bottom"]);
+    });
+
+    it("routes edits to the panel whose section they belong to", () => {
+      const { onUpdateHud } = renderHudSection(twoPanelSpec());
+      const second = screen.getByRole("group", { name: "Statistics panel 2" });
+      fireEvent.click(within(second).getByLabelText(/Auto-avoid route collision/i));
+      expect(onUpdateHud).toHaveBeenCalledWith(1, { collision_avoidance: false });
+    });
+
+    it("renders a single timezone datalist for two panels", () => {
+      renderHudSection(twoPanelSpec());
+      expect(document.querySelectorAll("datalist#iana-timezones")).toHaveLength(1);
+    });
+
+    it("disables the position taken by the other panel", () => {
+      renderHudSection(twoPanelSpec());
+      const first = screen.getByRole("group", { name: "Statistics panel 1" });
+      const options = within(first).getAllByRole("option") as HTMLOptionElement[];
+      const disabled = options.filter((option) => option.disabled).map((option) => option.value);
+      expect(disabled).toEqual(["bottom"]);
+    });
+  });
+
   describe("Wave 2.2 Studio UI controls (Inspector, StoryTrackStrip, TelemetryChart, StageSidebar)", () => {
     it("supports new Route/Camera/HUD controls and excludes A7 Export UI", () => {
       const onUpdateSpec = vi.fn();
@@ -1007,7 +1082,7 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       render(
         <StatisticsHud
           config={{
-            ...spec.statistics_panel,
+            ...spec.statistics_panels[0]!,
             enabled: true,
             metrics: ["grade", "hr", "power", "vam"],
           }}

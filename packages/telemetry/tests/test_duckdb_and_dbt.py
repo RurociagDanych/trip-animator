@@ -591,7 +591,7 @@ def test_render_spec_v2_extended_bounds_and_backward_compatibility() -> None:
     assert parsed.show_photos is True
     assert parsed.photo_display_seconds == 3.0
     assert parsed.pause_on_photo is False
-    assert parsed.statistics_panel.collision_avoidance is True
+    assert parsed.statistics_panels[0].collision_avoidance is True
 
     extended = RenderSpecV2(
         duration_seconds=180.0,

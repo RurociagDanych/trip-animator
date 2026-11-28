@@ -1,8 +1,14 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { createDefaultRenderSpecV2, type PanelPosition } from "../lib/api/types";
+import {
+  createDefaultRenderSpecV2,
+  createDefaultStatisticsPanelConfig,
+  type PanelPosition,
+  type RenderSpecV2,
+} from "../lib/api/types";
 import {
   projectLngLatToScreen,
+  estimateStatisticsHudSize,
   rectsIntersect,
   solveStageLayout,
 } from "../lib/geo/layout";
@@ -68,8 +74,8 @@ describe("Geo layout & collision solver (layout.ts)", () => {
           const spec = createDefaultRenderSpecV2();
           spec.camera_mode = "fit-track";
           spec.elevation_chart_overlay = elevOverlay;
-          spec.statistics_panel.position = position;
-          spec.statistics_panel.scale = scale;
+          spec.statistics_panels[0]!.position = position;
+          spec.statistics_panels[0]!.scale = scale;
 
           const evaluated = evaluateTimeline([stage], spec, 0.5);
           const layout = solveStageLayout({
@@ -116,8 +122,8 @@ describe("Geo layout & collision solver (layout.ts)", () => {
         const spec = createDefaultRenderSpecV2();
         spec.camera_mode = "fit-track";
         spec.elevation_chart_overlay = true;
-        spec.statistics_panel.enabled = true;
-        spec.statistics_panel.position = pos;
+        spec.statistics_panels[0]!.enabled = true;
+        spec.statistics_panels[0]!.position = pos;
 
         const evaluated = evaluateTimeline([stage], spec, 0.5);
         const layout = solveStageLayout({
@@ -132,7 +138,7 @@ describe("Geo layout & collision solver (layout.ts)", () => {
         });
 
         const boxes = [
-          layout.hud?.rect,
+          layout.huds[0]?.rect,
           layout.elevation?.rect,
           layout.photoCard?.rect,
           layout.watermarkRect,
@@ -169,8 +175,8 @@ describe("Geo layout & collision solver (layout.ts)", () => {
     ]);
     const spec = createDefaultRenderSpecV2();
     spec.camera_mode = "follow-marker";
-    spec.statistics_panel.position = "top";
-    spec.statistics_panel.collision_avoidance = true;
+    spec.statistics_panels[0]!.position = "top";
+    spec.statistics_panels[0]!.collision_avoidance = true;
 
     const evaluated = evaluateTimeline([stage], spec, 0.5);
     const centeredFollowCamera = {
@@ -192,7 +198,7 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       followCamera: centeredFollowCamera,
       travelDurationS: 20,
     });
-    expect(centeredRun.hud?.slot).toBe("top-center");
+    expect(centeredRun.huds[0]?.slot).toBe("top-center");
 
     const collidingFollowCamera = {
       center: [evaluated.markerPosition[0], evaluated.markerPosition[1] - 0.34] as [number, number],
@@ -226,12 +232,12 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       travelDurationS: 20,
     });
 
-    expect(run1.hud).toEqual(run2.hud);
-    expect(run1.hud?.slot).not.toBe("top-center");
+    expect(run1.huds).toEqual(run2.huds);
+    expect(run1.huds[0]?.slot).not.toBe("top-center");
 
     const disabledSpec = {
       ...spec,
-      statistics_panel: { ...spec.statistics_panel, collision_avoidance: false },
+      statistics_panels: [{ ...spec.statistics_panels[0]!, collision_avoidance: false }],
     };
     const disabledRun = solveStageLayout({
       stages: [stage],
@@ -245,7 +251,7 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       followCamera: collidingFollowCamera,
       travelDurationS: 20,
     });
-    expect(disabledRun.hud?.slot).toBe("top-center");
+    expect(disabledRun.huds[0]?.slot).toBe("top-center");
   });
 
   it("places polaroid/cinematic photo cards, chapter cards, finale poster, and climb callouts without collisions", () => {
@@ -291,7 +297,7 @@ describe("Geo layout & collision solver (layout.ts)", () => {
         expect(layout.finalePoster).not.toBeNull();
 
         const boxes = [
-          layout.hud?.rect,
+          layout.huds[0]?.rect,
           layout.elevation?.rect,
           layout.photoCard?.rect,
           layout.chapterCard?.rect,
@@ -350,5 +356,202 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       ],
     });
     expect(filteredLayout.climbCallouts.map((c) => c.id)).toEqual(["c-on-screen"]);
+  });
+});
+
+describe("Layout solver with two statistics panels", () => {
+  const stage = makeLinearStage([
+    makePoint(0.4, -1.5, 0, 0),
+    makePoint(0.4, 0, 166_500, 16_650),
+    makePoint(0.4, 1.5, 333_000, 33_300),
+  ]);
+
+  function twoPanelSpec(first: PanelPosition, second: PanelPosition): RenderSpecV2 {
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "fit-track";
+    spec.statistics_panels = [
+      { ...createDefaultStatisticsPanelConfig(), position: first },
+      { ...createDefaultStatisticsPanelConfig(), position: second },
+    ];
+    return spec;
+  }
+
+  function solve(
+    spec: RenderSpecV2,
+    options: { viewportW?: number; viewportH?: number; hasActivePhoto?: boolean } = {},
+  ) {
+    const evaluated = evaluateTimeline([stage], spec, 0.5);
+    return solveStageLayout({
+      stages: [stage],
+      spec,
+      evaluated,
+      viewportW: options.viewportW ?? 1920,
+      viewportH: options.viewportH ?? 1080,
+      compact: false,
+      isPreview: false,
+      hasActivePhoto: options.hasActivePhoto ?? false,
+    });
+  }
+
+  it("exposes one placement per panel in spec order", () => {
+    const layout = solve(twoPanelSpec("top", "bottom"));
+    expect(layout.huds).toHaveLength(2);
+    expect(layout.huds[0]?.slot).toBe("top-center");
+    expect(layout.huds[1]?.slot).toBe("bottom-center");
+    expect(rectsIntersect(layout.huds[0]!.rect, layout.huds[1]!.rect)).toBe(false);
+  });
+
+  it("keeps a null placement for a disabled panel without shifting the other", () => {
+    const spec = twoPanelSpec("top", "bottom");
+    spec.statistics_panels[0]!.enabled = false;
+    const layout = solve(spec);
+    expect(layout.huds[0]).toBeNull();
+    expect(layout.huds[1]?.slot).toBe("bottom-center");
+  });
+
+  it("reserves fit padding at both edges for a top and a bottom panel", () => {
+    const layout = solve(twoPanelSpec("top", "bottom"));
+    const [top, bottom] = layout.huds;
+    expect(layout.fitPadding.top).toBeGreaterThanOrEqual(top!.rect.y + top!.rect.height);
+    expect(layout.fitPadding.bottom).toBeGreaterThanOrEqual(1080 - bottom!.rect.y);
+  });
+
+  it("moves the second panel off the first when their nominal slots collide", () => {
+    const spec = twoPanelSpec("top", "left");
+    const layout = solve(spec, { viewportW: 360, viewportH: 360 });
+    const [first, second] = layout.huds;
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(rectsIntersect(first!.rect, second!.rect)).toBe(false);
+  });
+
+  it("keeps the elevation overlay and photo card clear of both panels", () => {
+    const spec = twoPanelSpec("top", "bottom");
+    spec.elevation_chart_overlay = true;
+    const layout = solve(spec, { hasActivePhoto: true });
+    const rects = [
+      layout.huds[0]!.rect,
+      layout.huds[1]!.rect,
+      layout.elevation!.rect,
+      layout.photoCard!.rect,
+    ];
+    for (let i = 0; i < rects.length; i++) {
+      for (let j = i + 1; j < rects.length; j++) {
+        expect(rectsIntersect(rects[i]!, rects[j]!)).toBe(false);
+      }
+    }
+  });
+
+  it("reserves activity chip space only for the first enabled panel", () => {
+    const spec = twoPanelSpec("top", "bottom");
+    const [firstConfig, secondConfig] = spec.statistics_panels;
+    const withChip = estimateStatisticsHudSize(firstConfig!, false, true);
+    const withoutChip = estimateStatisticsHudSize(secondConfig!, false, false, 1920, null, 1080);
+    expect(withChip.width).toBeGreaterThan(withoutChip.width);
+
+    const layout = solve(spec);
+    expect(layout.huds[0]!.rect.width).toBe(withChip.width);
+    expect(layout.huds[1]!.rect.width).toBe(withoutChip.width);
+
+    spec.statistics_panels[0]!.enabled = false;
+    const afterDisable = solve(spec);
+    expect(afterDisable.huds[1]!.rect.width).toBe(withChip.width);
+  });
+
+  it("never overlaps panels and the elevation overlay across viewports and positions", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 900, max: 1920 }),
+        fc.integer({ min: 600, max: 1080 }),
+        fc.constantFrom<[PanelPosition, PanelPosition]>(
+          ["top", "bottom"],
+          ["bottom", "top"],
+          ["top", "left"],
+          ["bottom", "right"],
+          ["left", "right"],
+        ),
+        fc.boolean(),
+        (viewportW, viewportH, [first, second], elevOverlay) => {
+          const spec = twoPanelSpec(first, second);
+          spec.elevation_chart_overlay = elevOverlay;
+          const layout = solve(spec, { viewportW, viewportH });
+          const rects = [layout.huds[0]?.rect, layout.huds[1]?.rect, layout.elevation?.rect].filter(
+            (rect): rect is NonNullable<typeof rect> => Boolean(rect),
+          );
+          for (let i = 0; i < rects.length; i++) {
+            for (let j = i + 1; j < rects.length; j++) {
+              expect(rectsIntersect(rects[i]!, rects[j]!)).toBe(false);
+            }
+          }
+        },
+      ),
+      { numRuns: 60 },
+    );
+  });
+
+  const EXPORT_SIZES: [number, number][] = [
+    [1920, 1080],
+    [1280, 720],
+    [1080, 1080],
+    [1080, 1920],
+    [720, 1280],
+  ];
+
+  it("keeps cards and legend clear of both panels at the export sizes", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...EXPORT_SIZES),
+        fc.constantFrom<[PanelPosition, PanelPosition]>(
+          ["top", "bottom"],
+          ["bottom", "top"],
+          ["top", "left"],
+          ["top", "right"],
+          ["bottom", "left"],
+          ["bottom", "right"],
+          ["left", "right"],
+        ),
+        fc.constantFrom("fit-track" as const, "follow-marker" as const),
+        fc.constantFrom("corner" as const, "polaroid" as const, "cinematic" as const),
+        fc.boolean(),
+        fc.boolean(),
+        fc.double({ min: 0.05, max: 0.95, noNaN: true }),
+        ([viewportW, viewportH], [first, second], cameraMode, cardStyle, elev, compact, progress) => {
+          const spec = twoPanelSpec(first, second);
+          spec.camera_mode = cameraMode;
+          spec.photo_card_style = cardStyle;
+          spec.elevation_chart_overlay = elev;
+          spec.color_by = "grade";
+          const evaluated = evaluateTimeline([stage], spec, progress);
+          const layout = solveStageLayout({
+            stages: [stage],
+            spec,
+            evaluated,
+            viewportW,
+            viewportH,
+            compact,
+            isPreview: false,
+            hasActivePhoto: true,
+            hasActiveChapterCard: true,
+            followCamera:
+              cameraMode === "follow-marker"
+                ? { center: evaluated.markerPosition, zoom: 9.5, pitch: 0, bearing: 0 }
+                : undefined,
+          });
+          const panelRects = layout.huds.map((hud) => hud!.rect);
+          const elevationRect = layout.elevation?.rect;
+          for (const card of [
+            layout.photoCard!.rect,
+            layout.chapterCard!.rect,
+            layout.colorLegend!.rect,
+          ]) {
+            for (const panelRect of panelRects) {
+              expect(rectsIntersect(card, panelRect)).toBe(false);
+            }
+            if (elevationRect) expect(rectsIntersect(card, elevationRect)).toBe(false);
+          }
+        },
+      ),
+      { numRuns: 400 },
+    );
   });
 });

@@ -1,7 +1,11 @@
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createDefaultRenderSpecV2, type ClimbHighlightOut } from "../lib/api/types";
+import {
+  createDefaultRenderSpecV2,
+  createDefaultStatisticsPanelConfig,
+  type ClimbHighlightOut,
+} from "../lib/api/types";
 import { rectsIntersect, solveStageLayout, type Rect } from "../lib/geo/layout";
 import { computeAdaptiveFollowCamera, evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
 import { TripStageCanvas, type TripStageCanvasHandle } from "../components/stage/TripStageCanvas";
@@ -389,8 +393,8 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     const spec = createDefaultRenderSpecV2();
     spec.camera_mode = "fit-track";
     spec.color_by = "grade";
-    spec.statistics_panel.enabled = true;
-    spec.statistics_panel.position = "top";
+    spec.statistics_panels[0]!.enabled = true;
+    spec.statistics_panels[0]!.position = "top";
 
     const evaluated = evaluateTimeline([stage], spec, 0.5, { durationS: 20, isPreview: false });
     const expectedLayout = solveStageLayout({
@@ -422,8 +426,85 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     expect(legend.style.top).toBe(`${expectedLayout.colorLegend!.rect.y}px`);
     expect(legend.style.maxWidth).toBe(`${expectedLayout.colorLegend!.rect.width}px`);
 
-    expect(expectedLayout.hud).not.toBeNull();
-    expect(rectsIntersect(expectedLayout.colorLegend!.rect, expectedLayout.hud!.rect)).toBe(false);
+    expect(expectedLayout.huds[0]).not.toBeNull();
+    expect(rectsIntersect(expectedLayout.colorLegend!.rect, expectedLayout.huds[0]!.rect)).toBe(false);
+  });
+
+  it("renders one HUD per statistics panel at the solved slots", () => {
+    const stage = makeStage();
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "fit-track";
+    spec.statistics_panels = [
+      { ...createDefaultStatisticsPanelConfig(), position: "top", metrics: ["speed"] },
+      { ...createDefaultStatisticsPanelConfig(), position: "bottom", metrics: ["elevation"] },
+    ];
+
+    const evaluated = evaluateTimeline([stage], spec, 0.5, { durationS: 20, isPreview: false });
+    const expectedLayout = solveStageLayout({
+      stages: [stage],
+      spec,
+      evaluated,
+      viewportW: 1280,
+      viewportH: 720,
+      compact: false,
+      isPreview: false,
+      hasActivePhoto: false,
+      travelDurationS: 20,
+    });
+
+    render(
+      <TripStageCanvas
+        stages={[stage]}
+        spec={spec}
+        progressRatio={0.5}
+        durationS={20}
+        travelDurationS={20}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+
+    const huds = screen.getAllByTestId("statistics-hud");
+    expect(huds).toHaveLength(2);
+    expect(huds.map((hud) => hud.getAttribute("data-hud-position"))).toEqual(["top", "bottom"]);
+    expect(huds[0]!.style.top).toBe(`${expectedLayout.huds[0]!.rect.y}px`);
+    expect(huds[1]!.style.top).toBe(`${expectedLayout.huds[1]!.rect.y}px`);
+    expect(huds[0]).toHaveTextContent("Speed");
+    expect(huds[1]).toHaveTextContent("Elevation");
+  });
+
+  it("shows the activity chip only in the first enabled statistics panel", () => {
+    const stage = makeStage();
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "fit-track";
+    spec.statistics_panels = [
+      { ...createDefaultStatisticsPanelConfig(), position: "top", metrics: ["speed"] },
+      { ...createDefaultStatisticsPanelConfig(), position: "bottom", metrics: ["elevation"] },
+    ];
+    const props = {
+      stages: [stage],
+      progressRatio: 0.5,
+      durationS: 20,
+      travelDurationS: 20,
+      renderMode: "deterministic" as const,
+      exactSize: { width: 1280, height: 720 },
+    };
+
+    const { rerender } = render(<TripStageCanvas {...props} spec={spec} />);
+    let huds = screen.getAllByTestId("statistics-hud");
+    expect(screen.getAllByTestId("hud-activity-chip")).toHaveLength(1);
+    expect(within(huds[0]!).queryByTestId("hud-activity-chip")).not.toBeNull();
+    expect(within(huds[1]!).queryByTestId("hud-activity-chip")).toBeNull();
+
+    const firstDisabled = {
+      ...spec,
+      statistics_panels: [{ ...spec.statistics_panels[0]!, enabled: false }, spec.statistics_panels[1]!],
+    };
+    rerender(<TripStageCanvas {...props} spec={firstDisabled} />);
+    huds = screen.getAllByTestId("statistics-hud");
+    expect(huds).toHaveLength(1);
+    expect(screen.getAllByTestId("hud-activity-chip")).toHaveLength(1);
+    expect(within(huds[0]!).queryByTestId("hud-activity-chip")).not.toBeNull();
   });
 
   it("renders non-overlapping climb callouts and SVG leader lines in both follow-marker and fit-track modes, and hides them when disabled", () => {

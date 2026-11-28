@@ -49,12 +49,15 @@ export interface ClimbCalloutSlot {
   anchorY: number;
 }
 
+export interface HudPlacement {
+  rect: Rect;
+  slot: HudSlotId;
+  scale: number;
+}
+
 export interface StageLayoutSolution {
-  hud: {
-    rect: Rect;
-    slot: HudSlotId;
-    scale: number;
-  } | null;
+  /** One entry per `spec.statistics_panels` item, in order; null when that panel is not drawn. */
+  huds: (HudPlacement | null)[];
   elevation: {
     rect: Rect;
     anchorLeft: boolean;
@@ -91,6 +94,12 @@ export function rectsIntersect(a: Rect, b: Rect, gap = 0): boolean {
     a.y + a.height + gap <= b.y ||
     b.y + b.height + gap <= a.y
   );
+}
+
+export function firstDrawnStatisticsPanelIndex(
+  panels: readonly StatisticsPanelConfig[],
+): number {
+  return panels.findIndex((panel) => panel.enabled && panel.metrics.length > 0);
 }
 
 export function rectIntersectionArea(a: Rect, b: Rect): number {
@@ -295,20 +304,18 @@ export function estimatePhotoCardSize(
   viewportW: number,
   viewportH: number,
   style: PhotoCardStyle = "corner",
+  shrink = 1,
 ): { width: number; height: number } {
   const minDim = Math.min(viewportW, viewportH);
-  if (style === "cinematic") {
-    const width = Math.round(Math.min(340, Math.max(216, minDim * 0.32)));
-    const height = Math.round(width * 0.64);
-    return { width, height };
-  }
-  if (style === "polaroid") {
-    const width = Math.round(Math.min(264, Math.max(184, minDim * 0.25)));
-    const height = Math.round(width * 0.96);
-    return { width, height };
-  }
-  const width = Math.round(Math.min(280, Math.max(192, minDim * 0.26)));
-  const height = Math.round(width * 0.82);
+  const [minWidth, maxWidth, widthRatio, heightRatio] =
+    style === "cinematic"
+      ? [216, 340, 0.32, 0.64]
+      : style === "polaroid"
+        ? [184, 264, 0.25, 0.96]
+        : [192, 280, 0.26, 0.82];
+  const fullWidth = Math.min(maxWidth, Math.max(minWidth, minDim * widthRatio));
+  const width = Math.round(Math.max(minWidth, fullWidth * shrink));
+  const height = Math.round(width * heightRatio);
   return { width, height };
 }
 
@@ -514,7 +521,7 @@ export interface SolveStageLayoutInput {
     bearing: number;
   };
   travelDurationS?: number;
-  measuredHudUnscaled?: MeasuredHudSize | null;
+  measuredHudsUnscaled?: readonly (MeasuredHudSize | null | undefined)[] | null;
 }
 
 /**
@@ -532,7 +539,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     isPreview,
     hasActivePhoto,
     followCamera,
-    measuredHudUnscaled,
+    measuredHudsUnscaled,
   } = input;
 
   const safeW = Math.max(240, Math.round(viewportW));
@@ -553,23 +560,21 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       )
     : null;
 
-  const hudEnabled = spec.statistics_panel.enabled && spec.statistics_panel.metrics.length > 0;
+  const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
   const hasActivityChip = evaluated.activeStage !== null;
-  const hudSize = hudEnabled
-    ? estimateStatisticsHudSize(
-        spec.statistics_panel,
-        compact,
-        hasActivityChip,
-        safeW,
-        measuredHudUnscaled,
-        safeH,
-      )
-    : null;
-
-  const nominalSlot = positionToNominalSlot(spec.statistics_panel.position);
-  const nominalHudRect = hudSize
-    ? slotToRect(nominalSlot, hudSize.width, hudSize.height, safeW, safeH)
-    : null;
+  const panelPlans = spec.statistics_panels.map((panel, index) => {
+    if (!panel.enabled || panel.metrics.length === 0) return null;
+    const size = estimateStatisticsHudSize(
+      panel,
+      compact,
+      hasActivityChip && index === chipPanelIndex,
+      safeW,
+      measuredHudsUnscaled?.[index] ?? null,
+      safeH,
+    );
+    const slot = positionToNominalSlot(panel.position);
+    return { panel, size, slot, rect: slotToRect(slot, size.width, size.height, safeW, safeH) };
+  });
 
   const basePad = compact ? 32 : 48;
   const elevSize = spec.elevation_chart_overlay ? estimateElevationOverlaySize(compact) : null;
@@ -581,24 +586,25 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     right: basePad,
   };
 
-  if (nominalHudRect) {
-    if (nominalSlot.startsWith("top")) {
-      rawSafePad.top = Math.max(rawSafePad.top, nominalHudRect.y + nominalHudRect.height + gutter);
-    } else if (nominalSlot.startsWith("bottom")) {
-      rawSafePad.bottom = Math.max(
-        rawSafePad.bottom,
-        safeH - nominalHudRect.y + gutter,
-      );
-    } else if (nominalSlot.startsWith("left")) {
-      rawSafePad.left = Math.max(rawSafePad.left, nominalHudRect.x + nominalHudRect.width + gutter);
-    } else if (nominalSlot.startsWith("right")) {
-      rawSafePad.right = Math.max(rawSafePad.right, safeW - nominalHudRect.x + gutter);
+  let lowestBottomHudY: number | null = null;
+  for (const plan of panelPlans) {
+    if (!plan) continue;
+    const { slot, rect } = plan;
+    if (slot.startsWith("top")) {
+      rawSafePad.top = Math.max(rawSafePad.top, rect.y + rect.height + gutter);
+    } else if (slot.startsWith("bottom")) {
+      rawSafePad.bottom = Math.max(rawSafePad.bottom, safeH - rect.y + gutter);
+      lowestBottomHudY = lowestBottomHudY === null ? rect.y : Math.min(lowestBottomHudY, rect.y);
+    } else if (slot.startsWith("left")) {
+      rawSafePad.left = Math.max(rawSafePad.left, rect.x + rect.width + gutter);
+    } else if (slot.startsWith("right")) {
+      rawSafePad.right = Math.max(rawSafePad.right, safeW - rect.x + gutter);
     }
   }
   if (elevSize) {
     const elevBottomClearance =
-      nominalHudRect && nominalSlot.startsWith("bottom")
-        ? safeH - nominalHudRect.y + 12 + elevSize.height + gutter
+      lowestBottomHudY !== null
+        ? safeH - lowestBottomHudY + 12 + elevSize.height + gutter
         : EDGE_MARGIN + elevSize.height + gutter;
     rawSafePad.bottom = Math.max(rawSafePad.bottom, elevBottomClearance);
   }
@@ -648,53 +654,64 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     }
   }
 
-  // Resolve HUD placement:
   // In follow-marker mode the camera is centered on the active marker with followPadding
-  // reserving clearance for the nominal HUD edge, so the HUD stays anchored at nominalSlot
-  // unless the active marker itself actually collides with the nominal HUD rect (e.g. under
-  // a custom camera offset or extreme viewport aspect ratio).
-  let resolvedHud: StageLayoutSolution["hud"] = nominalHudRect && hudSize
-    ? { rect: nominalHudRect, slot: nominalSlot, scale: hudSize.scale }
-    : null;
-
-  if (
-    resolvedHud &&
-    nominalHudRect &&
-    hudSize &&
-    spec.statistics_panel.collision_avoidance &&
+  // reserving clearance for the nominal HUD edge, so a panel stays anchored at its nominal slot
+  // unless the active marker itself collides with it (e.g. under a custom camera offset or
+  // extreme viewport aspect ratio) or it overlaps an earlier panel. The 300 penalty keeps an
+  // earlier panel off the nominal rect of a later one, which would force that one to move too.
+  const markerScreen =
     spec.camera_mode === "follow-marker" &&
     followCamera &&
     stages.some((s) => s.points.length > 0)
-  ) {
-    const markerScreen = projectLngLatToScreen(
-      evaluated.markerPosition,
-      followCamera.center,
-      followCamera.zoom,
-      followCamera.pitch,
-      followCamera.bearing,
-      safeW,
-      safeH,
-      followPadding,
-    );
-    const markerMargin = 16;
-    const markerHitsRect = (rect: Rect): boolean =>
-      markerScreen.visible &&
-      markerScreen.x >= rect.x - markerMargin &&
-      markerScreen.x <= rect.x + rect.width + markerMargin &&
-      markerScreen.y >= rect.y - markerMargin &&
-      markerScreen.y <= rect.y + rect.height + markerMargin;
+      ? projectLngLatToScreen(
+          evaluated.markerPosition,
+          followCamera.center,
+          followCamera.zoom,
+          followCamera.pitch,
+          followCamera.bearing,
+          safeW,
+          safeH,
+          followPadding,
+        )
+      : null;
+  const markerMargin = 16;
+  const markerHitsRect = (rect: Rect): boolean =>
+    markerScreen !== null &&
+    markerScreen.visible &&
+    markerScreen.x >= rect.x - markerMargin &&
+    markerScreen.x <= rect.x + rect.width + markerMargin &&
+    markerScreen.y >= rect.y - markerMargin &&
+    markerScreen.y <= rect.y + rect.height + markerMargin;
 
-    if (markerHitsRect(nominalHudRect)) {
+  const huds: StageLayoutSolution["huds"] = [];
+  const placedHudRects: Rect[] = [];
+  for (let planIndex = 0; planIndex < panelPlans.length; planIndex++) {
+    const plan = panelPlans[planIndex];
+    if (!plan) {
+      huds.push(null);
+      continue;
+    }
+    const { panel, size, slot: nominalSlot, rect: nominalRect } = plan;
+    const laterNominalRects = panelPlans
+      .slice(planIndex + 1)
+      .filter((later): later is NonNullable<typeof later> => later !== null)
+      .map((later) => later.rect);
+    const hitsPlaced = (rect: Rect): boolean =>
+      placedHudRects.some((placed) => rectsIntersect(rect, placed, 8));
+    const markerBlocks = (rect: Rect): boolean => panel.collision_avoidance && markerHitsRect(rect);
+
+    let resolved: HudPlacement = { rect: nominalRect, slot: nominalSlot, scale: size.scale };
+    if (markerBlocks(nominalRect) || hitsPlaced(nominalRect)) {
       const candidateSlots = getSlotOrderForPreferred(nominalSlot);
       const slotDimensions = (slot: HudSlotId) => {
         const panelPos = slotToPanelPosition(slot);
-        if (panelPos === spec.statistics_panel.position) {
-          return hudSize;
+        if (panelPos === panel.position) {
+          return size;
         }
         return estimateStatisticsHudSize(
-          { ...spec.statistics_panel, position: panelPos },
+          { ...panel, position: panelPos },
           compact,
-          hasActivityChip,
+          hasActivityChip && planIndex === chipPanelIndex,
           safeW,
           null,
           safeH,
@@ -702,8 +719,8 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       };
 
       let bestSlot: HudSlotId = nominalSlot;
-      let bestDim = hudSize;
-      let bestRect = nominalHudRect;
+      let bestDim = size;
+      let bestRect = nominalRect;
       let bestScore = Infinity;
 
       for (let sIdx = 0; sIdx < candidateSlots.length; sIdx++) {
@@ -711,7 +728,13 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         const dim = slotDimensions(slot);
         const rect = slotToRect(slot, dim.width, dim.height, safeW, safeH);
 
-        let score = markerHitsRect(rect) ? 10_000 : 0;
+        let score = markerBlocks(rect) ? 10_000 : 0;
+        if (hitsPlaced(rect)) {
+          score += 10_000;
+        }
+        if (laterNominalRects.some((later) => rectsIntersect(rect, later, 8))) {
+          score += 300;
+        }
         if (watermarkRect && rectsIntersect(rect, watermarkRect, 8)) {
           score += 800;
         }
@@ -728,17 +751,24 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         }
       }
 
-      resolvedHud = {
+      resolved = {
         rect: clampRectToViewport(bestRect, safeW, safeH, EDGE_MARGIN),
         slot: bestSlot,
         scale: bestDim.scale,
       };
     }
+    huds.push(resolved);
+    placedHudRects.push(resolved.rect);
   }
 
   let resolvedElevation: StageLayoutSolution["elevation"] = null;
   if (elevSize) {
-    const hudRect = resolvedHud?.rect ?? null;
+    const hitsAnyHud = (rect: Rect): boolean =>
+      placedHudRects.some((hudRect) => rectsIntersect(rect, hudRect, 12));
+    const lowestBlockingY = (rect: Rect): number =>
+      Math.min(
+        ...placedHudRects.filter((hudRect) => rectsIntersect(rect, hudRect, 12)).map((r) => r.y),
+      );
     let elevRect: Rect = {
       x: EDGE_MARGIN,
       y: safeH - EDGE_MARGIN - elevSize.height,
@@ -747,13 +777,13 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     };
     let anchorLeft = true;
 
-    if (hudRect && rectsIntersect(elevRect, hudRect, 12)) {
-      const liftedY = hudRect.y - 12 - elevSize.height;
+    if (hitsAnyHud(elevRect)) {
+      const liftedY = lowestBlockingY(elevRect) - 12 - elevSize.height;
       const liftedCandidate: Rect = {
         ...elevRect,
         y: liftedY,
       };
-      if (liftedY >= EDGE_MARGIN && !rectsIntersect(liftedCandidate, hudRect, 12)) {
+      if (liftedY >= EDGE_MARGIN && !hitsAnyHud(liftedCandidate)) {
         elevRect = liftedCandidate;
       } else {
         // Flip to right side above watermark if left/bottom-left is blocked by HUD
@@ -765,10 +795,10 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           width: elevSize.width,
           height: elevSize.height,
         };
-        if (hudRect && rectsIntersect(elevRect, hudRect, 12)) {
+        if (hitsAnyHud(elevRect)) {
           elevRect = {
             ...elevRect,
-            y: Math.max(EDGE_MARGIN, hudRect.y - 12 - elevSize.height),
+            y: Math.max(EDGE_MARGIN, lowestBlockingY(elevRect) - 12 - elevSize.height),
           };
         }
       }
@@ -782,7 +812,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   let resolvedColorLegend: StageLayoutSolution["colorLegend"] = null;
   if (legendSize) {
     const obstacles: Rect[] = [];
-    if (resolvedHud) obstacles.push(resolvedHud.rect);
+    obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (watermarkRect) obstacles.push(watermarkRect);
 
@@ -792,28 +822,26 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       { x: safeW - EDGE_MARGIN - lgW, y: EDGE_MARGIN, width: lgW, height: lgH },
       { x: EDGE_MARGIN, y: EDGE_MARGIN, width: lgW, height: lgH },
       { x: Math.round((safeW - lgW) / 2), y: EDGE_MARGIN, width: lgW, height: lgH },
-      ...(resolvedHud
-        ? [
-            {
-              x: safeW - EDGE_MARGIN - lgW,
-              y: resolvedHud.rect.y + resolvedHud.rect.height + 10,
-              width: lgW,
-              height: lgH,
-            },
-            {
-              x: Math.round((safeW - lgW) / 2),
-              y: resolvedHud.rect.y + resolvedHud.rect.height + 10,
-              width: lgW,
-              height: lgH,
-            },
-            {
-              x: EDGE_MARGIN,
-              y: resolvedHud.rect.y + resolvedHud.rect.height + 10,
-              width: lgW,
-              height: lgH,
-            },
-          ]
-        : []),
+      ...placedHudRects.flatMap((hudRect) => [
+        {
+          x: safeW - EDGE_MARGIN - lgW,
+          y: hudRect.y + hudRect.height + 10,
+          width: lgW,
+          height: lgH,
+        },
+        {
+          x: Math.round((safeW - lgW) / 2),
+          y: hudRect.y + hudRect.height + 10,
+          width: lgW,
+          height: lgH,
+        },
+        {
+          x: EDGE_MARGIN,
+          y: hudRect.y + hudRect.height + 10,
+          width: lgW,
+          height: lgH,
+        },
+      ]),
       {
         x: safeW - EDGE_MARGIN - lgW,
         y: (watermarkRect ? watermarkRect.y - 10 : safeH - EDGE_MARGIN) - lgH,
@@ -835,22 +863,20 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         width: lgW,
         height: lgH,
       },
-      ...(resolvedHud
-        ? [
-            {
-              x: safeW - EDGE_MARGIN - lgW,
-              y: resolvedHud.rect.y - 10 - lgH,
-              width: lgW,
-              height: lgH,
-            },
-            {
-              x: Math.round((safeW - lgW) / 2),
-              y: resolvedHud.rect.y - 10 - lgH,
-              width: lgW,
-              height: lgH,
-            },
-          ]
-        : []),
+      ...placedHudRects.flatMap((hudRect) => [
+        {
+          x: safeW - EDGE_MARGIN - lgW,
+          y: hudRect.y - 10 - lgH,
+          width: lgW,
+          height: lgH,
+        },
+        {
+          x: Math.round((safeW - lgW) / 2),
+          y: hudRect.y - 10 - lgH,
+          width: lgW,
+          height: lgH,
+        },
+      ]),
     ];
 
     let bestLegendRect = clampRectToViewport(legendCandidates[0]!, safeW, safeH, EDGE_MARGIN);
@@ -874,9 +900,8 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   const photoStyle: PhotoCardStyle = spec.photo_card_style ?? "corner";
   let resolvedPhotoCard: StageLayoutSolution["photoCard"] = null;
   if (hasActivePhoto) {
-    const cardSize = estimatePhotoCardSize(safeW, safeH, photoStyle);
     const obstacles: Rect[] = [];
-    if (resolvedHud) obstacles.push(resolvedHud.rect);
+    obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (watermarkRect) obstacles.push(watermarkRect);
@@ -898,26 +923,27 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       }
     }
 
-    const candidates: {
+    type PhotoCandidate = {
       corner: "top-right" | "bottom-right" | "top-left" | "bottom-left";
       rect: Rect;
-    }[] = [
+    };
+    const cornerCandidates = (card: { width: number; height: number }): PhotoCandidate[] => [
       {
         corner: "top-right",
         rect: {
-          x: safeW - EDGE_MARGIN - cardSize.width,
+          x: safeW - EDGE_MARGIN - card.width,
           y: EDGE_MARGIN,
-          width: cardSize.width,
-          height: cardSize.height,
+          width: card.width,
+          height: card.height,
         },
       },
       {
         corner: "bottom-right",
         rect: {
-          x: safeW - EDGE_MARGIN - cardSize.width,
-          y: (watermarkRect ? watermarkRect.y - 12 : safeH - EDGE_MARGIN) - cardSize.height,
-          width: cardSize.width,
-          height: cardSize.height,
+          x: safeW - EDGE_MARGIN - card.width,
+          y: (watermarkRect ? watermarkRect.y - 12 : safeH - EDGE_MARGIN) - card.height,
+          width: card.width,
+          height: card.height,
         },
       },
       {
@@ -925,8 +951,8 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         rect: {
           x: EDGE_MARGIN,
           y: EDGE_MARGIN,
-          width: cardSize.width,
-          height: cardSize.height,
+          width: card.width,
+          height: card.height,
         },
       },
       {
@@ -936,38 +962,75 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           y:
             (resolvedElevation && resolvedElevation.anchorLeft
               ? resolvedElevation.rect.y - 12
-              : safeH - EDGE_MARGIN) - cardSize.height,
-          width: cardSize.width,
-          height: cardSize.height,
+              : safeH - EDGE_MARGIN) - card.height,
+          width: card.width,
+          height: card.height,
         },
       },
     ];
-
-    let bestCandidate = candidates[0]!;
-    let bestCardScore = Infinity;
-
-    for (let i = 0; i < candidates.length; i++) {
-      const cand = candidates[i]!;
-      const clamped = clampRectToViewport(cand.rect, safeW, safeH, EDGE_MARGIN);
-      let score = i * 5;
-      for (const obs of obstacles) {
-        if (rectsIntersect(clamped, obs, 10)) {
-          score += 2000 + rectIntersectionArea(clamped, obs);
+    const cornerLabel = (rect: Rect): PhotoCandidate["corner"] => {
+      const vertical = rect.y + rect.height / 2 < safeH / 2 ? "top" : "bottom";
+      const horizontal = rect.x + rect.width / 2 < safeW / 2 ? "left" : "right";
+      return `${vertical}-${horizontal}`;
+    };
+    const hudRelativeCandidates = (card: { width: number; height: number }): PhotoCandidate[] => {
+      const rects: Rect[] = [];
+      const rightX = safeW - EDGE_MARGIN - card.width;
+      for (const hudRect of placedHudRects) {
+        const belowY = hudRect.y + hudRect.height + 12;
+        const aboveY = hudRect.y - 12 - card.height;
+        for (const y of [belowY, aboveY]) {
+          rects.push({ x: rightX, y, width: card.width, height: card.height });
+          rects.push({ x: EDGE_MARGIN, y, width: card.width, height: card.height });
         }
       }
-      if (markerScreen) {
-        const dSq = pointToRectMinDistSq(markerScreen.x, markerScreen.y, clamped);
-        if (dSq < 2500) {
-          score += 500 - Math.sqrt(dSq) * 5;
+      const middleY = Math.round((safeH - card.height) / 2);
+      rects.push({ x: rightX, y: middleY, width: card.width, height: card.height });
+      rects.push({ x: EDGE_MARGIN, y: middleY, width: card.width, height: card.height });
+      return rects.map((rect) => {
+        const clamped = clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN);
+        return { corner: cornerLabel(clamped), rect: clamped };
+      });
+    };
+    const hitsHud = (rect: Rect): boolean =>
+      placedHudRects.some((hudRect) => rectsIntersect(rect, hudRect, 10));
+    const scoreCandidates = (
+      candidates: PhotoCandidate[],
+    ): { candidate: PhotoCandidate; score: number } => {
+      let best = { candidate: candidates[0]!, score: Infinity };
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i]!;
+        const clamped = clampRectToViewport(cand.rect, safeW, safeH, EDGE_MARGIN);
+        let score = i * 5;
+        for (const obs of obstacles) {
+          if (rectsIntersect(clamped, obs, 10)) {
+            score += 2000 + rectIntersectionArea(clamped, obs);
+          }
+        }
+        if (markerScreen) {
+          const dSq = pointToRectMinDistSq(markerScreen.x, markerScreen.y, clamped);
+          if (dSq < 2500) {
+            score += 500 - Math.sqrt(dSq) * 5;
+          }
+        }
+        if (score < best.score) {
+          best = { candidate: { corner: cand.corner, rect: clamped }, score };
         }
       }
-      if (score < bestCardScore) {
-        bestCardScore = score;
-        bestCandidate = { corner: cand.corner, rect: clamped };
+      return best;
+    };
+
+    let best = scoreCandidates(cornerCandidates(estimatePhotoCardSize(safeW, safeH, photoStyle)));
+    if (placedHudRects.length > 1 && hitsHud(best.candidate.rect)) {
+      for (const shrink of [1, 0.85, 0.7]) {
+        const card = estimatePhotoCardSize(safeW, safeH, photoStyle, shrink);
+        const attempt = scoreCandidates([...cornerCandidates(card), ...hudRelativeCandidates(card)]);
+        if (attempt.score < best.score) best = attempt;
+        if (!hitsHud(best.candidate.rect)) break;
       }
     }
 
-    resolvedPhotoCard = { ...bestCandidate, style: photoStyle };
+    resolvedPhotoCard = { ...best.candidate, style: photoStyle };
   }
 
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
@@ -975,7 +1038,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   if (activeChapter) {
     const chSize = estimateChapterCardSize(safeW, compact);
     const obstacles: Rect[] = [];
-    if (resolvedHud) obstacles.push(resolvedHud.rect);
+    obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
@@ -1023,22 +1086,39 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       },
     ];
 
-    let bestRect = clampRectToViewport(chapterCandidates[0]!, safeW, safeH, EDGE_MARGIN);
-    let bestScore = Infinity;
-    for (let i = 0; i < chapterCandidates.length; i++) {
-      const clamped = clampRectToViewport(chapterCandidates[i]!, safeW, safeH, EDGE_MARGIN);
-      let score = i * 4;
-      for (const obs of obstacles) {
-        if (rectsIntersect(clamped, obs, 8)) {
-          score += 2000 + rectIntersectionArea(clamped, obs);
+    const scoreChapterCandidates = (
+      candidates: Rect[],
+    ): { rect: Rect; score: number } => {
+      let best = { rect: clampRectToViewport(candidates[0]!, safeW, safeH, EDGE_MARGIN), score: Infinity };
+      for (let i = 0; i < candidates.length; i++) {
+        const clamped = clampRectToViewport(candidates[i]!, safeW, safeH, EDGE_MARGIN);
+        let score = i * 4;
+        for (const obs of obstacles) {
+          if (rectsIntersect(clamped, obs, 8)) {
+            score += 2000 + rectIntersectionArea(clamped, obs);
+          }
+        }
+        if (score < best.score) {
+          best = { rect: clamped, score };
         }
       }
-      if (score < bestScore) {
-        bestScore = score;
-        bestRect = clamped;
+      return best;
+    };
+    let bestChapter = scoreChapterCandidates(chapterCandidates);
+    if (placedHudRects.length > 1 && placedHudRects.some((hudRect) => rectsIntersect(bestChapter.rect, hudRect, 8))) {
+      const hudRelative: Rect[] = [];
+      const centerX = Math.round((safeW - chSize.width) / 2);
+      for (const hudRect of placedHudRects) {
+        for (const y of [hudRect.y + hudRect.height + 12, hudRect.y - 12 - chSize.height]) {
+          for (const x of [EDGE_MARGIN, centerX, safeW - EDGE_MARGIN - chSize.width]) {
+            hudRelative.push({ x, y, width: chSize.width, height: chSize.height });
+          }
+        }
       }
+      const attempt = scoreChapterCandidates([...chapterCandidates, ...hudRelative]);
+      if (attempt.score < bestChapter.score) bestChapter = attempt;
     }
-    resolvedChapterCard = { rect: bestRect };
+    resolvedChapterCard = { rect: bestChapter.rect };
   }
 
   const activeFinale =
@@ -1047,7 +1127,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   if (activeFinale) {
     const fpSize = estimateFinalePosterSize(safeW, safeH, compact);
     const obstacles: Rect[] = [];
-    if (resolvedHud) obstacles.push(resolvedHud.rect);
+    obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
@@ -1070,12 +1150,12 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         width: fpSize.width,
         height: fpSize.height,
       },
-      {
-        x: Math.max(EDGE_MARGIN, resolvedHud ? resolvedHud.rect.x + resolvedHud.rect.width + 12 : cx),
+      ...(placedHudRects.length > 0 ? placedHudRects : [null]).map((hudRect) => ({
+        x: Math.max(EDGE_MARGIN, hudRect ? hudRect.x + hudRect.width + 12 : cx),
         y: cy,
         width: fpSize.width,
         height: fpSize.height,
-      },
+      })),
     ];
 
     let bestPosterRect = clampRectToViewport(posterCandidates[0]!, safeW, safeH, EDGE_MARGIN);
@@ -1137,7 +1217,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     const pillW = compact ? 116 : 136;
     const pillH = compact ? 28 : 32;
     const staticObstacles: Rect[] = [];
-    if (resolvedHud) staticObstacles.push(resolvedHud.rect);
+    staticObstacles.push(...placedHudRects);
     if (resolvedElevation) staticObstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) staticObstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) staticObstacles.push(resolvedPhotoCard.rect);
@@ -1197,7 +1277,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
 
   return {
-    hud: resolvedHud,
+    huds,
     elevation: resolvedElevation,
     colorLegend: resolvedColorLegend,
     photoCard: resolvedPhotoCard,

@@ -16,6 +16,7 @@ import {
 import maplibregl, { type Map as MapLibreMap } from "maplibre-gl";
 import { Protocol } from "pmtiles";
 import {
+  useCallback,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
@@ -47,8 +48,10 @@ import {
 } from "../../lib/geo/format";
 import {
   clampFitTrackPadding,
+  firstDrawnStatisticsPanelIndex,
   projectLngLatToScreen,
   solveStageLayout,
+  type MeasuredHudSize,
   type ViewportPadding,
 } from "../../lib/geo/layout";
 import {
@@ -771,9 +774,33 @@ export function TripStageCanvas({
   const [webglAvailable] = useState<boolean>(() => isWebGlSupported());
   const [fitCamera, setFitCamera] = useState<FitCameraSnapshot | null>(null);
   const [manualCamera, setManualCamera] = useState<ManualCameraState | null>(null);
-  const [measuredHudSize, setMeasuredHudSize] = useState<{ width: number; height: number } | null>(
-    null,
+  const [measuredHudSizes, setMeasuredHudSizes] = useState<(MeasuredHudSize | null)[]>([]);
+  const setMeasuredHudSizeAt = useCallback((index: number, size: MeasuredHudSize) => {
+    setMeasuredHudSizes((prev) => {
+      const current = prev[index];
+      if (
+        current &&
+        current.width === size.width &&
+        current.height === size.height &&
+        current.orientation === size.orientation
+      ) {
+        return prev;
+      }
+      const next = [...prev];
+      while (next.length <= index) next.push(null);
+      next[index] = size;
+      return next;
+    });
+  }, []);
+  const measureFirstHud = useCallback(
+    (size: MeasuredHudSize) => setMeasuredHudSizeAt(0, size),
+    [setMeasuredHudSizeAt],
   );
+  const measureSecondHud = useCallback(
+    (size: MeasuredHudSize) => setMeasuredHudSizeAt(1, size),
+    [setMeasuredHudSizeAt],
+  );
+  const measureHudCallbacks = [measureFirstHud, measureSecondHud];
   const [observedSize, setObservedSize] = useState<{ width: number; height: number } | null>(null);
   const [containerFit, setContainerFit] = useState<{ width: number; height: number } | null>(null);
 
@@ -1165,6 +1192,8 @@ export function TripStageCanvas({
     viewportSize.height,
   ]);
 
+  const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
+
   const layout = useMemo(
     () =>
       solveStageLayout({
@@ -1190,7 +1219,7 @@ export function TripStageCanvas({
               }
             : undefined,
         travelDurationS,
-        measuredHudUnscaled: renderMode === "interactive" ? measuredHudSize : null,
+        measuredHudsUnscaled: renderMode === "interactive" ? measuredHudSizes : null,
       }),
     [
       stages,
@@ -1211,7 +1240,7 @@ export function TripStageCanvas({
       cameraFrame.pitch,
       cameraFrame.bearing,
       travelDurationS,
-      measuredHudSize,
+      measuredHudSizes,
     ],
   );
 
@@ -1996,7 +2025,7 @@ export function TripStageCanvas({
       data-visibility-mode={spec.visibility_mode}
       data-resolution={spec.resolution}
       data-follow-zoom={displayedFollowZoom !== null ? displayedFollowZoom.toFixed(3) : undefined}
-      data-hud-slot={layout.hud?.slot ?? spec.statistics_panel.position}
+      data-hud-slot={layout.huds[0]?.slot ?? spec.statistics_panels[0]?.position}
       data-job-id={jobId}
       className={wrapperClass}
       style={wrapperStyle}
@@ -2203,14 +2232,20 @@ export function TripStageCanvas({
         </div>
       ) : null}
 
-      <StatisticsHud
-        config={spec.statistics_panel}
-        units={spec.units}
-        state={evaluated}
-        compact={renderMode === "interactive"}
-        layoutPlacement={layout.hud}
-        onMeasuredUnscaledSize={renderMode === "interactive" ? setMeasuredHudSize : undefined}
-      />
+      {spec.statistics_panels.map((panel, index) => (
+        <StatisticsHud
+          key={index}
+          config={panel}
+          showActivityChip={index === chipPanelIndex}
+          units={spec.units}
+          state={evaluated}
+          compact={renderMode === "interactive"}
+          layoutPlacement={layout.huds[index] ?? null}
+          onMeasuredUnscaledSize={
+            renderMode === "interactive" ? measureHudCallbacks[index] : undefined
+          }
+        />
+      ))}
 
       {spec.elevation_chart_overlay && miniElevation && layout.elevation ? (
         <div
@@ -2384,7 +2419,7 @@ export function TripStageCanvas({
                       cardStyle === "polaroid" ? "text-slate-500" : "text-ink-muted"
                     }`}
                   >
-                    {formatDateInTimeZone(activePhoto.photo.takenAtUtc, spec.statistics_panel.time_zone)}
+                    {formatDateInTimeZone(activePhoto.photo.takenAtUtc, spec.statistics_panels[0]?.time_zone ?? "UTC")}
                   </span>
                 ) : null}
               </figcaption>
