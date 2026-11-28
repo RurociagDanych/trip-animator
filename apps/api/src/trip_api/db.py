@@ -529,6 +529,7 @@ class WeatherSyncJob(Base):
         Index(
             "ix_weather_sync_jobs_status_lease_created", "status", "lease_expires_at", "created_at"
         ),
+        Index("ix_weather_sync_jobs_project_created", "project_id", "created_at"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -536,10 +537,9 @@ class WeatherSyncJob(Base):
         Uuid(as_uuid=True),
         ForeignKey("projects.id", ondelete="CASCADE"),
         nullable=False,
-        index=True,
     )
     owner_user_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     status: Mapped[str] = mapped_column(
         String(24), default="queued", server_default="queued", nullable=False
@@ -550,7 +550,9 @@ class WeatherSyncJob(Base):
     stages_done: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0"), nullable=False
     )
-    skipped_stage_ids: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
+    skipped_stage_ids: Mapped[list[str]] = mapped_column(
+        JSONVariant, default=list, server_default=text("'[]'"), nullable=False
+    )
     error_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     attempt_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0"), nullable=False

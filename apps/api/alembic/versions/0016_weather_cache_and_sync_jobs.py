@@ -2,6 +2,7 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
+from sqlalchemy.dialects import postgresql
 
 revision: str = "0016_weather_cache_and_sync_jobs"
 down_revision: str | Sequence[str] | None = "0015_render_credits_vouchers"
@@ -88,7 +89,8 @@ def upgrade() -> None:
         sa.Column("stages_done", sa.Integer(), server_default=sa.text("0"), nullable=False),
         sa.Column(
             "skipped_stage_ids",
-            sa.JSON().with_variant(sa.dialects.postgresql.JSONB(), "postgresql"),
+            sa.JSON().with_variant(postgresql.JSONB(), "postgresql"),
+            server_default=sa.text("'[]'"),
             nullable=False,
         ),
         sa.Column("error_code", sa.String(32), nullable=True),
@@ -118,7 +120,10 @@ def upgrade() -> None:
             name="ck_weather_sync_jobs_error_code",
         ),
     )
-    op.create_index("ix_weather_sync_jobs_project_id", "weather_sync_jobs", ["project_id"])
+    op.create_index(
+        "ix_weather_sync_jobs_project_created", "weather_sync_jobs", ["project_id", "created_at"]
+    )
+    op.create_index("ix_weather_sync_jobs_owner_user_id", "weather_sync_jobs", ["owner_user_id"])
     op.create_index(
         "ix_weather_sync_jobs_status_lease_created",
         "weather_sync_jobs",
@@ -137,7 +142,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     op.drop_index("uq_weather_sync_jobs_active_project", table_name="weather_sync_jobs")
     op.drop_index("ix_weather_sync_jobs_status_lease_created", table_name="weather_sync_jobs")
-    op.drop_index("ix_weather_sync_jobs_project_id", table_name="weather_sync_jobs")
+    op.drop_index("ix_weather_sync_jobs_owner_user_id", table_name="weather_sync_jobs")
+    op.drop_index("ix_weather_sync_jobs_project_created", table_name="weather_sync_jobs")
     op.drop_table("weather_sync_jobs")
     op.drop_table("weather_stage_samples")
     op.drop_table("weather_stage_plans")

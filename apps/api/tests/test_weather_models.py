@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import inspect
+from sqlalchemy import inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from trip_api.db import Project, WeatherCache, WeatherSyncJob, create_db_engine
 from trip_api.db import User as UserRow
@@ -65,6 +66,7 @@ def test_migration_creates_sync_job_table_with_lease_fields(tmp_path: Path) -> N
         "error_code",
         "attempt_count",
         "lease_expires_at",
+        "claim_token",
         "created_at",
         "started_at",
         "finished_at",
@@ -168,3 +170,38 @@ def test_weather_cell_is_stable_across_repeated_roundings() -> None:
     cell = weather_cell(47.0612, 8.3187)
 
     assert weather_cell(*cell) == cell
+
+
+def test_migration_creates_stage_plan_tables_and_job_indexes(tmp_path: Path) -> None:
+    engine = _migrated_engine(tmp_path)
+    try:
+        inspector = inspect(engine)
+        plan_columns = {c["name"] for c in inspector.get_columns("weather_stage_plans")}
+        sample_columns = {c["name"] for c in inspector.get_columns("weather_stage_samples")}
+        job_indexes = {i["name"] for i in inspector.get_indexes("weather_sync_jobs")}
+    finally:
+        engine.dispose()
+
+    assert plan_columns == {"stage_id", "fingerprint", "skip_reason", "planned_at"}
+    assert sample_columns == {"stage_id", "hour_utc", "lat_cell", "lon_cell"}
+    assert {
+        "ix_weather_sync_jobs_project_created",
+        "ix_weather_sync_jobs_owner_user_id",
+        "ix_weather_sync_jobs_status_lease_created",
+        "uq_weather_sync_jobs_active_project",
+    } <= job_indexes
+
+
+def test_raw_insert_without_skipped_stage_ids_gets_an_empty_list(harness) -> None:
+    with harness.session_factory() as db:
+        project, user = _project(db)
+        db.execute(
+            text(
+                "INSERT INTO weather_sync_jobs (id, project_id, owner_user_id) "
+                "VALUES (:id, :project_id, :owner)"
+            ),
+            {"id": uuid.uuid4().hex, "project_id": project.id.hex, "owner": user.id.hex},
+        )
+        db.commit()
+        job = db.scalars(select(WeatherSyncJob)).one()
+        assert job.skipped_stage_ids == []
