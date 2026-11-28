@@ -33,6 +33,18 @@ _Avoid_: Cinematic Ken Burns (a photo card style)
 **Photo Group**:
 A sequence of route photos shown in a single Cinematic Photo Stop because each consecutive pair is within the chosen marker travel-time threshold.
 
+**Statistics Panel**:
+One configurable on-screen readout of live trip metrics during playback; a trip film shows at most two, one at the top and one at the bottom.
+_Avoid_: HUD (a HUD slot is a screen position, not a panel), stats overlay
+
+**Activity Weather**:
+The hourly weather conditions along a route at the times and places the user actually passed, as reconstructed from historical weather data.
+_Avoid_: Forecast, weather history (implies a location's archive, not the route's)
+
+**Weather Sync**:
+A user-started retrieval of Activity Weather for the stages of one trip, with visible progress.
+_Avoid_: Weather backfill, weather import
+
 ## Render Execution
 
 **Render Backend**:
