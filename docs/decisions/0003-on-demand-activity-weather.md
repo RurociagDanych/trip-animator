@@ -29,18 +29,21 @@ which makes it commercial use under weather provider terms.
   samples are interpolated; the condition icon switches stepwise.
 - Results are cached globally, keyed by location cell and UTC hour, with no user data in
   the cache. Any trip or stage that passes the same cell and hour reuses the entry.
-- Weather is served through one provider interface with two candidates:
-  - ERA5 point time series from the Copernicus Climate Data Store (CC-BY 4.0, free,
-    asynchronous request queue, about 5 days latency, 0.25 degree grid).
-  - Visual Crossing Timeline API (commercial use allowed on all plans, synchronous,
-    point-based, metered above the free daily quota).
-- Attribution is shown on the credits and share pages and as a small caption next to the
-  weather metrics in the film, which satisfies both candidates' terms.
+- Weather is served through one provider interface. The provider is the Visual Crossing
+  Timeline API: commercial use is allowed on all plans, one request returns one hour at an
+  exact point for one billed record, and it returns a condition icon directly.
+- Attribution ("Weather Data Provided by Visual Crossing", with a link) is shown on the credits
+  and share pages and as a small caption next to the weather metrics in the film, as the
+  provider's terms require on plans below Corporate.
 
 ## Considered options
 
+- ERA5 point time series from the Copernicus Climate Data Store (CC-BY 4.0, free):
+  rejected. The store accepts requests for this dataset only sequentially, each takes about
+  30 seconds, and a multi-day ride crosses dozens of 0.25 degree cells, so one Weather Sync
+  would take tens of minutes. Data also arrives about 5 days late.
 - Free Open-Meteo API: rejected, its terms allow non-commercial use only.
-- Open-Meteo paid plan: kept as fallback if neither candidate fits.
+- Open-Meteo paid plan: kept as fallback behind the same provider interface.
 - Backfill of the whole Activity Library plus a daily Airflow sync: rejected. Most
   activities never appear in a trip film, so it spends quota on unused data, and recent
   activities would need re-fetching once reanalysis data is final.
@@ -51,6 +54,5 @@ which makes it commercial use under weather provider terms.
 
 - The render manifest carries the resolved hourly weather samples for its stages.
 - Stages without timestamps or GPS show no weather metrics; the editor shows a warning.
-- With ERA5, the condition icon is derived from cloud cover, precipitation and
-  temperature, temperature is corrected from grid elevation to track elevation, and
-  activities younger than about 6 days cannot be synced yet.
+- Visual Crossing bills per record above a free daily quota, so production needs a paid
+  plan; the shared cache keeps repeated syncs free.

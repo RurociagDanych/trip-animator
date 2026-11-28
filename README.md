@@ -191,7 +191,7 @@ A VPS deployment exists.
 - [docs/DEPLOY_VPS.md](docs/DEPLOY_VPS.md): manual VPS deployment through GitHub Actions.
 - [docs/decisions/0001-own-marked-trail-tiles.md](docs/decisions/0001-own-marked-trail-tiles.md): decision to build Marked Trail tiles and publish them to S3.
 - [docs/decisions/0002-shared-object-store.md](docs/decisions/0002-shared-object-store.md): one shared object store package for the API and the worker.
-- [docs/decisions/0003-on-demand-activity-weather.md](docs/decisions/0003-on-demand-activity-weather.md): on-demand Activity Weather with a shared cache behind a provider interface.
+- [docs/decisions/0003-on-demand-activity-weather.md](docs/decisions/0003-on-demand-activity-weather.md): on-demand Activity Weather from Visual Crossing with a shared cache.
 - [docs/specs/ACTIVITY_LIBRARY_SPEC.md](docs/specs/ACTIVITY_LIBRARY_SPEC.md): Activity Library specification.
 - [docs/specs/CINEMATIC_PHOTOS_SPEC.md](docs/specs/CINEMATIC_PHOTOS_SPEC.md): cinematic photo-stop specification.
 - [docs/specs/MARKED_TRAILS_SPEC.md](docs/specs/MARKED_TRAILS_SPEC.md): Marked Trail overlay, tile build and publication specification.
