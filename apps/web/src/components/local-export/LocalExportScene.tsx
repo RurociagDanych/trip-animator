@@ -1,7 +1,7 @@
 /** Renders deterministic editor frames into an exact-size export canvas. */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import type { ClimbHighlightOut, ManifestClimb, RenderSpecV2 } from "../../lib/api/types";
+import type { ActivityWeatherOut, ClimbHighlightOut, ManifestClimb, RenderSpecV2 } from "../../lib/api/types";
 import {
   computeJourneyDurationS,
   computePhotoStopTotalDurationS,
@@ -18,6 +18,7 @@ export interface LocalExportSceneProps {
   matchedPhotos: MatchedPhoto[];
   climbs?: readonly (ClimbHighlightOut | ManifestClimb)[];
   projectTitle: string;
+  weather?: ActivityWeatherOut | null;
   width: number;
   height: number;
   onReady: (scene: {
@@ -111,6 +112,7 @@ export function LocalExportScene({
   matchedPhotos,
   climbs,
   projectTitle,
+  weather,
   width,
   height,
   onReady,
@@ -223,6 +225,7 @@ export function LocalExportScene({
         climbs={climbs}
         projectTitle={projectTitle}
         totalStats={totalStats}
+        weather={weather}
       />
     </div>
   );

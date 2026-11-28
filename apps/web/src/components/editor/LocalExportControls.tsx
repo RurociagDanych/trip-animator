@@ -16,6 +16,7 @@ export interface LocalExportSource {
   matchedPhotos: LocalExportSceneProps["matchedPhotos"];
   climbs: LocalExportSceneProps["climbs"];
   projectTitle: string;
+  weather?: LocalExportSceneProps["weather"];
   unavailableReason: string | null;
 }
 
@@ -120,6 +121,7 @@ export function LocalExportControls({ projectId, source, spec, disabled, onFlush
           matchedPhotos: source.matchedPhotos,
           climbs: source.climbs,
           projectTitle: source.projectTitle,
+          weather: source.weather,
           signal,
           onError: (cause) => finish(controller, `Local export failed: ${cause.message} Use server export instead.`),
           onReady: ({ canvas, frameCount, renderFrame }) => {

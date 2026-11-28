@@ -1,5 +1,6 @@
 import { normalizeActivityType, type ActivityType } from "../../components/icons";
 import type {
+  ActivityWeatherOut,
   ClimbCategory,
   ClimbHighlightOut,
   ColorByMode,
@@ -19,6 +20,7 @@ import type {
 } from "../api/types";
 import { circularMeanBearingDeg, computeBearingDeg } from "./camera";
 import { hexToRgbTuple } from "./format";
+import { type EvaluatedWeather, evaluateActivityWeather } from "./weather";
 
 export interface TimelinePoint {
   lat: number;
@@ -143,6 +145,7 @@ export interface EvaluatedTimelineState {
   hrBpm?: number | null;
   watts?: number | null;
   vamMPerH?: number | null;
+  weather?: EvaluatedWeather | null;
   distanceTravelledM: number;
   distanceRemainingM: number;
   totalDistanceM: number;
@@ -1336,7 +1339,7 @@ export function evaluateTimeline(
   stages: readonly TimelineStage[],
   spec: RenderSpecV2,
   progressRatio: number,
-  options?: { durationS?: number; isPreview?: boolean },
+  options?: { durationS?: number; isPreview?: boolean; weather?: ActivityWeatherOut | null },
 ): EvaluatedTimelineState {
   const progress = clamp01(progressRatio);
   const { cache, indexed } = getIndexedTimelineSamples(stages, spec);
@@ -1360,6 +1363,7 @@ export function evaluateTimeline(
       hrBpm: null,
       watts: null,
       vamMPerH: null,
+      weather: null,
       distanceTravelledM: 0,
       distanceRemainingM: 0,
       totalDistanceM: 0,
@@ -1506,6 +1510,9 @@ export function evaluateTimeline(
     hrBpm: activePoint.hrBpm ?? null,
     watts: activePoint.watts ?? null,
     vamMPerH,
+    weather: activeStage
+      ? evaluateActivityWeather(options?.weather, activeStage.id, activePoint.tsUtcMs)
+      : null,
     distanceTravelledM: activePoint.globalDistM,
     distanceRemainingM: Math.max(0, maxGlobalDist - activePoint.globalDistM),
     totalDistanceM: maxGlobalDist,

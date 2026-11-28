@@ -40,12 +40,15 @@ import { type MarkedTrailsAvailability, toggleMarkedTrailType } from "../../lib/
 import type { InspectorSection } from "../../lib/state/editor-store";
 import { ExportPanel } from "./ExportPanel";
 import type { LocalExportSource } from "./LocalExportControls";
+import { WeatherSyncSection } from "./WeatherSyncSection";
 
 const MARKED_TRAIL_TOGGLES: readonly { type: MarkedTrailType; label: string }[] = [
   { type: "hiking", label: "Hiking Marked Trails" },
   { type: "cycling", label: "Cycling Marked Trails" },
   { type: "mtb", label: "MTB Marked Trails" },
 ];
+
+const NO_WEATHER_STAGES: readonly { id: string; name: string }[] = [];
 
 const INSPECTOR_TABS: readonly { id: InspectorSection; label: string }[] = [
   { id: "route", label: "Route" },
@@ -67,6 +70,10 @@ const METRIC_LABELS: Record<StatisticMetric, string> = {
   hr: "Heart rate",
   power: "Power",
   vam: "VAM",
+  "weather-temperature": "Temperature (weather)",
+  "weather-conditions": "Conditions (weather)",
+  "weather-wind": "Wind (weather)",
+  "weather-precipitation": "Precipitation (weather)",
 };
 
 const DIRECTOR_PRESETS: readonly {
@@ -107,6 +114,7 @@ export interface InspectorPanelProps {
   section: InspectorSection;
   spec: RenderSpecV2;
   stageCount: number;
+  weatherStages?: readonly { id: string; name: string }[];
   dayCount?: number;
   currentProgress?: number;
   getCurrentProgress?: () => number;
@@ -376,6 +384,7 @@ export function InspectorPanel({
   section,
   spec,
   stageCount,
+  weatherStages = NO_WEATHER_STAGES,
   dayCount,
   currentProgress = 0,
   getCurrentProgress,
@@ -1455,6 +1464,11 @@ export function InspectorPanel({
                 Add statistics panel
               </button>
             ) : null}
+            <WeatherSyncSection
+              projectId={projectId}
+              stages={weatherStages}
+              panels={spec.statistics_panels}
+            />
           </div>
         ) : null}
 

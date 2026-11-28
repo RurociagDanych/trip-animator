@@ -1,9 +1,10 @@
-import type {
-  ColorByMode,
-  PanelPosition,
-  PhotoCardStyle,
-  RenderSpecV2,
-  StatisticsPanelConfig,
+import {
+  type ColorByMode,
+  type PanelPosition,
+  type PhotoCardStyle,
+  type RenderSpecV2,
+  type StatisticsPanelConfig,
+  usesWeatherMetric,
 } from "../api/types";
 import type {
   ClimbProgressMarker,
@@ -201,10 +202,14 @@ export interface MeasuredHudSize {
   orientation?: "horizontal" | "vertical";
 }
 
+export const WEATHER_CAPTION_HEIGHT_PX = 18;
+export const WEATHER_CAPTION_MIN_WIDTH_PX = 168;
+
 /**
  * Deterministic analytical footprint estimator for StatisticsHud,
  * quantized to 4px increments so fitBounds boundsKey does not jitter on digit changes.
  * Clamps effectiveScale so tall vertical rails fit inside shorter canvases without clipping.
+ * A panel with a weather metric also reserves room for the provider caption drawn below it.
  */
 export function estimateStatisticsHudSize(
   config: StatisticsPanelConfig,
@@ -249,6 +254,11 @@ export function estimateStatisticsHudSize(
   ) {
     unscaledW = Math.max(unscaledW, measuredUnscaled.width);
     unscaledH = Math.max(unscaledH, measuredUnscaled.height);
+  }
+
+  if (usesWeatherMetric([config])) {
+    unscaledW = Math.max(unscaledW, WEATHER_CAPTION_MIN_WIDTH_PX);
+    unscaledH += WEATHER_CAPTION_HEIGHT_PX;
   }
 
   const maxAllowedW = Math.max(160, viewportW - EDGE_MARGIN * 2);

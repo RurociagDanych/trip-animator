@@ -2,7 +2,7 @@
 
 > Purpose: Specify Activity Weather in trip films: two Statistics Panels, Weather Sync, the weather cache and weather in rendered films.
 > Audience: contributors, reviewers.
-> Last reviewed: 2026-11-28.
+> Last reviewed: 2026-11-29.
 
 - Problem Statement
 - Solution
@@ -12,7 +12,7 @@
 - Out of Scope
 - Further Notes
 
-Status: Draft. Decisions are recorded in [ADR 0003](../decisions/0003-on-demand-activity-weather.md). Nothing in this spec is implemented.
+Status: Draft. Decisions are recorded in [ADR 0003](../decisions/0003-on-demand-activity-weather.md). Implemented: two Statistics Panels, the Weather Sync and Activity Weather API, and the weather metrics, Weather Sync controls and caption in the editor preview and Local Export. Not implemented: weather pinned to Server Renders (manifest, Render Bundle, content hash) and shared playback weather with its credit.
 
 ## Problem Statement
 

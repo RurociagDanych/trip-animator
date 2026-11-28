@@ -119,6 +119,41 @@ export function formatVam(vamMPerH: number | null | undefined, units: UnitsMode 
   return `${Math.round(safe)} m/h`;
 }
 
+function isFiniteNumber(value: number | null | undefined): value is number {
+  return value !== null && value !== undefined && Number.isFinite(value);
+}
+
+export function formatTemperature(celsius: number | null | undefined, units: UnitsMode): string {
+  const unit = units === "imperial" ? "°F" : "°C";
+  if (!isFiniteNumber(celsius)) {
+    return `--${unit}`;
+  }
+  const value = units === "imperial" ? celsius * 1.8 + 32 : celsius;
+  return `${Math.round(value)}${unit}`;
+}
+
+export function formatWindSpeed(kmh: number | null | undefined, units: UnitsMode): string {
+  if (!isFiniteNumber(kmh)) {
+    return units === "imperial" ? "-- mph" : "-- km/h";
+  }
+  const safe = Math.max(0, kmh);
+  if (units === "imperial") {
+    return `${(safe / 1.609344).toFixed(1)} mph`;
+  }
+  return `${safe.toFixed(1)} km/h`;
+}
+
+export function formatPrecipitation(mm: number | null | undefined, units: UnitsMode): string {
+  if (!isFiniteNumber(mm)) {
+    return units === "imperial" ? "-- in" : "-- mm";
+  }
+  const safe = Math.max(0, mm);
+  if (units === "imperial") {
+    return `${(safe / 25.4).toFixed(2)} in`;
+  }
+  return `${safe.toFixed(1)} mm`;
+}
+
 export function formatElapsedTime(seconds: number | null | undefined): string {
   const total = Math.max(0, Math.round(seconds ?? 0));
   const hrs = Math.floor(total / 3600);

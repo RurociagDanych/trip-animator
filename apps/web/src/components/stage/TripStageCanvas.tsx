@@ -26,6 +26,7 @@ import {
   type RefObject,
 } from "react";
 import type {
+  ActivityWeatherOut,
   ClimbHighlightOut,
   ManifestClimb,
   RenderSpecV2,
@@ -143,6 +144,7 @@ export interface TripStageCanvasProps {
     stageCount: number;
   };
   markedTrailsBuild?: MarkedTrailsBuild | null;
+  weather?: ActivityWeatherOut | null;
 }
 
 let markedTrailsProtocolRegistered = false;
@@ -757,6 +759,7 @@ export function TripStageCanvas({
   projectTitle,
   totalStats,
   markedTrailsBuild = null,
+  weather = null,
 }: TripStageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
@@ -877,8 +880,13 @@ export function TripStageCanvas({
   );
 
   const evaluated = useMemo(
-    () => evaluateTimeline(stages, spec, progressRatio, { durationS: journeyDurationS, isPreview }),
-    [stages, spec, progressRatio, journeyDurationS, isPreview],
+    () =>
+      evaluateTimeline(stages, spec, progressRatio, {
+        durationS: journeyDurationS,
+        isPreview,
+        weather,
+      }),
+    [stages, spec, progressRatio, journeyDurationS, isPreview, weather],
   );
   const uniformLabels = resolveSettlementLabelMode(spec, evaluated.activeStage?.id) === "uniform";
   const needsUniformLabels =

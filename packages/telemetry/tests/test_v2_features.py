@@ -185,6 +185,24 @@ def test_render_spec_v2_new_fields_and_keyframe_validation() -> None:
         RenderSpecV2(terrain_exaggeration=float("inf"))
 
 
+def test_render_spec_accepts_weather_metrics_and_rejects_unknown_ones() -> None:
+    weather_metrics = [
+        "weather-temperature",
+        "weather-conditions",
+        "weather-wind",
+        "weather-precipitation",
+    ]
+    spec = RenderSpecV2.model_validate(
+        {"version": 2, "statistics_panels": [{"metrics": ["speed", *weather_metrics]}]}
+    )
+    assert spec.statistics_panels[0].metrics == ["speed", *weather_metrics]
+    restored = RenderSpecV2.model_validate_json(spec.model_dump_json())
+    assert restored.statistics_panels[0].metrics == ["speed", *weather_metrics]
+
+    with pytest.raises(ValueError):
+        RenderSpecV2.model_validate({"statistics_panels": [{"metrics": ["weather-humidity"]}]})
+
+
 @pytest.mark.parametrize("style", ["corner", "polaroid", "cinematic", "cinematic_stop"])
 def test_render_spec_photo_card_styles_round_trip_and_default_group_gap(style: str) -> None:
     legacy_payload = {"version": 2, "photo_card_style": style, "photo_display_seconds": 4.5}

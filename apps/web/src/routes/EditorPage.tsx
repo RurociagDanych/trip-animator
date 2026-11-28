@@ -28,8 +28,10 @@ import {
   stagesApi,
   systemApi,
   telemetryApi,
+  weatherApi,
 } from "../lib/api/endpoints";
 import type {
+  ActivityWeatherOut,
   CameraKeyframe,
   ClimbHighlightOut,
   DirectorPreset,
@@ -212,6 +214,13 @@ export function EditorPage() {
   const photosQuery = useQuery<ProjectPhotoOut[]>({
     queryKey: ["projects", projectId, "photos"],
     queryFn: ({ signal }) => photosApi.list(projectId, signal),
+    enabled: Boolean(projectQuery.data),
+    retry: false,
+  });
+
+  const weatherQuery = useQuery<ActivityWeatherOut>({
+    queryKey: ["projects", projectId, "weather"],
+    queryFn: ({ signal }) => weatherApi.get(projectId, signal),
     enabled: Boolean(projectQuery.data),
     retry: false,
   });
@@ -502,6 +511,11 @@ export function EditorPage() {
 
   const dayCount = useMemo(
     () => stages.reduce((acc, s) => Math.max(acc, s.day_index), 1),
+    [stages],
+  );
+
+  const weatherStages = useMemo(
+    () => stages.map((stage) => ({ id: stage.id, name: stage.name })),
     [stages],
   );
 
@@ -882,6 +896,7 @@ export function EditorPage() {
           timelineStages={timelineStages}
           spec={spec}
           markedTrailsBuild={markedTrailsBuild}
+          weather={weatherQuery.data ?? null}
           matchedPhotos={matchedPhotos}
           climbs={highlightsQuery.data?.climbs ?? EMPTY_CLIMBS}
           chartPoints={chartQuery.data?.points ?? EMPTY_CHART_POINTS}
@@ -910,6 +925,7 @@ export function EditorPage() {
           section={inspectorSection}
           spec={spec}
           stageCount={stages.length}
+          weatherStages={weatherStages}
           dayCount={dayCount}
           getCurrentProgress={getCurrentProgress}
           onSelectSection={setInspectorSection}
@@ -925,6 +941,7 @@ export function EditorPage() {
             matchedPhotos,
             climbs: highlightsQuery.data?.climbs ?? EMPTY_CLIMBS,
             projectTitle: title,
+            weather: weatherQuery.data ?? null,
             unavailableReason: localExportUnavailableReason,
           }}
           invalidSpecValues={invalidSpecValues}
