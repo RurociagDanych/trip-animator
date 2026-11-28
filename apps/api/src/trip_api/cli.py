@@ -66,6 +66,12 @@ from trip_api.services import (
     stage_events_cache_key,
     stage_lod_cache_key,
 )
+from trip_api.weather_provider import (
+    VisualCrossingProvider,
+    WeatherProvider,
+    build_weather_provider,
+)
+from trip_api.weather_sync import process_pending_weather_syncs
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +344,7 @@ def run_ingest_worker_loop(
     stop_event: threading.Event | None = None,
     max_iterations: int | None = None,
     http_client_factory: Callable[[], httpx.Client] | None = None,
+    weather_provider: WeatherProvider | None = None,
 ) -> IngestProcessReport:
     if poll_interval_s <= 0.0:
         raise ValueError("poll_interval_s must be > 0")
@@ -353,6 +360,7 @@ def run_ingest_worker_loop(
     engine = create_db_engine(resolved_url, settings=cfg)
     sf = create_session_factory(engine)
     store = build_object_store(cfg)
+    weather = weather_provider or build_weather_provider(cfg)
 
     shutdown_event = stop_event or threading.Event()
     prev_sigterm: object = None
@@ -422,6 +430,18 @@ def run_ingest_worker_loop(
                 record_ingest_error(type(exc).__name__)
                 raise
 
+            if not dry_run:
+                try:
+                    with sf() as weather_db:
+                        process_pending_weather_syncs(
+                            weather_db,
+                            store,
+                            weather,
+                            should_stop=shutdown_event.is_set,
+                        )
+                except Exception as exc:
+                    logger.warning("Weather sync processing failed: %s", type(exc).__name__)
+
             if (
                 not dry_run
                 and reap_interval_s > 0.0
@@ -466,6 +486,8 @@ def run_ingest_worker_loop(
                 shutdown_event.wait(timeout=poll_interval_s)
     finally:
         heartbeat_stop.set()
+        if weather_provider is None and isinstance(weather, VisualCrossingProvider):
+            weather.close()
         if in_main_thread:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)  # type: ignore[arg-type]

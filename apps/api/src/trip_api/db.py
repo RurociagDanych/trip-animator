@@ -452,6 +452,86 @@ class IngestJob(Base):
     )
 
 
+class WeatherCache(Base):
+    """Shared hourly weather per 0.05 degree cell; holds no user or project data."""
+
+    __tablename__ = "weather_cache"
+
+    lat_cell: Mapped[float] = mapped_column(Float, primary_key=True)
+    lon_cell: Mapped[float] = mapped_column(Float, primary_key=True)
+    hour_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    temperature_c: Mapped[float | None] = mapped_column(Float, nullable=True)
+    wind_speed_kmh: Mapped[float | None] = mapped_column(Float, nullable=True)
+    wind_direction_deg: Mapped[float | None] = mapped_column(Float, nullable=True)
+    precipitation_mm: Mapped[float | None] = mapped_column(Float, nullable=True)
+    condition: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    icon: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class WeatherSyncJob(Base):
+    """One Weather Sync of a project; at most one queued or running job per project."""
+
+    __tablename__ = "weather_sync_jobs"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued', 'running', 'succeeded', 'failed')",
+            name="ck_weather_sync_jobs_status",
+        ),
+        CheckConstraint(
+            "error_code IS NULL OR error_code IN ('quota_exhausted', 'provider_error')",
+            name="ck_weather_sync_jobs_error_code",
+        ),
+        Index(
+            "uq_weather_sync_jobs_active_project",
+            "project_id",
+            unique=True,
+            postgresql_where=text("status IN ('queued', 'running')"),
+            sqlite_where=text("status IN ('queued', 'running')"),
+        ),
+        Index(
+            "ix_weather_sync_jobs_status_lease_created", "status", "lease_expires_at", "created_at"
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    owner_user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    status: Mapped[str] = mapped_column(
+        String(24), default="queued", server_default="queued", nullable=False
+    )
+    stages_total: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    stages_done: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    skipped_stage_ids: Mapped[list[str]] = mapped_column(JSONVariant, default=list, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    attempt_count: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    lease_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
 class AuditEvent(Base):
     __tablename__ = "audit_events"
 

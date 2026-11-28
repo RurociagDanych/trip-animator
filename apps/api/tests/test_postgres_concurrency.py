@@ -308,7 +308,7 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
         } <= set(insp_reup.get_table_names())
         with engine_reup.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0015_render_credits_vouchers"
+            assert ver == "0016_weather_cache_and_sync_jobs"
     finally:
         engine_reup.dispose()
 

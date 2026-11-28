@@ -54,6 +54,7 @@ from trip_api.routers import (
     strava,
     telemetry,
     vault,
+    weather,
 )
 
 logger = logging.getLogger(__name__)
@@ -407,6 +408,7 @@ def create_app(
     application.include_router(stages.router)
     application.include_router(photos.router)
     application.include_router(telemetry.router)
+    application.include_router(weather.router)
     application.include_router(analytics.router)
     application.include_router(strava.router)
     application.include_router(library_views.router)

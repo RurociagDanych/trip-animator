@@ -918,3 +918,46 @@ def validate_stage_maps_against_project(spec: RenderSpecV2, valid_stage_ids: set
                 "contain stage IDs not in this project"
             ),
         )
+
+
+WeatherSyncStatus = Literal["queued", "running", "succeeded", "failed"]
+WeatherSyncErrorCode = Literal["quota_exhausted", "provider_error"]
+
+
+class WeatherSyncOut(BaseModel):
+    id: uuid.UUID
+    project_id: uuid.UUID
+    status: WeatherSyncStatus
+    stages_total: int
+    stages_done: int
+    skipped_stage_ids: list[uuid.UUID]
+    error_code: WeatherSyncErrorCode | None = None
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class WeatherSyncStateOut(BaseModel):
+    weather_available: bool
+    sync: WeatherSyncOut | None = None
+
+
+class WeatherSampleOut(BaseModel):
+    hour_utc: datetime
+    temperature_c: float | None = None
+    wind_speed_kmh: float | None = None
+    wind_direction_deg: float | None = None
+    precipitation_mm: float | None = None
+    condition: str | None = None
+    icon: str | None = None
+    provider: str
+
+
+class StageWeatherOut(BaseModel):
+    stage_id: uuid.UUID
+    samples: list[WeatherSampleOut]
+
+
+class ActivityWeatherOut(BaseModel):
+    project_id: uuid.UUID
+    stages: list[StageWeatherOut]
