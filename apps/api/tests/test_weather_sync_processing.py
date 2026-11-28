@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from test_postgres_concurrency import (  # noqa: F401  # registers isolated PostgreSQL fixtures
     pg_app_factory,
     pg_temp_db_url,
@@ -51,7 +51,7 @@ def test_sync_fetches_each_hour_one_by_one_and_succeeds(sync_harness: AppHarness
     assert result["succeeded"] == 1
 
 
-def test_provider_is_called_with_cell_coordinates_and_fullhours_of(
+def test_provider_is_called_with_cell_coordinates_and_full_hours(
     sync_harness: AppHarness,
 ) -> None:
     world = World(sync_harness)
@@ -118,7 +118,7 @@ def test_stage_without_gps_is_skipped(sync_harness: AppHarness) -> None:
     assert provider.calls == []
 
 
-def test_trims_limit_the_sampledhours_of(sync_harness: AppHarness) -> None:
+def test_trims_limit_the_sampled_hours(sync_harness: AppHarness) -> None:
     world = World(sync_harness)
     stage_id = world.add_stage(
         make_gpx(datetime(2026, 6, 19, 8, 0, tzinfo=UTC), 24, step_min=10, dlat=0.001)
@@ -676,3 +676,35 @@ def test_a_changed_trim_replans_the_stage_on_the_next_sync(sync_harness: AppHarn
             .order_by(WeatherStageSample.hour_utc)
         ).all()
     assert [h.hour for h in hours] == [9, 10, 11]
+
+
+def test_replan_of_a_stage_whose_plan_vanished_does_not_leave_the_sync_running(
+    sync_harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.weather_sync as weather_sync
+
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 2))
+    world.queue_sync()
+    world.run(FakeProvider())
+    with sync_harness.session_factory() as db:
+        plan = db.get(WeatherStagePlan, stage_id)
+        assert plan is not None
+        plan.fingerprint = "outdated"
+        db.commit()
+    real = weather_sync.plan_stage
+
+    def plan_while_the_stage_is_deleted(store: Any, stage: Stage) -> Any:
+        with sync_harness.session_factory() as other:
+            other.execute(delete(WeatherStagePlan).where(WeatherStagePlan.stage_id == stage.id))
+            other.commit()
+        return real(store, stage)
+
+    monkeypatch.setattr(weather_sync, "plan_stage", plan_while_the_stage_is_deleted)
+    job_id = world.queue_sync()
+
+    world.run(FakeProvider())
+
+    job = world.job(job_id)
+    assert job.status != "running"
+    assert job.attempt_count <= 1

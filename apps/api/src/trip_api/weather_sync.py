@@ -13,6 +13,7 @@ from typing import Literal, cast
 from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql.elements import ColumnElement
 from trip_object_store import ObjectStore
 
@@ -320,8 +321,9 @@ def _save_plan(db: Session, claim: _Claim, stage: Stage, plan: StagePlan) -> str
     job.lease_expires_at = now + timedelta(seconds=WEATHER_LEASE_SECONDS)
     try:
         db.commit()
-    except IntegrityError:
-        # The stage was deleted while its Silver file was read; nothing to plan for it.
+    except (IntegrityError, StaleDataError):
+        # The stage was deleted while its Silver file was read: a new plan row hits the
+        # stage foreign key, an existing one was removed by the cascade.
         db.rollback()
     return None
 
@@ -410,8 +412,9 @@ def process_pending_weather_syncs(
 
     Provider requests are strictly sequential. Once the budget is spent a job is put
     back in the queue and resumes from the cache on the next call, so weather work never
-    holds the shared ingest loop for long. One request still runs to its own timeout, and
-    every job makes at least one request per call. A claim counts as an attempt unless the
+    holds the shared ingest loop for long. Each call does at least one unit of work per
+    job, either a stage plan (a Silver read, without a timeout) or one provider request
+    (bounded by its own timeout). A claim counts as an attempt unless the
     job yields, so only a crash (an expired lease) or an unexpected error uses attempts, up
     to `max_attempts`.
     """
