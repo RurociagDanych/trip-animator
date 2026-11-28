@@ -45,8 +45,7 @@ which makes it commercial use under weather provider terms.
 - Free Open-Meteo API: rejected, its terms allow non-commercial use only.
 - Open-Meteo paid plan: kept as fallback behind the same provider interface.
 - Backfill of the whole Activity Library plus a daily Airflow sync: rejected. Most
-  activities never appear in a trip film, so it spends quota on unused data, and recent
-  activities would need re-fetching once reanalysis data is final.
+  activities never appear in a trip film, so it spends billed records on unused data.
 - Meteostat and other station datasets: rejected, non-commercial licences and sparse
   coverage in mountains.
 
