@@ -20,7 +20,6 @@ _TIMELINE_URL = (
     "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline"
 )
 _ELEMENTS = "datetime,temp,conditions,icon,windspeed,winddir,precip"
-_QUOTA_MARKERS = ("exceeded", "quota", "maximum number of", "too many")
 _TIMEOUT_S = 20.0
 
 
@@ -71,7 +70,11 @@ def _text(value: object) -> str | None:
 
 
 class VisualCrossingProvider:
-    """Visual Crossing Timeline API adapter; one request bills one record."""
+    """Visual Crossing Timeline API adapter; one request bills one record.
+
+    Visual Crossing answers every exhausted limit (rate, concurrency, daily and monthly
+    records) with HTTP 429, so only that status is a quota error.
+    """
 
     name = VISUAL_CROSSING_NAME
 
@@ -104,18 +107,11 @@ class VisualCrossingProvider:
         except httpx.HTTPError as exc:
             raise WeatherProviderError(f"Weather request failed: {type(exc).__name__}") from None
 
-        if response.status_code == 429 or self._is_quota_message(response):
+        if response.status_code == 429:
             raise WeatherQuotaError("Weather provider quota or rate limit reached")
         if response.status_code != 200:
             raise WeatherProviderError(f"Weather provider returned HTTP {response.status_code}")
         return self._parse(response)
-
-    @staticmethod
-    def _is_quota_message(response: httpx.Response) -> bool:
-        if response.status_code < 400:
-            return False
-        body = response.text[:2000].lower()
-        return any(marker in body for marker in _QUOTA_MARKERS)
 
     @staticmethod
     def _parse(response: httpx.Response) -> WeatherRecord:

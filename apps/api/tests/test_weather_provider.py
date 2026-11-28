@@ -118,13 +118,23 @@ def test_http_429_is_a_quota_error() -> None:
         provider.fetch_hour(1.0, 2.0, _hour())
 
 
-@pytest.mark.parametrize("status", [400, 401, 403, 500])
-def test_quota_message_in_body_is_a_quota_error(status: int) -> None:
-    body = "You have exceeded the maximum number of daily result records for your account."
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, "Bad API Request:The date range exceeded the maximum allowed"),
+        (401, "You have exceeded the maximum number of daily result records for your account."),
+        (403, "quota"),
+        (404, "quota endpoint not found"),
+        (500, "Too many open files"),
+    ],
+)
+def test_quota_words_in_a_non_429_body_are_a_provider_error(status: int, body: str) -> None:
     provider = _provider(httpx.MockTransport(lambda r: httpx.Response(status, text=body)))
 
-    with pytest.raises(WeatherQuotaError):
+    with pytest.raises(WeatherProviderError) as exc_info:
         provider.fetch_hour(1.0, 2.0, _hour())
+
+    assert not isinstance(exc_info.value, WeatherQuotaError)
 
 
 @pytest.mark.parametrize("status", [400, 401, 404, 500, 503])
