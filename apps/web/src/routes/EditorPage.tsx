@@ -16,7 +16,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuditLogDrawer } from "../components/editor/AuditLogDrawer";
 import { EditorPlaybackDock } from "../components/editor/EditorPlaybackDock";
 import { InspectorPanel } from "../components/editor/InspectorPanel";
-import type { WeatherSyncViewState } from "../components/editor/WeatherSyncSection";
 import { SharePopover } from "../components/editor/SharePopover";
 import { StageSidebar } from "../components/editor/StageSidebar";
 import { StravaPickerModal } from "../components/editor/StravaPickerModal";
@@ -45,6 +44,7 @@ import type {
   TelemetryGeometryFeature,
   TelemetryTimelineOut,
 } from "../lib/api/types";
+import { usesWeatherMetric } from "../lib/api/types";
 import { generateDirectorKeyframes } from "../lib/geo/director";
 import { useMarkedTrailsBuildState } from "../lib/geo/marked-trails";
 import { parseResolutionPreset } from "../lib/geo/format";
@@ -219,28 +219,18 @@ export function EditorPage() {
     retry: false,
   });
 
-  const { weatherQuery, syncQuery: weatherSyncQuery } = useWeatherSync(
+  const weatherSelected = usesWeatherMetric(spec.statistics_panels);
+  const weatherStagesKey = useMemo(
+    () =>
+      JSON.stringify(
+        stages.map((s) => [s.id, s.point_count, s.trim_start_s, s.trim_end_s, s.distance_m]),
+      ),
+    [stages],
+  );
+  const { weatherQuery, viewState: weatherSync } = useWeatherSync(
     projectId,
     Boolean(projectQuery.data),
-  );
-  const refetchWeatherSync = weatherSyncQuery.refetch;
-  const weatherSync = useMemo<WeatherSyncViewState>(
-    () => ({
-      syncState: weatherSyncQuery.data,
-      syncFailed: weatherSyncQuery.isError,
-      onRetrySync: () => {
-        void refetchWeatherSync();
-      },
-      weather: weatherQuery.data,
-      weatherLoaded: weatherQuery.isSuccess,
-    }),
-    [
-      weatherSyncQuery.data,
-      weatherSyncQuery.isError,
-      refetchWeatherSync,
-      weatherQuery.data,
-      weatherQuery.isSuccess,
-    ],
+    { weatherSelected, stagesKey: weatherStagesKey },
   );
 
   const publicConfigQuery = useQuery<PublicConfigOut>({

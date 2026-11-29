@@ -42,7 +42,7 @@ The hourly weather conditions along a route at the times and places the user act
 _Avoid_: Forecast, weather history (implies a location's archive, not the route's)
 
 **Weather Sync**:
-A user-started retrieval of Activity Weather for the stages of one trip, with visible progress.
+A retrieval of Activity Weather for the stages of one trip, started automatically when a weather metric is selected in a Statistics Panel, with visible progress.
 _Avoid_: Weather backfill, weather import
 
 ## Render Execution

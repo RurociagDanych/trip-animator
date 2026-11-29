@@ -2,7 +2,7 @@
 
 > Purpose: Record how Activity Weather is retrieved, cached and licensed.
 > Audience: contributors, reviewers
-> Last reviewed: 2026-11-28
+> Last reviewed: 2026-11-29
 
 Sections:
 
@@ -35,6 +35,12 @@ which makes it commercial use under weather provider terms.
 - Attribution ("Weather Data Provided by Visual Crossing", with a link) is shown in the
   editor and on the share page, and a small caption sits next to the weather metrics in the
   film, as the provider's terms require on plans below Corporate.
+
+Revised 2026-11-29: the user no longer starts the Weather Sync with a Fetch weather button.
+Selecting a weather metric is the request for weather, so the editor starts the sync
+automatically when an enabled Statistics Panel uses a weather metric and a stage has no
+weather yet. It does not start again after a failure until the user retries or the stages
+change.
 
 ## Considered options
 
