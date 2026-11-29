@@ -114,7 +114,6 @@ def stage_fingerprint(stage: Stage) -> str:
         repr(stage.trim_start_s),
         repr(stage.trim_end_s),
         str(bool(stage.has_timestamps)),
-        str(stage.min_lat is not None),
     ]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
@@ -175,7 +174,9 @@ def plan_stage(store: ObjectStore, stage: Stage) -> StagePlan:
     GPS, bad or empty trim window), `too_long` (above the hour cap) or `unreadable`
     (the Silver object cannot be read). Never raises for a bad stage.
     """
-    if not stage.has_timestamps or stage.min_lat is None:
+    # GPS is judged from the Silver points: stages copied from the Activity Library can
+    # lack the stored bounding box while their track has coordinates.
+    if not stage.has_timestamps:
         return StagePlan([], "no_data")
     try:
         validate_trim(stage.trim_start_s, stage.trim_end_s)

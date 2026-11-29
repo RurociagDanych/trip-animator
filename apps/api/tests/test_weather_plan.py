@@ -103,10 +103,13 @@ def test_fingerprint_is_stable_for_the_same_stage_inputs() -> None:
         {"trim_start_s": 60.0},
         {"trim_end_s": 60.0},
         {"has_timestamps": False},
-        {"min_lat": None},
     ],
 )
 def test_fingerprint_changes_with_each_input_that_decides_the_samples(
     change: dict[str, object],
 ) -> None:
     assert stage_fingerprint(_stage(**change)) != stage_fingerprint(_stage())  # type: ignore[arg-type]
+
+
+def test_fingerprint_ignores_the_stored_bounding_box() -> None:
+    assert stage_fingerprint(_stage(min_lat=None)) == stage_fingerprint(_stage())  # type: ignore[arg-type]
