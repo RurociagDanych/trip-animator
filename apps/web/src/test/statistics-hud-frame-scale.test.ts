@@ -5,7 +5,7 @@ import {
   type StatisticMetric,
   type StatisticsPanelConfig,
 } from "../lib/api/types";
-import { estimateStatisticsHudSize, hudFrameScaleFactor } from "../lib/geo/layout";
+import { estimateStatisticsHudSize, hudFrameScaleFactor, scaleViewportPadding } from "../lib/geo/layout";
 
 const EIGHT: StatisticMetric[] = [
   "trip-day",
@@ -92,5 +92,21 @@ describe("frame-relative statistics panel size", () => {
     expect(portrait.scale).toBe(1.6);
     expect(portrait.width).toBeGreaterThanOrEqual(Math.round(168 * 1.6) - 4);
     expect(landscape.scale).toBe(1);
+  });
+});
+
+describe("scaleViewportPadding", () => {
+  it("returns the same object at scale 1", () => {
+    const padding = { top: 10, bottom: 20, left: 30, right: 40 };
+    expect(scaleViewportPadding(padding, 1)).toBe(padding);
+  });
+
+  it("multiplies every side by the scale", () => {
+    expect(scaleViewportPadding({ top: 100, bottom: 200, left: 50, right: 10 }, 0.5)).toEqual({
+      top: 50,
+      bottom: 100,
+      left: 25,
+      right: 5,
+    });
   });
 });

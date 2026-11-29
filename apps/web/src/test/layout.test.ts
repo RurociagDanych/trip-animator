@@ -144,8 +144,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
 
         for (let i = 0; i < boxes.length; i++) {
           for (let j = i + 1; j < boxes.length; j++) {
-            const hudUnderWatermark = boxes[i] === layout.huds[0]?.rect && boxes[j] === layout.watermarkRect;
-            if (hudUnderWatermark) continue;
             expect(rectsIntersect(boxes[i]!, boxes[j]!)).toBe(false);
           }
         }

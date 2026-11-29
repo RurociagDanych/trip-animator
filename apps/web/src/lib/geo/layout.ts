@@ -90,6 +90,9 @@ export interface StageLayoutSolution {
 }
 
 const EDGE_MARGIN = 12;
+const WATERMARK_MARGIN_RIGHT = 12;
+const WATERMARK_MARGIN_BOTTOM = 28;
+const WATERMARK_PANEL_GAP = 12;
 const DEG2RAD = Math.PI / 180;
 // MapLibre standard vertical FOV ~36.87 deg -> cameraToCenterDistance = 1.5 * H
 const CAMERA_DISTANCE_FACTOR = 1.5;
@@ -598,6 +601,23 @@ function pointToRectMinDistSq(px: number, py: number, r: Rect): number {
   return dx * dx + dy * dy;
 }
 
+function placeWatermark(
+  defaultRect: Rect | null,
+  hudRects: readonly Rect[],
+): Rect | null {
+  if (!defaultRect) return null;
+  const covering = hudRects.filter((hud) => rectsIntersect(defaultRect, hud));
+  if (covering.length === 0) return defaultRect;
+  const isFree = (rect: Rect): boolean => !hudRects.some((hud) => rectsIntersect(rect, hud));
+  const topmost = Math.min(...covering.map((hud) => hud.y));
+  const candidates: Rect[] = [
+    { ...defaultRect, y: topmost - WATERMARK_PANEL_GAP - defaultRect.height },
+    { ...defaultRect, y: EDGE_MARGIN },
+    { ...defaultRect, x: EDGE_MARGIN, y: EDGE_MARGIN },
+  ];
+  return candidates.find((rect) => rect.y >= EDGE_MARGIN && isFree(rect)) ?? defaultRect;
+}
+
 export interface SolveStageLayoutInput {
   stages: readonly TimelineStage[];
   spec: RenderSpecV2;
@@ -617,6 +637,8 @@ export interface SolveStageLayoutInput {
     bearing: number;
   };
   travelDurationS?: number;
+  /** Box in frame px that editor chrome covers; other overlays keep clear of it. */
+  editorChipRect?: Rect | null;
 }
 
 /**
@@ -633,6 +655,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     isPreview,
     hasActivePhoto,
     followCamera,
+    editorChipRect,
   } = input;
 
   const safeW = Math.max(240, Math.round(viewportW));
@@ -640,18 +663,20 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   const gutter = 20;
 
   const wmSize = estimateWatermarkSize(isPreview || spec.is_preview);
-  const watermarkRect: Rect | null = wmSize
+  const defaultWatermarkRect: Rect | null = wmSize
     ? clampRectToViewport(
         {
-          x: safeW - EDGE_MARGIN - wmSize.width,
-          y: safeH - EDGE_MARGIN - wmSize.height,
+          x: safeW - WATERMARK_MARGIN_RIGHT - wmSize.width,
+          y: safeH - WATERMARK_MARGIN_BOTTOM - wmSize.height,
           width: wmSize.width,
           height: wmSize.height,
         },
         safeW,
         safeH,
+        0,
       )
     : null;
+  const cornerReserve = defaultWatermarkRect ?? editorChipRect ?? null;
 
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
   const hasActivityChip = evaluated.activeStage !== null;
@@ -824,7 +849,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         if (laterNominalRects.some((later) => rectsIntersect(rect, later, 8))) {
           score += 300;
         }
-        if (watermarkRect && rectsIntersect(rect, watermarkRect, 8)) {
+        if (cornerReserve && rectsIntersect(rect, cornerReserve, 8)) {
           score += 800;
         }
         if (slot !== nominalSlot) {
@@ -850,6 +875,9 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     huds.push(resolved);
     placedHudRects.push(resolved.rect);
   }
+
+  const watermarkRect = placeWatermark(defaultWatermarkRect, placedHudRects);
+  const overlayCorner = watermarkRect ?? editorChipRect ?? null;
 
   let resolvedElevation: StageLayoutSolution["elevation"] = null;
   if (elevSize) {
@@ -878,7 +906,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       } else {
         // Flip to right side above watermark if left/bottom-left is blocked by HUD
         anchorLeft = false;
-        const wmTop = watermarkRect ? watermarkRect.y - 12 : safeH - EDGE_MARGIN;
+        const wmTop = overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN;
         elevRect = {
           x: safeW - EDGE_MARGIN - elevSize.width,
           y: Math.max(EDGE_MARGIN, wmTop - elevSize.height),
@@ -904,7 +932,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
-    if (watermarkRect) obstacles.push(watermarkRect);
+    if (overlayCorner) obstacles.push(overlayCorner);
 
     const lgW = legendSize.width;
     const lgH = legendSize.height;
@@ -934,7 +962,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       ]),
       {
         x: safeW - EDGE_MARGIN - lgW,
-        y: (watermarkRect ? watermarkRect.y - 10 : safeH - EDGE_MARGIN) - lgH,
+        y: (overlayCorner ? overlayCorner.y - 10 : safeH - EDGE_MARGIN) - lgH,
         width: lgW,
         height: lgH,
       },
@@ -994,7 +1022,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
-    if (watermarkRect) obstacles.push(watermarkRect);
+    if (overlayCorner) obstacles.push(overlayCorner);
 
     let markerScreen: { x: number; y: number } | null = null;
     if (followCamera) {
@@ -1031,7 +1059,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         corner: "bottom-right",
         rect: {
           x: safeW - EDGE_MARGIN - card.width,
-          y: (watermarkRect ? watermarkRect.y - 12 : safeH - EDGE_MARGIN) - card.height,
+          y: (overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN) - card.height,
           width: card.width,
           height: card.height,
         },
@@ -1132,7 +1160,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
-    if (watermarkRect) obstacles.push(watermarkRect);
+    if (overlayCorner) obstacles.push(overlayCorner);
 
     const chapterCandidates: Rect[] = [
       {
@@ -1158,7 +1186,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       },
       {
         x: safeW - EDGE_MARGIN - chSize.width,
-        y: (watermarkRect ? watermarkRect.y - 12 : safeH - EDGE_MARGIN) - chSize.height,
+        y: (overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN) - chSize.height,
         width: chSize.width,
         height: chSize.height,
       },
@@ -1222,7 +1250,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
     if (resolvedChapterCard) obstacles.push(resolvedChapterCard.rect);
-    if (watermarkRect) obstacles.push(watermarkRect);
+    if (overlayCorner) obstacles.push(overlayCorner);
 
     const cx = Math.round((safeW - fpSize.width) / 2);
     const cy = Math.round((safeH - fpSize.height) / 2);
@@ -1313,7 +1341,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (resolvedPhotoCard) staticObstacles.push(resolvedPhotoCard.rect);
     if (resolvedChapterCard) staticObstacles.push(resolvedChapterCard.rect);
     if (resolvedFinalePoster) staticObstacles.push(resolvedFinalePoster.rect);
-    if (watermarkRect) staticObstacles.push(watermarkRect);
+    if (overlayCorner) staticObstacles.push(overlayCorner);
 
     for (const target of calloutTargets) {
       const offsets: [number, number][] = [
