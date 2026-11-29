@@ -1,6 +1,5 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CloudSun } from "lucide-react";
-import { useEffect, useRef } from "react";
 import { ApiError } from "../../lib/api/client";
 import { weatherApi } from "../../lib/api/endpoints";
 import {
@@ -12,8 +11,8 @@ import {
   type WeatherSyncOut,
   type WeatherSyncStateOut,
 } from "../../lib/api/types";
+import { isWeatherSyncActive, weatherSyncQueryKey } from "../../lib/query/weather-queries";
 
-export const WEATHER_SYNC_POLL_MS = 2000;
 const VISUAL_CROSSING_URL = "https://www.visualcrossing.com/";
 
 const SKIP_REASON_TEXT: Record<WeatherSkipReason, string> = {
@@ -22,14 +21,22 @@ const SKIP_REASON_TEXT: Record<WeatherSkipReason, string> = {
   unreadable: "track could not be read",
 };
 
-export interface WeatherSyncSectionProps {
+/** Weather state the editor page loads and polls; the section only renders it. */
+export interface WeatherSyncViewState {
+  /** Weather Sync status as loaded and polled by the editor page. */
+  syncState: WeatherSyncStateOut | undefined;
+  /** True when the last status request failed for good. */
+  syncFailed: boolean;
+  onRetrySync: () => void;
+  weather: ActivityWeatherOut | undefined;
+  /** True once the Activity Weather request has succeeded. */
+  weatherLoaded: boolean;
+}
+
+export interface WeatherSyncSectionProps extends WeatherSyncViewState {
   projectId: string;
   stages: readonly { id: string; name: string }[];
   panels: readonly Pick<StatisticsPanelConfig, "metrics">[];
-}
-
-function isActive(sync: WeatherSyncOut | null | undefined): boolean {
-  return sync?.status === "queued" || sync?.status === "running";
 }
 
 function weatherStageList(weather: ActivityWeatherOut | undefined): StageWeatherOut[] {
@@ -45,51 +52,42 @@ function failureText(sync: WeatherSyncOut): string | null {
     return null;
   }
   if (sync.error_code === "quota_exhausted") {
-    return "The daily weather quota is used up. Try again tomorrow; weather already fetched is kept.";
+    return "The weather quota or rate limit was reached. Try again later; weather already fetched is kept.";
   }
   return "The weather provider returned an error. Try again later; weather already fetched is kept.";
 }
 
-/** Weather Sync controls of the HUD tab; polling stays here, away from 60 Hz playback state. */
-export function WeatherSyncSection({ projectId, stages, panels }: WeatherSyncSectionProps) {
+/**
+ * Weather Sync controls of the HUD tab. It renders the state the editor page loads and
+ * polls, so closing the tab never stops a sync from being observed; it only starts syncs.
+ */
+export function WeatherSyncSection({
+  projectId,
+  stages,
+  panels,
+  syncState,
+  syncFailed,
+  onRetrySync,
+  weather,
+  weatherLoaded,
+}: WeatherSyncSectionProps) {
   const queryClient = useQueryClient();
-  const syncKey = ["projects", projectId, "weather-sync"] as const;
-
-  const syncQuery = useQuery<WeatherSyncStateOut>({
-    queryKey: syncKey,
-    queryFn: ({ signal }) => weatherApi.getSync(projectId, signal),
-    refetchInterval: (query) => (isActive(query.state.data?.sync) ? WEATHER_SYNC_POLL_MS : false),
-    retry: false,
-  });
-  const weatherQuery = useQuery<ActivityWeatherOut>({
-    queryKey: ["projects", projectId, "weather"],
-    queryFn: ({ signal }) => weatherApi.get(projectId, signal),
-    retry: false,
-  });
 
   const startMutation = useMutation<WeatherSyncOut, Error>({
     mutationFn: () => weatherApi.startSync(projectId),
     onSuccess: (sync) => {
-      queryClient.setQueryData<WeatherSyncStateOut>(syncKey, { weather_available: true, sync });
+      queryClient.setQueryData<WeatherSyncStateOut>(weatherSyncQueryKey(projectId), {
+        weather_available: true,
+        sync,
+      });
     },
   });
 
-  const sync = syncQuery.data?.sync ?? null;
-  const active = isActive(sync);
-  const previousStatus = useRef<WeatherSyncOut["status"] | null>(null);
+  const sync = syncState?.sync ?? null;
+  const active = isWeatherSyncActive(sync);
+  const available = syncState?.weather_available === true;
+  const statusKnown = syncState !== undefined;
 
-  useEffect(() => {
-    const status = sync?.status ?? null;
-    const wasActive = previousStatus.current === "queued" || previousStatus.current === "running";
-    previousStatus.current = status;
-    if (wasActive && (status === "succeeded" || status === "failed")) {
-      void queryClient.invalidateQueries({ queryKey: ["projects", projectId, "weather"] });
-    }
-  }, [sync?.status, projectId, queryClient]);
-
-  const available = syncQuery.data?.weather_available === true;
-  const statusKnown = syncQuery.data !== undefined;
-  const weather = weatherQuery.data;
   const failure = sync ? failureText(sync) : null;
   const startError = startMutation.error
     ? startMutation.error instanceof ApiError
@@ -112,8 +110,9 @@ export function WeatherSyncSection({ projectId, stages, panels }: WeatherSyncSec
   const skipped = [...skipReasons.entries()].filter(([stageId]) => stageNames.has(stageId));
   const needsSyncCount = weatherStageList(weather).filter((stage) => stage.state === "needs_sync").length;
 
-  const showMissingHint =
-    usesWeatherMetric(panels) && weatherQuery.isSuccess && !hasLoadedWeather(weather);
+  const weatherSelected = usesWeatherMetric(panels);
+  const showMissingHint = weatherSelected && weatherLoaded && !hasLoadedWeather(weather);
+  const showNeedsSyncHint = weatherSelected && !showMissingHint && needsSyncCount > 0 && !active;
   const disabled = !statusKnown || !available || active || startMutation.isPending;
 
   return (
@@ -141,27 +140,37 @@ export function WeatherSyncSection({ projectId, stages, panels }: WeatherSyncSec
           Weather is not configured on this server, so it cannot be fetched.
         </p>
       ) : null}
-      {syncQuery.isError ? (
-        <p className="text-ink-muted">The weather status could not be loaded.</p>
-      ) : null}
-
-      {sync && active ? (
-        <div className="space-y-1">
-          <progress
-            role="progressbar"
-            aria-label="Weather fetch progress"
-            aria-valuemin={0}
-            aria-valuemax={sync.stages_total}
-            aria-valuenow={sync.stages_done}
-            max={Math.max(1, sync.stages_total)}
-            value={sync.stages_done}
-            className="h-1.5 w-full"
-          />
-          <p className="text-ink-muted">
-            {sync.stages_done} of {sync.stages_total} stages
+      {syncFailed ? (
+        <div className="flex items-center justify-between gap-2">
+          <p role="alert" className="text-amber-accent">
+            The weather status could not be loaded.
           </p>
+          <button
+            type="button"
+            onClick={onRetrySync}
+            className="rounded-md border border-border bg-elevated px-2 py-1 text-xs font-medium text-ink hover:border-sky-accent"
+          >
+            Retry
+          </button>
         </div>
       ) : null}
+
+      <div data-testid="weather-sync-status" aria-live="polite" className="space-y-1">
+        {sync && active ? (
+          <>
+            <progress
+              aria-label="Weather fetch progress"
+              max={Math.max(1, sync.stages_total)}
+              value={sync.stages_done}
+              className="h-1.5 w-full"
+            />
+            <p className="text-ink-muted">
+              {sync.stages_done} of {sync.stages_total} stages
+            </p>
+          </>
+        ) : null}
+        {sync?.status === "succeeded" ? <p className="text-ink-muted">Weather fetched.</p> : null}
+      </div>
 
       {failure ? (
         <p role="alert" className="text-amber-accent">
@@ -188,7 +197,7 @@ export function WeatherSyncSection({ projectId, stages, panels }: WeatherSyncSec
         </div>
       ) : null}
 
-      {needsSyncCount > 0 && !active ? (
+      {showNeedsSyncHint ? (
         <p className="text-ink-muted">
           {needsSyncCount === 1 ? "1 stage has" : `${needsSyncCount} stages have`} no weather yet or
           changed since the last fetch. Fetch weather to update.

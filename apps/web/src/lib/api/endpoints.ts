@@ -234,6 +234,7 @@ export const projectsApi = {
   },
 };
 
+/** Activity Weather and Weather Sync endpoints; only starting a sync sends the CSRF token. */
 export const weatherApi = {
   startSync(projectId: string): Promise<WeatherSyncOut> {
     return apiClient.post<WeatherSyncOut>(`/api/v1/projects/${projectId}/weather-sync`);

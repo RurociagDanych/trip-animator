@@ -40,7 +40,7 @@ import { type MarkedTrailsAvailability, toggleMarkedTrailType } from "../../lib/
 import type { InspectorSection } from "../../lib/state/editor-store";
 import { ExportPanel } from "./ExportPanel";
 import type { LocalExportSource } from "./LocalExportControls";
-import { WeatherSyncSection } from "./WeatherSyncSection";
+import { WeatherSyncSection, type WeatherSyncViewState } from "./WeatherSyncSection";
 
 const MARKED_TRAIL_TOGGLES: readonly { type: MarkedTrailType; label: string }[] = [
   { type: "hiking", label: "Hiking Marked Trails" },
@@ -49,6 +49,13 @@ const MARKED_TRAIL_TOGGLES: readonly { type: MarkedTrailType; label: string }[] 
 ];
 
 const NO_WEATHER_STAGES: readonly { id: string; name: string }[] = [];
+const NO_WEATHER_SYNC: WeatherSyncViewState = {
+  syncState: undefined,
+  syncFailed: false,
+  onRetrySync: () => undefined,
+  weather: undefined,
+  weatherLoaded: false,
+};
 
 const INSPECTOR_TABS: readonly { id: InspectorSection; label: string }[] = [
   { id: "route", label: "Route" },
@@ -115,6 +122,7 @@ export interface InspectorPanelProps {
   spec: RenderSpecV2;
   stageCount: number;
   weatherStages?: readonly { id: string; name: string }[];
+  weatherSync?: WeatherSyncViewState;
   dayCount?: number;
   currentProgress?: number;
   getCurrentProgress?: () => number;
@@ -385,6 +393,7 @@ export function InspectorPanel({
   spec,
   stageCount,
   weatherStages = NO_WEATHER_STAGES,
+  weatherSync = NO_WEATHER_SYNC,
   dayCount,
   currentProgress = 0,
   getCurrentProgress,
@@ -1468,6 +1477,7 @@ export function InspectorPanel({
               projectId={projectId}
               stages={weatherStages}
               panels={spec.statistics_panels}
+              {...weatherSync}
             />
           </div>
         ) : null}
