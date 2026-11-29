@@ -802,3 +802,20 @@ def test_standalone_source_readiness_and_reuse_reject_invalid_artifacts(
     with harness.session_factory() as db:
         assert len(list(db.scalars(select(Project.id)).all())) == project_count
         assert len(list(db.scalars(select(Stage.id)).all())) == stage_count
+
+
+def test_standalone_source_stage_keeps_the_track_bounding_box(harness: AppHarness) -> None:
+    user = harness.create_user("standalone-bbox@example.test")
+    activity_id, _, _ = _seed_standalone_original(harness, user.id)
+    client, csrf = harness.login_client(user.email)
+
+    created = client.post(
+        "/api/v1/library/projects",
+        json={"title": "Standalone bbox", "activity_ids": [str(activity_id)]},
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert created.status_code == 201, created.text
+    stage = _project_rows(harness, uuid.UUID(created.json()["project_id"]))[0]
+    assert (stage.min_lat, stage.max_lat) == (pytest.approx(1.0), pytest.approx(1.002))
+    assert (stage.min_lon, stage.max_lon) == (pytest.approx(2.0), pytest.approx(2.002))

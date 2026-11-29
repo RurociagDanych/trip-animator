@@ -308,7 +308,7 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
         } <= set(insp_reup.get_table_names())
         with engine_reup.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0016_weather_cache_and_sync_jobs"
+            assert ver == "0017_backfill_stage_bboxes"
     finally:
         engine_reup.dispose()
 
@@ -1430,3 +1430,11 @@ def test_postgres_shared_render_event_hub_fans_out_pg_notify(pg_app_factory: Any
             await hub.close()
 
     asyncio.run(_exercise())
+
+
+def test_postgres_backfill_fills_null_stage_boxes_from_the_vault_activity(
+    pg_temp_db_url: str,
+) -> None:
+    from test_stage_bbox_backfill import assert_backfill_fills_only_null_boxes
+
+    assert_backfill_fills_only_null_boxes(pg_temp_db_url)
