@@ -237,8 +237,8 @@ export function weatherCaptionMinWidthUnscaledPx(scale: number): number {
 
 const MONO_ADVANCE_EM = 0.6;
 const WEATHER_GAP_PX = 6;
-// Longest strings the formatters produce in either unit mode: "-40°C"/"140°F", "99.9 mm",
-// "199.9 km/h" plus the two-letter compass point.
+// Realistic extremes in either unit mode: "-40°C"/"140°F", "99.9 mm", "199.9 km/h" plus the
+// two-letter compass point. A longer value overflows its reserved width.
 const WEATHER_TEMPERATURE_CHARS = 5;
 const WEATHER_PRECIPITATION_CHARS = 7;
 const WEATHER_WIND_SPEED_CHARS = 10;

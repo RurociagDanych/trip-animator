@@ -269,8 +269,17 @@ export function StatisticsHud({
   const captionUnit = weatherCaptionUnit(baseScale);
   const activeActivity = state.activeStage ? getActivityIconMeta(state.activeStage.activityType) : null;
 
+  const captionMinWidthPx = weatherCaptionMinWidthUnscaledPx(baseScale);
+  // A placed weather panel fills the width the estimator reserved for its longest values,
+  // so it stays centred in its slot instead of shrinking around a short label.
   const weatherStyle: React.CSSProperties = showWeatherCaption
-    ? { minWidth: `${weatherCaptionMinWidthUnscaledPx(baseScale)}px` }
+    ? {
+        minWidth: `${
+          layoutPlacement
+            ? Math.max(captionMinWidthPx, layoutPlacement.rect.width / baseScale)
+            : captionMinWidthPx
+        }px`,
+      }
     : {};
   const placementStyle: React.CSSProperties = layoutPlacement
     ? {

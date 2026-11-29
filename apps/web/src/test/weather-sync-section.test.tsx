@@ -220,6 +220,22 @@ describe("WeatherSyncSection", () => {
     await waitFor(() => expect(vi.mocked(weatherApi.get).mock.calls.length).toBeGreaterThan(weatherCalls));
   });
 
+  it("reloads the weather when a sync seen running finishes, even with the browser clock ahead of the server", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const getSync = vi
+      .spyOn(weatherApi, "getSync")
+      .mockResolvedValue(syncState(makeSync({ status: "running", stages_done: 1 })));
+    renderSection();
+    await waitFor(() => expect(screen.getByText("1 of 3 stages")).toBeInTheDocument());
+    const weatherCalls = vi.mocked(weatherApi.get).mock.calls.length;
+
+    getSync.mockResolvedValue(
+      syncState(makeSync({ status: "succeeded", stages_done: 3, finished_at: "2001-01-01T00:00:00Z" })),
+    );
+    await advance(2100);
+    await waitFor(() => expect(vi.mocked(weatherApi.get).mock.calls.length).toBeGreaterThan(weatherCalls));
+  });
+
   it("reloads weather loaded before a sync that finished later, even when it was not polled", async () => {
     vi.spyOn(weatherApi, "getSync").mockResolvedValue(
       syncState(makeSync({ status: "succeeded", stages_done: 3, finished_at: "2999-01-01T00:00:00Z" })),
@@ -289,6 +305,22 @@ describe("WeatherSyncSection", () => {
     await advance(60_000);
     expect(getSync.mock.calls.length).toBe(callsAtFailure);
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("retries a rate-limited status request and keeps polling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const getSync = vi
+      .spyOn(weatherApi, "getSync")
+      .mockResolvedValue(syncState(makeSync({ status: "running", stages_done: 1 })));
+    renderSection();
+    await waitFor(() => expect(screen.getByText("1 of 3 stages")).toBeInTheDocument());
+
+    getSync.mockRejectedValueOnce(new ApiError(429, "HTTP_429", "Too many requests"));
+    getSync.mockResolvedValue(syncState(makeSync({ status: "running", stages_done: 2 })));
+    await advance(2100);
+    await advance(3000);
+    await waitFor(() => expect(screen.getByText("2 of 3 stages")).toBeInTheDocument());
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
   it("recovers from a failed first status request with the retry button", async () => {

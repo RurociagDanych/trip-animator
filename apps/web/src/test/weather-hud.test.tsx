@@ -178,6 +178,30 @@ describe("StatisticsHud weather metrics", () => {
     expect(screen.getByTestId("statistics-hud").style.minWidth).toBe("336px");
   });
 
+  it("fills the reserved rect width when a panel with weather is placed", () => {
+    render(
+      <StatisticsHud
+        config={panel(["weather-conditions"])}
+        units="metric"
+        state={makeState(RAINY)}
+        layoutPlacement={{ rect: { x: 10, y: 10, width: 600, height: 80 }, slot: "top-center", scale: 1.5 }}
+      />,
+    );
+    expect(screen.getByTestId("statistics-hud").style.minWidth).toBe("400px");
+  });
+
+  it("does not stretch a placed panel without weather metrics", () => {
+    render(
+      <StatisticsHud
+        config={panel(["speed"])}
+        units="metric"
+        state={makeState(RAINY)}
+        layoutPlacement={{ rect: { x: 10, y: 10, width: 600, height: 80 }, slot: "top-center", scale: 1.5 }}
+      />,
+    );
+    expect(screen.getByTestId("statistics-hud").style.minWidth).toBe("");
+  });
+
   it("draws no caption without weather metrics", () => {
     render(<StatisticsHud config={panel(["speed", "elevation"])} units="metric" state={makeState(RAINY)} />);
     expect(screen.queryByTestId("hud-weather-caption")).toBeNull();
