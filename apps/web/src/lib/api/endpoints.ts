@@ -1,6 +1,7 @@
 import type { ActivityType } from "../../components/icons";
 import { apiClient, apiRequest, clearCsrfToken, generateIdempotencyKey } from "./client";
 import type {
+  ActivityWeatherOut,
   AnalyticsHeatmapOut,
   AuditEventOut,
   AuthSessionOut,
@@ -65,6 +66,8 @@ import type {
   VaultActivityListOut,
   VaultActivityMapOut,
   VaultSyncStatusOut,
+  WeatherSyncOut,
+  WeatherSyncStateOut,
   ProjectReuseEligibility,
 } from "./types";
 
@@ -228,6 +231,19 @@ export const projectsApi = {
   },
   exportUrl(projectId: string, format: "gpx" | "geojson"): string {
     return `/api/v1/projects/${projectId}/export?format=${format}`;
+  },
+};
+
+/** Activity Weather and Weather Sync endpoints; only starting a sync sends the CSRF token. */
+export const weatherApi = {
+  startSync(projectId: string): Promise<WeatherSyncOut> {
+    return apiClient.post<WeatherSyncOut>(`/api/v1/projects/${projectId}/weather-sync`);
+  },
+  getSync(projectId: string, signal?: AbortSignal): Promise<WeatherSyncStateOut> {
+    return apiClient.get<WeatherSyncStateOut>(`/api/v1/projects/${projectId}/weather-sync`, signal);
+  },
+  get(projectId: string, signal?: AbortSignal): Promise<ActivityWeatherOut> {
+    return apiClient.get<ActivityWeatherOut>(`/api/v1/projects/${projectId}/weather`, signal);
   },
 };
 

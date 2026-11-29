@@ -107,7 +107,33 @@ export type StatisticMetric =
   | "grade"
   | "hr"
   | "power"
-  | "vam";
+  | "vam"
+  | "weather-temperature"
+  | "weather-conditions"
+  | "weather-wind"
+  | "weather-precipitation";
+
+export const WEATHER_STATISTIC_METRICS: readonly StatisticMetric[] = [
+  "weather-temperature",
+  "weather-conditions",
+  "weather-wind",
+  "weather-precipitation",
+];
+
+/** True for the four Activity Weather statistic metrics. */
+export function isWeatherStatisticMetric(metric: StatisticMetric): boolean {
+  return WEATHER_STATISTIC_METRICS.includes(metric);
+}
+
+/** True when one statistics panel shows at least one weather metric. */
+export function panelUsesWeatherMetric(panel: Pick<StatisticsPanelConfig, "metrics">): boolean {
+  return panel.metrics.some(isWeatherStatisticMetric);
+}
+
+/** True when any of the panels shows at least one weather metric. */
+export function usesWeatherMetric(panels: readonly Pick<StatisticsPanelConfig, "metrics">[]): boolean {
+  return panels.some(panelUsesWeatherMetric);
+}
 
 export const ALL_STATISTIC_METRICS: readonly StatisticMetric[] = [
   "date",
@@ -122,7 +148,54 @@ export const ALL_STATISTIC_METRICS: readonly StatisticMetric[] = [
   "hr",
   "power",
   "vam",
+  ...WEATHER_STATISTIC_METRICS,
 ];
+
+export type WeatherSyncStatus = "queued" | "running" | "succeeded" | "failed";
+export type WeatherSyncErrorCode = "quota_exhausted" | "provider_error";
+export type WeatherStageState = "ready" | "needs_sync" | "skipped";
+export type WeatherSkipReason = "no_data" | "too_long" | "unreadable";
+
+export interface WeatherSyncOut {
+  id: string;
+  project_id: string;
+  status: WeatherSyncStatus;
+  stages_total: number;
+  stages_done: number;
+  skipped_stage_ids: string[];
+  error_code: WeatherSyncErrorCode | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface WeatherSyncStateOut {
+  weather_available: boolean;
+  sync: WeatherSyncOut | null;
+}
+
+export interface WeatherSampleOut {
+  hour_utc: string;
+  temperature_c: number | null;
+  wind_speed_kmh: number | null;
+  wind_direction_deg: number | null;
+  precipitation_mm: number | null;
+  condition: string | null;
+  icon: string | null;
+  provider: string;
+}
+
+export interface StageWeatherOut {
+  stage_id: string;
+  state: WeatherStageState;
+  skip_reason: WeatherSkipReason | null;
+  samples: WeatherSampleOut[];
+}
+
+export interface ActivityWeatherOut {
+  project_id: string;
+  stages: StageWeatherOut[];
+}
 
 export interface HealthResponse {
   status: string;

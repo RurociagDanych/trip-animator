@@ -16,6 +16,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AuditLogDrawer } from "../components/editor/AuditLogDrawer";
 import { EditorPlaybackDock } from "../components/editor/EditorPlaybackDock";
 import { InspectorPanel } from "../components/editor/InspectorPanel";
+import type { WeatherSyncViewState } from "../components/editor/WeatherSyncSection";
 import { SharePopover } from "../components/editor/SharePopover";
 import { StageSidebar } from "../components/editor/StageSidebar";
 import { StravaPickerModal } from "../components/editor/StravaPickerModal";
@@ -59,6 +60,8 @@ import {
   computeUniformAdaptiveZoom,
 } from "../lib/geo/timeline";
 import { useEditorStore } from "../lib/state/editor-store";
+import { useWeatherSync } from "../lib/query/useWeatherSync";
+import { weatherQueryKey } from "../lib/query/weather-queries";
 
 const EMPTY_CLIMBS: readonly ClimbHighlightOut[] = [];
 const EMPTY_CHART_POINTS: readonly TelemetryChartPoint[] = [];
@@ -215,6 +218,30 @@ export function EditorPage() {
     enabled: Boolean(projectQuery.data),
     retry: false,
   });
+
+  const { weatherQuery, syncQuery: weatherSyncQuery } = useWeatherSync(
+    projectId,
+    Boolean(projectQuery.data),
+  );
+  const refetchWeatherSync = weatherSyncQuery.refetch;
+  const weatherSync = useMemo<WeatherSyncViewState>(
+    () => ({
+      syncState: weatherSyncQuery.data,
+      syncFailed: weatherSyncQuery.isError,
+      onRetrySync: () => {
+        void refetchWeatherSync();
+      },
+      weather: weatherQuery.data,
+      weatherLoaded: weatherQuery.isSuccess,
+    }),
+    [
+      weatherSyncQuery.data,
+      weatherSyncQuery.isError,
+      refetchWeatherSync,
+      weatherQuery.data,
+      weatherQuery.isSuccess,
+    ],
+  );
 
   const publicConfigQuery = useQuery<PublicConfigOut>({
     queryKey: ["system", "public-config"],
@@ -395,6 +422,7 @@ export function EditorPage() {
       queryClient.invalidateQueries({ queryKey: ["projects", projectId, "highlights"] }),
       queryClient.invalidateQueries({ queryKey: ["projects", projectId, "photos"] }),
       queryClient.invalidateQueries({ queryKey: ["projects", projectId, "audit"] }),
+      queryClient.invalidateQueries({ queryKey: weatherQueryKey(projectId) }),
     ]);
   }, [queryClient, projectId]);
 
@@ -502,6 +530,11 @@ export function EditorPage() {
 
   const dayCount = useMemo(
     () => stages.reduce((acc, s) => Math.max(acc, s.day_index), 1),
+    [stages],
+  );
+
+  const weatherStages = useMemo(
+    () => stages.map((stage) => ({ id: stage.id, name: stage.name })),
     [stages],
   );
 
@@ -882,6 +915,7 @@ export function EditorPage() {
           timelineStages={timelineStages}
           spec={spec}
           markedTrailsBuild={markedTrailsBuild}
+          weather={weatherQuery.data ?? null}
           matchedPhotos={matchedPhotos}
           climbs={highlightsQuery.data?.climbs ?? EMPTY_CLIMBS}
           chartPoints={chartQuery.data?.points ?? EMPTY_CHART_POINTS}
@@ -910,6 +944,8 @@ export function EditorPage() {
           section={inspectorSection}
           spec={spec}
           stageCount={stages.length}
+          weatherStages={weatherStages}
+          weatherSync={weatherSync}
           dayCount={dayCount}
           getCurrentProgress={getCurrentProgress}
           onSelectSection={setInspectorSection}
@@ -925,6 +961,7 @@ export function EditorPage() {
             matchedPhotos,
             climbs: highlightsQuery.data?.climbs ?? EMPTY_CLIMBS,
             projectTitle: title,
+            weather: weatherQuery.data ?? null,
             unavailableReason: localExportUnavailableReason,
           }}
           invalidSpecValues={invalidSpecValues}

@@ -2,7 +2,7 @@
 
 > Purpose: Specify Activity Weather in trip films: two Statistics Panels, Weather Sync, the weather cache and weather in rendered films.
 > Audience: contributors, reviewers.
-> Last reviewed: 2026-11-28.
+> Last reviewed: 2026-11-29.
 
 - Problem Statement
 - Solution
@@ -12,7 +12,7 @@
 - Out of Scope
 - Further Notes
 
-Status: Draft. Decisions are recorded in [ADR 0003](../decisions/0003-on-demand-activity-weather.md). Nothing in this spec is implemented.
+Status: Draft. Decisions are recorded in [ADR 0003](../decisions/0003-on-demand-activity-weather.md). Implemented: two Statistics Panels, the Weather Sync and Activity Weather API, and the weather metrics, Weather Sync controls and caption in the editor preview and Local Export. Not implemented: weather pinned to Server Renders (manifest, Render Bundle, content hash) and shared playback weather with its credit.
 
 ## Problem Statement
 
@@ -97,7 +97,15 @@ comes from Visual Crossing and is credited next to the weather metrics.
   way missing heart rate does today.
 - Conditions come from the provider's icon field and map to a fixed icon set: clear,
   partly cloudy, cloudy, rain, snow, fog, wind, with day and night variants where the
-  provider sends them. Unknown values show the cloudy icon.
+  provider sends them. Unknown values show the cloudy icon. The visible label is the fixed
+  name of that icon (Clear, Partly cloudy, Cloudy, Rain, Snow, Fog, Windy), never the
+  provider's free text, so panel widths stay bounded and the layout estimator can size them.
+- Wind shows the speed, the eight-point compass name of the direction it comes from (for
+  example SW) and an arrow that points where the wind blows. The arrow is rotated against
+  the map bearing, so it matches the map on screen when the camera rotates.
+- Weather is shown only while the active stage has recorded timestamps. While the timeline
+  data is loading or failed, the stage falls back to estimated clock times and the metrics
+  show `--`.
 
 ### Weather Sync
 
@@ -147,7 +155,10 @@ comes from Visual Crossing and is credited next to the weather metrics.
   needs the project owner's session and the CSRF token, like other project writes, and is
   rate limited per user.
 - Read the latest Weather Sync of a project: status, progress, error code and skipped
-  stages. The editor polls it every two seconds while the sync is active.
+  stages. The editor page polls it every two seconds while the sync is active, whichever
+  inspector tab is open, and reloads the Activity Weather when a sync has finished. A failed
+  status request is retried with backoff; polling stops after repeated failures and the
+  editor offers a retry.
 - Read the Activity Weather of a project: hourly samples per stage, each with the UTC
   hour and the cached values. The editor and shared playback use it; the shared playback
   variant is served through the existing share access checks.
@@ -167,7 +178,8 @@ comes from Visual Crossing and is credited next to the weather metrics.
 
 - Whenever a Statistics Panel shows a weather metric, a small caption "Weather data: Visual
   Crossing" is drawn directly below that panel in the stage, so it appears in the editor,
-  shared playback and every exported film.
+  shared playback and every exported film. It stays at least 10 px tall on screen when the
+  panel is scaled down.
 - The editor's weather section and the share page show "Weather Data Provided by Visual
   Crossing" with a link to the provider.
 

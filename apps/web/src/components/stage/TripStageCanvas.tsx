@@ -25,11 +25,13 @@ import {
   useState,
   type RefObject,
 } from "react";
-import type {
-  ClimbHighlightOut,
-  ManifestClimb,
-  RenderSpecV2,
-  TransitionIcon,
+import {
+  type ActivityWeatherOut,
+  type ClimbHighlightOut,
+  type ManifestClimb,
+  type RenderSpecV2,
+  type TransitionIcon,
+  usesWeatherMetric,
 } from "../../lib/api/types";
 import {
   computeCameraFrame,
@@ -143,6 +145,7 @@ export interface TripStageCanvasProps {
     stageCount: number;
   };
   markedTrailsBuild?: MarkedTrailsBuild | null;
+  weather?: ActivityWeatherOut | null;
 }
 
 let markedTrailsProtocolRegistered = false;
@@ -757,6 +760,7 @@ export function TripStageCanvas({
   projectTitle,
   totalStats,
   markedTrailsBuild = null,
+  weather = null,
 }: TripStageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
@@ -876,9 +880,15 @@ export function TripStageCanvas({
     [isCinematicStop, spec, isPreview, durationS],
   );
 
+  const weatherInUse = usesWeatherMetric(spec.statistics_panels);
   const evaluated = useMemo(
-    () => evaluateTimeline(stages, spec, progressRatio, { durationS: journeyDurationS, isPreview }),
-    [stages, spec, progressRatio, journeyDurationS, isPreview],
+    () =>
+      evaluateTimeline(stages, spec, progressRatio, {
+        durationS: journeyDurationS,
+        isPreview,
+        weather: weatherInUse ? weather : null,
+      }),
+    [stages, spec, progressRatio, journeyDurationS, isPreview, weather, weatherInUse],
   );
   const uniformLabels = resolveSettlementLabelMode(spec, evaluated.activeStage?.id) === "uniform";
   const needsUniformLabels =
@@ -2241,6 +2251,7 @@ export function TripStageCanvas({
           state={evaluated}
           compact={renderMode === "interactive"}
           layoutPlacement={layout.huds[index] ?? null}
+          mapBearingDeg={projectionCamera?.bearing ?? cameraFrame.bearing}
           onMeasuredUnscaledSize={
             renderMode === "interactive" ? measureHudCallbacks[index] : undefined
           }

@@ -1,6 +1,7 @@
 import { Pause, Play, RotateCcw } from "lucide-react";
 import { memo, useCallback, useEffect, useMemo } from "react";
 import type {
+  ActivityWeatherOut,
   CameraKeyframe,
   ClimbHighlightOut,
   ProjectKpisOut,
@@ -44,6 +45,7 @@ export interface EditorPlaybackDockProps {
   onUpdateKeyframes: (keyframes: CameraKeyframe[]) => void;
   onTrimBrush?: (startM: number, endM: number) => void;
   markedTrailsBuild?: MarkedTrailsBuild | null;
+  weather?: ActivityWeatherOut | null;
 }
 
 export const EditorPlaybackDock = memo(function EditorPlaybackDock({
@@ -67,6 +69,7 @@ export const EditorPlaybackDock = memo(function EditorPlaybackDock({
   onUpdateKeyframes,
   onTrimBrush,
   markedTrailsBuild,
+  weather,
 }: EditorPlaybackDockProps) {
   const currentTimeRatio = useEditorStore((s) => s.currentTimeRatio);
   const isPlaying = useEditorStore((s) => s.isPlaying);
@@ -193,6 +196,7 @@ export const EditorPlaybackDock = memo(function EditorPlaybackDock({
             projectTitle={projectTitle}
             markedTrailsBuild={markedTrailsBuild}
             totalStats={totalStats}
+            weather={weather}
           />
         </div>
       </div>

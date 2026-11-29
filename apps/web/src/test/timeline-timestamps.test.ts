@@ -157,4 +157,18 @@ describe("project timeline timestamps", () => {
     expect(pointAt61.tsUtcMs).not.toBeNull();
     expect(Math.abs(pointAt61.tsUtcMs! - expectedMs)).toBeLessThan(1000);
   });
+
+  it("flags a stage as having recorded timestamps only when the timeline index supplies them", () => {
+    const spec = createDefaultRenderSpecV2();
+    const withIndex = buildTimelineFromProject(
+      [makeStage()],
+      [makeGeometry()],
+      undefined,
+      spec,
+      makeRealTimeline(),
+    );
+    const withoutIndex = buildTimelineFromProject([makeStage()], [makeGeometry()], undefined, spec);
+    expect(withIndex[0]!.realTimestamps).toBe(true);
+    expect(withoutIndex[0]!.realTimestamps).toBe(false);
+  });
 });

@@ -1,5 +1,23 @@
-import { useEffect, useRef } from "react";
-import type { StatisticMetric, StatisticsPanelConfig, UnitsMode } from "../../lib/api/types";
+import {
+  ArrowUp,
+  Cloud,
+  CloudFog,
+  CloudMoon,
+  CloudRain,
+  CloudSnow,
+  CloudSun,
+  Moon,
+  Sun,
+  Wind,
+  type LucideIcon,
+} from "lucide-react";
+import { type ReactNode, useEffect, useRef } from "react";
+import {
+  type StatisticMetric,
+  type StatisticsPanelConfig,
+  type UnitsMode,
+  panelUsesWeatherMetric,
+} from "../../lib/api/types";
 import {
   formatDateInTimeZone,
   formatDistance,
@@ -8,13 +26,29 @@ import {
   formatGrade,
   formatHeartRate,
   formatPower,
+  formatPrecipitation,
   formatSpeed,
+  formatTemperature,
   formatTimeInTimeZone,
   formatVam,
+  formatWindSpeed,
   hexToRgbaCss,
 } from "../../lib/geo/format";
-import type { HudSlotId, MeasuredHudSize, Rect } from "../../lib/geo/layout";
+import {
+  type HudSlotId,
+  type MeasuredHudSize,
+  type Rect,
+  weatherCaptionFontPx,
+  weatherCaptionMinWidthUnscaledPx,
+  weatherCaptionUnit,
+} from "../../lib/geo/layout";
 import type { EvaluatedTimelineState } from "../../lib/geo/timeline";
+import {
+  formatWindDirection,
+  resolveWeatherCondition,
+  type WeatherConditionKind,
+  weatherArrowRotationDeg,
+} from "../../lib/geo/weather";
 import { ActivityIcon, getActivityIconMeta } from "../icons";
 
 export interface StatisticsHudLayoutPlacement {
@@ -30,6 +64,8 @@ export interface StatisticsHudProps {
   compact?: boolean;
   showActivityChip?: boolean;
   layoutPlacement?: StatisticsHudLayoutPlacement | null;
+  /** Map bearing in degrees; the wind arrow is rotated against it. Defaults to north up. */
+  mapBearingDeg?: number;
   onMeasuredUnscaledSize?: (size: MeasuredHudSize) => void;
 }
 
@@ -46,14 +82,92 @@ const METRIC_LABELS: Record<StatisticMetric, string> = {
   hr: "Heart rate",
   power: "Power",
   vam: "VAM",
+  "weather-temperature": "Temperature",
+  "weather-conditions": "Conditions",
+  "weather-wind": "Wind",
+  "weather-precipitation": "Precipitation",
 };
+
+const WEATHER_ICONS: Record<WeatherConditionKind, { day: LucideIcon; night: LucideIcon }> = {
+  clear: { day: Sun, night: Moon },
+  "partly-cloudy": { day: CloudSun, night: CloudMoon },
+  cloudy: { day: Cloud, night: Cloud },
+  rain: { day: CloudRain, night: CloudRain },
+  snow: { day: CloudSnow, night: CloudSnow },
+  fog: { day: CloudFog, night: CloudFog },
+  wind: { day: Wind, night: Wind },
+};
+
+function renderWeatherValue(
+  metric: StatisticMetric,
+  state: EvaluatedTimelineState,
+  units: UnitsMode,
+  iconSize: number,
+  mapBearingDeg: number,
+): ReactNode {
+  const weather = state.weather ?? null;
+  switch (metric) {
+    case "weather-temperature":
+      return formatTemperature(weather?.temperatureC, units);
+    case "weather-precipitation":
+      return formatPrecipitation(weather?.precipitationMm, units);
+    case "weather-conditions": {
+      if (!weather) {
+        return "--";
+      }
+      const condition = resolveWeatherCondition(weather.icon);
+      const Icon = WEATHER_ICONS[condition.kind][condition.night ? "night" : "day"];
+      return (
+        <span className="inline-flex items-center gap-1.5">
+          <Icon
+            data-testid="hud-weather-icon"
+            data-condition={condition.kind}
+            data-night={String(condition.night)}
+            width={iconSize}
+            height={iconSize}
+            aria-hidden="true"
+          />
+          <span>{condition.label}</span>
+        </span>
+      );
+    }
+    case "weather-wind": {
+      const direction = weather?.windDirectionDeg ?? null;
+      const compass = formatWindDirection(direction);
+      return (
+        <span className="inline-flex items-center gap-1.5">
+          <span>{formatWindSpeed(weather?.windSpeedKmh, units)}</span>
+          {direction !== null && compass !== null ? (
+            <>
+              <span data-testid="hud-wind-compass">{compass}</span>
+              <ArrowUp
+                data-testid="hud-wind-arrow"
+                role="img"
+                width={iconSize}
+                height={iconSize}
+                style={{
+                  transform: `rotate(${weatherArrowRotationDeg(direction, mapBearingDeg)}deg)`,
+                }}
+                aria-label={`Wind from ${compass}`}
+              />
+            </>
+          ) : null}
+        </span>
+      );
+    }
+    default:
+      return null;
+  }
+}
 
 function formatMetricValue(
   metric: StatisticMetric,
   state: EvaluatedTimelineState,
   units: UnitsMode,
   timeZone: string,
-): string {
+  iconSize: number,
+  mapBearingDeg: number,
+): ReactNode {
   switch (metric) {
     case "date":
       return formatDateInTimeZone(
@@ -85,6 +199,11 @@ function formatMetricValue(
       return formatPower(state.watts);
     case "vam":
       return formatVam(state.vamMPerH, units);
+    case "weather-temperature":
+    case "weather-conditions":
+    case "weather-wind":
+    case "weather-precipitation":
+      return renderWeatherValue(metric, state, units, iconSize, mapBearingDeg);
   }
 }
 
@@ -95,6 +214,7 @@ export function StatisticsHud({
   compact = false,
   showActivityChip = true,
   layoutPlacement = null,
+  mapBearingDeg = 0,
   onMeasuredUnscaledSize,
 }: StatisticsHudProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -145,10 +265,25 @@ export function StatisticsHud({
       : config.scale;
   const valueFontSize = Math.round(config.text_size * (compact ? 0.62 : 0.78));
   const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
+  const showWeatherCaption = panelUsesWeatherMetric(config);
+  const captionUnit = weatherCaptionUnit(baseScale);
   const activeActivity = state.activeStage ? getActivityIconMeta(state.activeStage.activityType) : null;
 
+  const captionMinWidthPx = weatherCaptionMinWidthUnscaledPx(baseScale);
+  // A placed weather panel fills the width the estimator reserved for its longest values,
+  // so it stays centred in its slot instead of shrinking around a short label.
+  const weatherStyle: React.CSSProperties = showWeatherCaption
+    ? {
+        minWidth: `${
+          layoutPlacement
+            ? Math.max(captionMinWidthPx, layoutPlacement.rect.width / baseScale)
+            : captionMinWidthPx
+        }px`,
+      }
+    : {};
   const placementStyle: React.CSSProperties = layoutPlacement
     ? {
+        ...weatherStyle,
         left: `${layoutPlacement.rect.x}px`,
         top: `${layoutPlacement.rect.y}px`,
         backgroundColor: hexToRgbaCss(config.background_color, config.background_opacity),
@@ -157,6 +292,7 @@ export function StatisticsHud({
         transformOrigin: "top left",
       }
     : {
+        ...weatherStyle,
         backgroundColor: hexToRgbaCss(config.background_color, config.background_opacity),
         color: config.text_color,
         transform:
@@ -227,11 +363,24 @@ export function StatisticsHud({
                 fontSize: `${valueFontSize}px`,
               }}
             >
-              {formatMetricValue(metric, state, units, config.time_zone)}
+              {formatMetricValue(metric, state, units, config.time_zone, valueFontSize, mapBearingDeg)}
             </span>
           </div>
         ))}
       </div>
+      {showWeatherCaption ? (
+        <div
+          data-testid="hud-weather-caption"
+          className="absolute left-0 top-full inline-flex items-center whitespace-nowrap rounded bg-black/45 px-1.5 leading-none text-white/90"
+          style={{
+            marginTop: `${2 * captionUnit}px`,
+            height: `${16 * captionUnit}px`,
+            fontSize: `${weatherCaptionFontPx(baseScale)}px`,
+          }}
+        >
+          Weather data: Visual Crossing
+        </div>
+      ) : null}
     </div>
   );
 }

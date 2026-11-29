@@ -569,6 +569,10 @@ StatisticMetric = Literal[
     "hr",
     "power",
     "vam",
+    "weather-temperature",
+    "weather-conditions",
+    "weather-wind",
+    "weather-precipitation",
 ]
 PanelPosition = Literal["top", "bottom", "left", "right"]
 
