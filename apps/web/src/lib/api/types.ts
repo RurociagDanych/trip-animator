@@ -125,13 +125,17 @@ export function isWeatherStatisticMetric(metric: StatisticMetric): boolean {
   return WEATHER_STATISTIC_METRICS.includes(metric);
 }
 
-/** True when one statistics panel shows at least one weather metric. */
-export function panelUsesWeatherMetric(panel: Pick<StatisticsPanelConfig, "metrics">): boolean {
-  return panel.metrics.some(isWeatherStatisticMetric);
+/** True when one enabled statistics panel shows at least one weather metric. */
+export function panelUsesWeatherMetric(
+  panel: Pick<StatisticsPanelConfig, "enabled" | "metrics">,
+): boolean {
+  return panel.enabled && panel.metrics.some(isWeatherStatisticMetric);
 }
 
-/** True when any of the panels shows at least one weather metric. */
-export function usesWeatherMetric(panels: readonly Pick<StatisticsPanelConfig, "metrics">[]): boolean {
+/** True when any enabled panel shows at least one weather metric. */
+export function usesWeatherMetric(
+  panels: readonly Pick<StatisticsPanelConfig, "enabled" | "metrics">[],
+): boolean {
   return panels.some(panelUsesWeatherMetric);
 }
 
@@ -1074,6 +1078,8 @@ export interface RenderManifest {
   photos?: ManifestPhoto[];
   climbs?: ManifestClimb[];
   marked_trails?: RenderManifestMarkedTrails | null;
+  /** Activity Weather pinned when the render was enqueued; same shape as the editor's. */
+  activity_weather?: ActivityWeatherOut | null;
 }
 
 export interface TripRendererApi {

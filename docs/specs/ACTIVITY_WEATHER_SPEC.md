@@ -12,7 +12,7 @@
 - Out of Scope
 - Further Notes
 
-Status: Draft. Decisions are recorded in [ADR 0003](../decisions/0003-on-demand-activity-weather.md). Implemented: two Statistics Panels, the Weather Sync and Activity Weather API, and the weather metrics, Weather Sync controls and caption in the editor preview and Local Export. Not implemented: weather pinned to Server Renders (manifest, Render Bundle, content hash) and shared playback weather with its credit.
+Status: Implemented. Decisions are recorded in [ADR 0003](../decisions/0003-on-demand-activity-weather.md). All of the spec is in place: two Statistics Panels, the Weather Sync and Activity Weather API, the weather metrics, Weather Sync controls and caption in the editor preview and Local Export, weather pinned to Server Renders (render job, manifest, Render Bundle, content hash) and shared playback weather with its credit.
 
 ## Problem Statement
 
@@ -161,14 +161,23 @@ comes from Visual Crossing and is credited next to the weather metrics.
   editor offers a retry.
 - Read the Activity Weather of a project: hourly samples per stage, each with the UTC
   hour and the cached values. The editor and shared playback use it; the shared playback
-  variant is served through the existing share access checks.
+  variant is served through the existing share access checks. It answers 404, with the
+  same body as an unknown slug, when no enabled Statistics Panel of the shared project
+  uses a weather metric.
 
 ### Rendered films
 
 - When a render job is enqueued, the API resolves the project's Activity Weather for the
   stages in the film and stores it with the job, so later syncs do not change a queued
-  film. The resolved weather is part of the content hash only when a panel uses a weather
-  metric, so other renders keep their hash.
+  film. Only an enabled Statistics Panel counts as using a weather metric: a disabled
+  panel pins no weather and does not change the content hash. The resolved weather is part
+  of the content hash only when a panel uses a weather metric, so other renders keep their
+  hash.
+- Enqueueing a Server Render whose spec uses weather is rejected with 409 while the
+  project's Weather Sync is queued or running, because the film would freeze the hours
+  delivered so far. The quote stays allowed. The export panel shows the message.
+- The pinned weather is capped at 5000 hourly samples in total (about 1.2 MB of JSON). An
+  enqueue above the cap is rejected with 422 and a message.
 - The render manifest carries the resolved weather, the Render Bundle includes it for the
   remote Render Backend, and the render page feeds it to the timeline in the same shape the
   editor uses. The render page makes no weather request.

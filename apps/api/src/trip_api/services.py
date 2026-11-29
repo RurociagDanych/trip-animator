@@ -23,7 +23,7 @@ from trip_object_store import InvalidRangeError, ObjectStore, materialize
 from trip_telemetry import (
     CURRENT_ETL_VERSION,
     DEFAULT_ACTIVITY_TYPE,
-    MARKED_TRAILS_PIN_KEY,
+    INTERNAL_SPEC_KEYS,
     ActivityType,
     LodLevel,
     ParsedTrack,
@@ -355,8 +355,8 @@ def render_job_to_out(job: RenderJob) -> RenderJobOut:
         progress_pct=job.progress_pct,
         attempt_count=job.attempt_count,
         credits_charged=int(getattr(job, "credits_charged", 0) or 0),
-        # The pin is internal render data, not part of what the client asked for.
-        spec={k: v for k, v in job.spec_json.items() if k != MARKED_TRAILS_PIN_KEY},
+        # The pins are internal render data, not part of what the client asked for.
+        spec={k: v for k, v in job.spec_json.items() if k not in INTERNAL_SPEC_KEYS},
         idempotency_key=job.idempotency_key,
         output_object_key=job.output_object_key,
         thumbnail_key=job.thumbnail_key,

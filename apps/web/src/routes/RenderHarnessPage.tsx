@@ -312,6 +312,7 @@ export function RenderHarnessPage() {
           projectTitle={manifest.project_title}
           totalStats={totalStats}
           markedTrailsBuild={markedTrailsBuild}
+          weather={manifest.activity_weather ?? null}
         />
       ) : null}
     </main>

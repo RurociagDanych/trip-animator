@@ -6,15 +6,18 @@ import uuid
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from trip_telemetry import LodLevel
+from trip_telemetry import LodLevel, RenderSpecV2, spec_uses_weather_metric
 
+from trip_api.activity_weather import build_activity_weather
 from trip_api.config import Settings
 from trip_api.db import Project, ProjectPhoto, RenderJob, Stage
 from trip_api.deps import AppSettings, DbSession, StoreDep, get_client_ip
 from trip_api.rate_limit import check_rate_limit
 from trip_api.schemas import (
+    ActivityWeatherOut,
     ProjectHighlightsOut,
     PublicProjectOut,
     TelemetryChartOut,
@@ -33,6 +36,8 @@ from trip_api.services import (
     stream_video_response,
 )
 
+_SHARE_NOT_FOUND = "Shared trip not found"
+
 router = APIRouter(prefix="/api/v1/share/{slug}", tags=["share"])
 
 
@@ -49,7 +54,7 @@ def _rate_limit_share(request: Request, db: Session, settings: Settings) -> None
 def _get_shared_project(db: Session, slug: str) -> Project:
     clean_slug = slug.strip()
     if not clean_slug or len(clean_slug) > 64:
-        raise HTTPException(status_code=404, detail="Shared trip not found")
+        raise HTTPException(status_code=404, detail=_SHARE_NOT_FOUND)
     project = db.scalar(
         select(Project).where(
             Project.share_slug == clean_slug,
@@ -57,8 +62,16 @@ def _get_shared_project(db: Session, slug: str) -> Project:
         )
     )
     if project is None:
-        raise HTTPException(status_code=404, detail="Shared trip not found")
+        raise HTTPException(status_code=404, detail=_SHARE_NOT_FOUND)
     return project
+
+
+def _shows_weather(project: Project) -> bool:
+    try:
+        spec = RenderSpecV2.model_validate(project.settings_json or {})
+    except ValidationError:
+        return False
+    return spec_uses_weather_metric(spec)
 
 
 def _select_shared_stages(
@@ -179,6 +192,21 @@ def get_public_shared_timeline(
         return build_project_timeline(store, project.id, stages)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/weather", response_model=ActivityWeatherOut)
+def get_public_shared_weather(
+    slug: str,
+    request: Request,
+    db: DbSession,
+    settings: AppSettings,
+) -> ActivityWeatherOut:
+    """Return the stored Activity Weather of a shared project; never calls the provider."""
+    _rate_limit_share(request, db, settings)
+    project = _get_shared_project(db, slug)
+    if not _shows_weather(project):
+        raise HTTPException(status_code=404, detail=_SHARE_NOT_FOUND)
+    return build_activity_weather(db, project.id, get_project_stages(db, project.id))
 
 
 @router.get("/analytics/highlights", response_model=ProjectHighlightsOut)

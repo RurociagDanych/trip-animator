@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from trip_api.activity_weather import build_activity_weather
 from trip_api.db import WeatherSyncJob
 from trip_api.deps import (
     AppSettings,
@@ -22,8 +23,6 @@ from trip_api.deps import (
 from trip_api.rate_limit import check_rate_limit
 from trip_api.schemas import (
     ActivityWeatherOut,
-    StageWeatherOut,
-    WeatherSampleOut,
     WeatherSyncErrorCode,
     WeatherSyncOut,
     WeatherSyncStateOut,
@@ -31,7 +30,7 @@ from trip_api.schemas import (
 )
 from trip_api.services import get_owned_project, get_project_stages, write_audit_event
 from trip_api.weather_provider import WeatherProvider
-from trip_api.weather_sync import ACTIVE_STATUSES, load_stage_weather
+from trip_api.weather_sync import ACTIVE_STATUSES
 
 router = APIRouter(prefix="/api/v1/projects/{project_id}", tags=["weather"])
 
@@ -144,29 +143,4 @@ def get_activity_weather(
 ) -> ActivityWeatherOut:
     """Return the stored hourly weather of every stage; never reads Silver telemetry."""
     project = get_owned_project(db, project_id, auth.user.id)
-    stages = get_project_stages(db, project.id)
-    resolved = load_stage_weather(db, stages)
-    return ActivityWeatherOut(
-        project_id=project.id,
-        stages=[
-            StageWeatherOut(
-                stage_id=item.stage.id,
-                state=item.state,
-                skip_reason=item.skip_reason,
-                samples=[
-                    WeatherSampleOut(
-                        hour_utc=ensure_utc(row.hour_utc),
-                        temperature_c=row.temperature_c,
-                        wind_speed_kmh=row.wind_speed_kmh,
-                        wind_direction_deg=row.wind_direction_deg,
-                        precipitation_mm=row.precipitation_mm,
-                        condition=row.condition,
-                        icon=row.icon,
-                        provider=row.provider,
-                    )
-                    for row in item.rows
-                ],
-            )
-            for item in resolved
-        ],
-    )
+    return build_activity_weather(db, project.id, get_project_stages(db, project.id))

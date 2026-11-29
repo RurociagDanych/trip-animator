@@ -19,8 +19,10 @@ import { useEffect, useMemo, useState } from "react";
 import { TelemetryChart } from "../components/charts/TelemetryChart";
 import { ActivityIcon, getActivityIconMeta } from "../components/icons";
 import { TripStageCanvas } from "../components/stage/TripStageCanvas";
+import { WeatherCredit } from "../components/weather/WeatherCredit";
 import { shareApi, systemApi } from "../lib/api/endpoints";
 import {
+  type ActivityWeatherOut,
   normalizeRenderSpecV2,
   type ProjectHighlightsOut,
   type PublicConfigOut,
@@ -28,6 +30,7 @@ import {
   type TelemetryChartOut,
   type TelemetryGeometryFeature,
   type TelemetryTimelineOut,
+  usesWeatherMetric,
 } from "../lib/api/types";
 import { formatDistance, formatElapsedTime, formatElevation } from "../lib/geo/format";
 import { useMarkedTrailsBuild } from "../lib/geo/marked-trails";
@@ -112,6 +115,15 @@ export function ShareViewPage() {
     staleTime: Infinity,
     retry: false,
   });
+
+  const weatherInUse = usesWeatherMetric(spec.statistics_panels);
+  const weatherQuery = useQuery<ActivityWeatherOut>({
+    queryKey: ["share", slug, "weather"],
+    queryFn: ({ signal }) => shareApi.weather(slug, signal),
+    enabled: Boolean(project) && weatherInUse,
+    retry: false,
+  });
+  const weather = weatherQuery.data ?? null;
 
   const highlightsQuery = useQuery<ProjectHighlightsOut>({
     queryKey: ["share", slug, "highlights"],
@@ -324,8 +336,12 @@ export function ShareViewPage() {
             climbs={climbs}
             projectTitle={project.title}
             markedTrailsBuild={markedTrailsBuild}
+            weather={weather}
           />
         </div>
+        {weatherInUse ? (
+          <WeatherCredit className="shrink-0 px-3 pb-1 text-[11px] text-ink-muted" />
+        ) : null}
         <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border bg-surface px-3 py-2">
           <div className="flex items-center gap-2">
             <button
@@ -597,6 +613,7 @@ export function ShareViewPage() {
                   climbs={climbs}
                   projectTitle={project.title}
                   markedTrailsBuild={markedTrailsBuild}
+                  weather={weather}
                   totalStats={{
                     distanceM: project.total_distance_m,
                     elevationGainM: heroTotals.totalElevationGainM,
@@ -605,6 +622,9 @@ export function ShareViewPage() {
                   }}
                 />
               </div>
+              {weatherInUse ? (
+                <WeatherCredit className="px-4 pb-2 text-[11px] text-ink-muted" />
+              ) : null}
 
               {matchedPhotos.length > 0 ? (
                 <div

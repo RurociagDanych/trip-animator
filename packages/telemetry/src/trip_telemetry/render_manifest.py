@@ -243,6 +243,66 @@ def marked_trails_pin_from_spec_json(
         return None
 
 
+ACTIVITY_WEATHER_PIN_KEY = "activity_weather_pin"
+INTERNAL_SPEC_KEYS = frozenset({MARKED_TRAILS_PIN_KEY, ACTIVITY_WEATHER_PIN_KEY})
+WeatherStageState = Literal["ready", "needs_sync", "skipped"]
+WeatherSkipReason = Literal["no_data", "too_long", "unreadable"]
+
+
+class ManifestWeatherSample(BaseModel):
+    """One hourly weather record, in the shape of the Activity Weather API."""
+
+    hour_utc: datetime
+    temperature_c: float | None = None
+    wind_speed_kmh: float | None = None
+    wind_direction_deg: float | None = None
+    precipitation_mm: float | None = None
+    condition: str | None = None
+    icon: str | None = None
+    provider: str
+
+
+class ManifestStageWeather(BaseModel):
+    stage_id: str
+    state: WeatherStageState
+    skip_reason: WeatherSkipReason | None = None
+    samples: list[ManifestWeatherSample] = Field(default_factory=list)
+
+
+class ManifestActivityWeather(BaseModel):
+    """Activity Weather resolved when a render was enqueued, in the editor's API shape."""
+
+    project_id: str
+    stages: list[ManifestStageWeather]
+
+
+def spec_uses_weather_metric(spec: RenderSpecV2) -> bool:
+    """True when an enabled Statistics Panel lists a `weather-*` metric."""
+    return any(
+        metric.startswith("weather-")
+        for panel in spec.statistics_panels
+        if panel.enabled
+        for metric in panel.metrics
+    )
+
+
+def activity_weather_from_spec_json(
+    spec_json: dict[str, object], *, weather_in_use: bool
+) -> ManifestActivityWeather | None:
+    """Read the weather the API stored next to the render spec, or None when absent or invalid.
+
+    A malformed pin is dropped so that missing weather never fails a render.
+    """
+    raw = spec_json.get(ACTIVITY_WEATHER_PIN_KEY)
+    if not weather_in_use or not isinstance(raw, dict):
+        return None
+    try:
+        return ManifestActivityWeather.model_validate(raw)
+    except ValidationError:
+        logger.warning("Ignoring malformed %s in render spec", ACTIVITY_WEATHER_PIN_KEY)
+        return None
+
+
 class RenderManifest(BaseModel):
     job_id: str
     project_id: str
@@ -258,6 +318,7 @@ class RenderManifest(BaseModel):
     photos: list[ManifestPhoto] = Field(default_factory=list)
     climbs: list[ManifestClimb] = Field(default_factory=list)
     marked_trails: MarkedTrailsPin | None = None
+    activity_weather: ManifestActivityWeather | None = None
 
 
 @dataclass(frozen=True)
@@ -826,6 +887,9 @@ def build_render_manifest(
         climbs=manifest_climbs,
         marked_trails=marked_trails_pin_from_spec_json(
             spec_json, trail_types_enabled=bool(spec.marked_trail_types)
+        ),
+        activity_weather=activity_weather_from_spec_json(
+            spec_json, weather_in_use=spec_uses_weather_metric(spec)
         ),
     )
 
