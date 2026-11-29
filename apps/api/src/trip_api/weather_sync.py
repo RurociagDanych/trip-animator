@@ -7,7 +7,7 @@ import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal, cast
 
 from sqlalchemy import and_, delete, or_, select
@@ -43,10 +43,15 @@ ACTIVE_STATUSES = ("queued", "running")
 
 
 _CacheKey = tuple[float, float, datetime]
+_DayKey = tuple[float, float, date]
 
 
 def _key(sample: HourSample) -> _CacheKey:
     return (sample.lat_cell, sample.lon_cell, sample.hour)
+
+
+def _day_key(key: _CacheKey) -> _DayKey:
+    return (key[0], key[1], key[2].date())
 
 
 def load_cached_weather(
@@ -216,15 +221,16 @@ def _run_job(
         stage_id: {_key(s) for s in samples} - cached for stage_id, samples in plans.items()
     }
     owners: dict[_CacheKey, list[uuid.UUID]] = {}
-    queue: list[HourSample] = []
-    queued: set[_CacheKey] = set()
+    queue: list[_DayKey] = []
+    queued: set[_DayKey] = set()
     for stage_id, samples in plans.items():
         for sample in samples:
             key = _key(sample)
             owners.setdefault(key, []).append(stage_id)
-            if key not in cached and key not in queued:
-                queued.add(key)
-                queue.append(sample)
+            day_key = _day_key(key)
+            if key not in cached and day_key not in queued:
+                queued.add(day_key)
+                queue.append(day_key)
 
     def done_count() -> int:
         return sum(1 for missing in remaining.values() if not missing)
@@ -238,34 +244,33 @@ def _run_job(
     job.lease_expires_at = datetime.now(UTC) + timedelta(seconds=WEATHER_LEASE_SECONDS)
     db.commit()
 
-    for sample in queue:
+    for lat_cell, lon_cell, day in queue:
         if should_stop() or (units > 0 and budget_spent()):
             return _yield_job(db, claim)
         try:
-            record = provider.fetch_hour(sample.lat_cell, sample.lon_cell, sample.hour)
+            records = provider.fetch_day(lat_cell, lon_cell, day)
         except WeatherQuotaError:
             return _fail(db, claim, "quota_exhausted")
         except WeatherProviderError:
             return _fail(db, claim, "provider_error")
         units += 1
 
-        key = _key(sample)
-        for stage_id in owners[key]:
-            remaining[stage_id].discard(key)
+        for hour in records:
+            for stage_id in owners.get((lat_cell, lon_cell, hour), ()):
+                remaining[stage_id].discard((lat_cell, lon_cell, hour))
         now = datetime.now(UTC)
         job = _load_job(db, claim)
         if job is None:
             db.rollback()
-            _store_unowned_record(db, sample, record, provider.name, now)
+            _store_unowned_day(db, lat_cell, lon_cell, records, provider.name, now)
             return "lost"
         job.stages_done = done_count()
         job.lease_expires_at = now + timedelta(seconds=WEATHER_LEASE_SECONDS)
-        if db.get(WeatherCache, (sample.lat_cell, sample.lon_cell, sample.hour)) is None:
-            db.add(_cache_row(sample, record, provider.name, now))
+        _add_missing_hours(db, lat_cell, lon_cell, records, provider.name, now)
         try:
             db.commit()
         except IntegrityError:
-            # Another sync stored the same hour first; its row is equivalent, keep progress.
+            # Another sync stored the same day first; its rows are equivalent, keep progress.
             db.rollback()
             job = _load_job(db, claim)
             if job is None:
@@ -356,12 +361,17 @@ def _load_plans(
 
 
 def _cache_row(
-    sample: HourSample, record: WeatherRecord, provider_name: str, now: datetime
+    lat_cell: float,
+    lon_cell: float,
+    hour: datetime,
+    record: WeatherRecord,
+    provider_name: str,
+    now: datetime,
 ) -> WeatherCache:
     return WeatherCache(
-        lat_cell=sample.lat_cell,
-        lon_cell=sample.lon_cell,
-        hour_utc=sample.hour,
+        lat_cell=lat_cell,
+        lon_cell=lon_cell,
+        hour_utc=hour,
         temperature_c=record.temperature_c,
         wind_speed_kmh=record.wind_speed_kmh,
         wind_direction_deg=record.wind_direction_deg,
@@ -373,13 +383,42 @@ def _cache_row(
     )
 
 
-def _store_unowned_record(
-    db: Session, sample: HourSample, record: WeatherRecord, provider_name: str, now: datetime
+def _add_missing_hours(
+    db: Session,
+    lat_cell: float,
+    lon_cell: float,
+    records: dict[datetime, WeatherRecord],
+    provider_name: str,
+    now: datetime,
 ) -> None:
-    """Keep a billed record that a worker fetched just before it lost its job."""
-    if db.get(WeatherCache, (sample.lat_cell, sample.lon_cell, sample.hour)) is not None:
-        return
-    db.add(_cache_row(sample, record, provider_name, now))
+    """Add the fetched hours that the cache does not hold yet; cached rows stay as they are."""
+    stored = {
+        ensure_utc(hour)
+        for hour in db.scalars(
+            select(WeatherCache.hour_utc).where(
+                WeatherCache.lat_cell == lat_cell,
+                WeatherCache.lon_cell == lon_cell,
+                WeatherCache.hour_utc.in_(list(records)),
+            )
+        )
+    }
+    db.add_all(
+        _cache_row(lat_cell, lon_cell, hour, record, provider_name, now)
+        for hour, record in records.items()
+        if hour not in stored
+    )
+
+
+def _store_unowned_day(
+    db: Session,
+    lat_cell: float,
+    lon_cell: float,
+    records: dict[datetime, WeatherRecord],
+    provider_name: str,
+    now: datetime,
+) -> None:
+    """Keep the 24 billed records that a worker fetched just before it lost its job."""
+    _add_missing_hours(db, lat_cell, lon_cell, records, provider_name, now)
     try:
         db.commit()
     except IntegrityError:
@@ -414,7 +453,7 @@ def process_pending_weather_syncs(
     back in the queue and resumes from the cache on the next call, so weather work never
     holds the shared ingest loop for long. Each call does at least one unit of work per
     job, either a stage plan (a Silver read, without a timeout) or one provider request
-    (bounded by its own timeout). A claim counts as an attempt unless the
+    for one cell and UTC day (bounded by its own timeout). A claim counts as an attempt unless the
     job yields, so only a crash (an expired lease) or an unexpected error uses attempts, up
     to `max_attempts`.
     """

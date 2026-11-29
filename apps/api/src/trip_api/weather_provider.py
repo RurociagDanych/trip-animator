@@ -1,11 +1,11 @@
-"""Weather provider interface and the Visual Crossing Timeline adapter."""
+"""Weather provider interface and the Visual Crossing hourly Timeline adapter."""
 
 from __future__ import annotations
 
 import logging
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
 import httpx
@@ -39,12 +39,12 @@ VISUAL_CROSSING_NAME = "visualcrossing"
 _TIMELINE_URL = (
     "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline"
 )
-_ELEMENTS = "datetime,temp,conditions,icon,windspeed,winddir,precip"
+_ELEMENTS = "datetime,datetimeEpoch,temp,conditions,icon,windspeed,winddir,precip"
 _TIMEOUT_S = 10.0
 
 
 class WeatherProviderError(Exception):
-    """The provider could not return weather for the requested hour."""
+    """The provider could not return weather for the requested day."""
 
 
 class WeatherQuotaError(WeatherProviderError):
@@ -68,11 +68,11 @@ class WeatherProvider(Protocol):
 
     name: str
 
-    def fetch_hour(self, lat: float, lon: float, hour: datetime) -> WeatherRecord:
-        """Return the weather at a point for one full UTC hour.
+    def fetch_day(self, lat: float, lon: float, day: date) -> dict[datetime, WeatherRecord]:
+        """Return the hourly weather at a point for one UTC day, keyed by UTC hour start.
 
         Raises WeatherQuotaError when a quota or rate limit stops the request and
-        WeatherProviderError for any other failure.
+        WeatherProviderError for any other failure, including an empty answer.
         """
         ...
 
@@ -90,10 +90,12 @@ def _text(value: object) -> str | None:
 
 
 class VisualCrossingProvider:
-    """Visual Crossing Timeline API adapter; one request bills one record.
+    """Visual Crossing Timeline API adapter; one request bills 24 records (one UTC day).
 
-    Visual Crossing answers every exhausted limit (rate, concurrency, daily and monthly
-    records) with HTTP 429, so only that status is a quota error.
+    The hourly timeline is used because `include=current` answers historical dates
+    from another station set, several degrees colder at midday. Visual Crossing
+    answers every exhausted limit (rate, concurrency, daily and monthly records)
+    with HTTP 429, so only that status is a quota error.
     """
 
     name = VISUAL_CROSSING_NAME
@@ -108,12 +110,11 @@ class VisualCrossingProvider:
             self._client.close()
             self._client = None
 
-    def fetch_hour(self, lat: float, lon: float, hour: datetime) -> WeatherRecord:
-        """Fetch `currentConditions` of the Timeline API for the exact UTC hour."""
-        stamp = hour.astimezone(UTC).strftime("%Y-%m-%dT%H:00:00")
-        url = f"{_TIMELINE_URL}/{lat:.2f},{lon:.2f}/{stamp}"
+    def fetch_day(self, lat: float, lon: float, day: date) -> dict[datetime, WeatherRecord]:
+        """Fetch the hourly timeline of one UTC day and return its hours by UTC start."""
+        url = f"{_TIMELINE_URL}/{lat:.2f},{lon:.2f}/{day.isoformat()}"
         params = {
-            "include": "current",
+            "include": "hours",
             "timezone": "Z",
             "unitGroup": "metric",
             "contentType": "json",
@@ -135,25 +136,37 @@ class VisualCrossingProvider:
             raise WeatherQuotaError("Weather provider quota or rate limit reached")
         if response.status_code != 200:
             raise WeatherProviderError(f"Weather provider returned HTTP {response.status_code}")
-        return self._parse(response)
+        return self._parse(response, day)
 
     @staticmethod
-    def _parse(response: httpx.Response) -> WeatherRecord:
+    def _parse(response: httpx.Response, day: date) -> dict[datetime, WeatherRecord]:
         try:
             payload: Any = response.json()
         except ValueError:
             raise WeatherProviderError("Weather provider returned invalid JSON") from None
-        current = payload.get("currentConditions") if isinstance(payload, dict) else None
-        if not isinstance(current, dict) or not current:
-            raise WeatherProviderError("Weather provider response has no current conditions")
-        return WeatherRecord(
-            temperature_c=_number(current.get("temp")),
-            wind_speed_kmh=_number(current.get("windspeed")),
-            wind_direction_deg=_number(current.get("winddir")),
-            precipitation_mm=_number(current.get("precip")),
-            condition=_text(current.get("conditions")),
-            icon=_text(current.get("icon")),
-        )
+        days = payload.get("days") if isinstance(payload, dict) else None
+        raw_hours = days[0].get("hours") if isinstance(days, list) and days else None
+        if not isinstance(raw_hours, list):
+            raise WeatherProviderError("Weather provider response has no hourly records")
+        records: dict[datetime, WeatherRecord] = {}
+        for item in raw_hours:
+            epoch = item.get("datetimeEpoch") if isinstance(item, dict) else None
+            if isinstance(epoch, bool) or not isinstance(epoch, int | float):
+                continue
+            hour = datetime.fromtimestamp(epoch, UTC).replace(minute=0, second=0, microsecond=0)
+            if hour.date() != day:
+                continue
+            records[hour] = WeatherRecord(
+                temperature_c=_number(item.get("temp")),
+                wind_speed_kmh=_number(item.get("windspeed")),
+                wind_direction_deg=_number(item.get("winddir")),
+                precipitation_mm=_number(item.get("precip")),
+                condition=_text(item.get("conditions")),
+                icon=_text(item.get("icon")),
+            )
+        if not records:
+            raise WeatherProviderError("Weather provider response has no hourly records")
+        return records
 
 
 def build_weather_provider(settings: Settings) -> WeatherProvider | None:

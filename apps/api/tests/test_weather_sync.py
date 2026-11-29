@@ -42,8 +42,8 @@ def test_position_is_the_point_closest_in_time_to_the_hour() -> None:
 
     by_hour = {s.hour: (s.lat_cell, s.lon_cell) for s in sample_hours(points)}
 
-    assert by_hour[_t(9)] == (47.2, 8.2)
-    assert by_hour[_t(10)] == (47.6, 8.6)
+    assert by_hour[_t(9)] == (47.25, 8.25)
+    assert by_hour[_t(10)] == (47.5, 8.5)
 
 
 def test_hours_outside_the_track_clamp_to_the_first_and_last_point() -> None:
@@ -64,7 +64,7 @@ def test_single_point_gives_the_hour_before_and_after() -> None:
 def test_positions_are_rounded_to_cache_cells() -> None:
     samples = sample_hours([TrackSample(_t(8), 47.0512, 8.2987)])
 
-    assert (samples[0].lat_cell, samples[0].lon_cell) == (47.05, 8.3)
+    assert (samples[0].lat_cell, samples[0].lon_cell) == (47.0, 8.25)
 
 
 def test_unsorted_points_are_ordered_by_time_first() -> None:
@@ -94,10 +94,10 @@ def test_stage_longer_than_the_hour_cap_is_not_sampled() -> None:
 @pytest.mark.parametrize(
     ("lat", "lon", "cell"),
     [
-        (0.025, -0.025, (0.0, 0.0)),
-        (0.075, -0.075, (0.1, -0.1)),
-        (47.0249, 8.0251, (47.0, 8.05)),
-        (-33.85, 151.2, (-33.85, 151.2)),
+        (0.125, -0.125, (0.0, 0.0)),
+        (0.375, -0.375, (0.5, -0.5)),
+        (47.0249, 8.1251, (47.0, 8.25)),
+        (-33.85, 151.2, (-33.75, 151.25)),
     ],
 )
 def test_cell_rounding_is_symmetric_around_zero_and_never_negative_zero(

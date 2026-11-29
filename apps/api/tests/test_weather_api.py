@@ -202,7 +202,7 @@ def test_latest_sync_reports_progress_skipped_stages_and_error_code(
 ) -> None:
     _available(api_harness)
     world = World(api_harness)
-    world.add_stage(make_gpx(_START, 3))
+    world.add_stage(make_gpx(_START, 3, dlat=0.5))
     untimed = world.add_stage(make_gpx(None, 2))
     started = _start(world).json()
     world.run(FakeProvider(errors={3: WeatherQuotaError("quota")}))
@@ -273,7 +273,7 @@ def test_activity_weather_lists_hourly_cached_values_per_stage(api_harness: AppH
 def test_activity_weather_omits_hours_that_are_not_cached_yet(api_harness: AppHarness) -> None:
     _available(api_harness)
     world = World(api_harness)
-    stage = world.add_stage(make_gpx(_START, 3))
+    stage = world.add_stage(make_gpx(_START, 3, dlat=0.5))
     _start(world)
     world.run(FakeProvider(errors={3: WeatherQuotaError("quota")}))
 
