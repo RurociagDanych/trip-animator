@@ -1074,6 +1074,8 @@ export interface RenderManifest {
   photos?: ManifestPhoto[];
   climbs?: ManifestClimb[];
   marked_trails?: RenderManifestMarkedTrails | null;
+  /** Activity Weather pinned when the render was enqueued; same shape as the editor's. */
+  activity_weather?: ActivityWeatherOut | null;
 }
 
 export interface TripRendererApi {

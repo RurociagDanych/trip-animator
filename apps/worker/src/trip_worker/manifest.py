@@ -3,6 +3,7 @@ from __future__ import annotations
 from trip_telemetry.render_manifest import (
     ByteStore,
     FrameSpan,
+    ManifestActivityWeather,
     ManifestClimb,
     ManifestColorSegment,
     ManifestPhoto,
@@ -34,6 +35,7 @@ from trip_telemetry.stage_timeline import (
 __all__ = [
     "ByteStore",
     "FrameSpan",
+    "ManifestActivityWeather",
     "ManifestClimb",
     "ManifestColorSegment",
     "ManifestPhoto",

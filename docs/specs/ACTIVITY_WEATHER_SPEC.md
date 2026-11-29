@@ -12,7 +12,7 @@
 - Out of Scope
 - Further Notes
 
-Status: Draft. Decisions are recorded in [ADR 0003](../decisions/0003-on-demand-activity-weather.md). Implemented: two Statistics Panels, the Weather Sync and Activity Weather API, and the weather metrics, Weather Sync controls and caption in the editor preview and Local Export. Not implemented: weather pinned to Server Renders (manifest, Render Bundle, content hash) and shared playback weather with its credit.
+Status: Implemented. Decisions are recorded in [ADR 0003](../decisions/0003-on-demand-activity-weather.md). All of the spec is in place: two Statistics Panels, the Weather Sync and Activity Weather API, the weather metrics, Weather Sync controls and caption in the editor preview and Local Export, weather pinned to Server Renders (render job, manifest, Render Bundle, content hash) and shared playback weather with its credit.
 
 ## Problem Statement
 

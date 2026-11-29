@@ -96,14 +96,18 @@ from trip_telemetry.pipeline import (
 )
 from trip_telemetry.ref_data import build_reference_parquets, resolve_ref_data_dir
 from trip_telemetry.render_manifest import (
+    ACTIVITY_WEATHER_PIN_KEY,
     MARKED_TRAILS_PIN_KEY,
     ByteStore,
     FrameSpan,
+    ManifestActivityWeather,
     ManifestClimb,
     ManifestColorSegment,
     ManifestPhoto,
     ManifestPoint,
     ManifestStage,
+    ManifestStageWeather,
+    ManifestWeatherSample,
     MarkedTrailsPin,
     PhotoRecord,
     RenderBundle,
@@ -119,6 +123,7 @@ from trip_telemetry.render_manifest import (
     photo_asset_key,
     query_stage_manifest_points,
     sign_render_callback,
+    spec_uses_weather_metric,
     verify_render_callback_signature,
 )
 from trip_telemetry.schemas import (
@@ -222,7 +227,12 @@ __all__ = [
     "RenderManifest",
     "StageRecord",
     "build_color_segments",
+    "ACTIVITY_WEATHER_PIN_KEY",
     "MARKED_TRAILS_PIN_KEY",
+    "ManifestActivityWeather",
+    "ManifestStageWeather",
+    "ManifestWeatherSample",
+    "spec_uses_weather_metric",
     "MarkedTrailsPin",
     "build_render_bundle",
     "build_render_manifest",

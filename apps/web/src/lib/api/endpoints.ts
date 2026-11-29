@@ -477,6 +477,12 @@ export const shareApi = {
       options?.signal,
     );
   },
+  weather(slug: string, signal?: AbortSignal): Promise<ActivityWeatherOut> {
+    return apiClient.get<ActivityWeatherOut>(
+      `/api/v1/share/${encodeURIComponent(slug)}/weather`,
+      signal,
+    );
+  },
   timeline(
     slug: string,
     options?: { signal?: AbortSignal },

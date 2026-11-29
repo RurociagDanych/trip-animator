@@ -16,9 +16,10 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from trip_object_store import ObjectStore
-from trip_telemetry import MarkedTrailsPin, calculate_render_credit_quote
+from trip_telemetry import MarkedTrailsPin, calculate_render_credit_quote, spec_uses_weather_metric
 from trip_telemetry.schemas import RenderSpecV2
 
+from trip_api.activity_weather import resolve_weather_pin, spec_json_with_weather_pin
 from trip_api.credits import (
     debit_render_credits,
     get_user_credit_balance,
@@ -84,6 +85,7 @@ def _compute_content_hash(
     photos: list[ProjectPhoto],
     pin: MarkedTrailsPin | None = None,
     trails_base_url: str = "",
+    activity_weather: dict[str, object] | None = None,
 ) -> str:
     stage_payload = [
         {
@@ -124,6 +126,10 @@ def _compute_content_hash(
             {"build_id": pin.build_id, "pmtiles_key": pin.pmtiles_key} if pin is not None else None
         )
         payload["marked_trails_base_url"] = trails_base_url
+    if spec_uses_weather_metric(spec):
+        # A later sync can change the weather of the same spec, so a film with weather is only
+        # reused for the same pinned samples. Specs without a weather metric keep their hash.
+        payload["activity_weather"] = activity_weather
     canonical = json.dumps(
         payload,
         sort_keys=True,
@@ -216,7 +222,10 @@ def quote_render_job(
 
     photos = get_project_photos(db, project.id, only_enabled=True)
     pin = get_marked_trails_pin(settings) if spec.marked_trail_types else None
-    content_hash = _compute_content_hash(spec, stages, photos, pin, configured_base(settings))
+    weather_pin = resolve_weather_pin(db, project.id, stages, spec)
+    content_hash = _compute_content_hash(
+        spec, stages, photos, pin, configured_base(settings), weather_pin
+    )
     now = datetime.now(UTC)
     cached_hit = db.scalar(
         select(RenderJob.id)
@@ -312,7 +321,10 @@ def create_render_job(
     # Network read before the content hash and before any row lock (see AGENTS.md code
     # invariants). The hash includes the pinned build, so the reuse lookup needs it first.
     pin = get_marked_trails_pin(settings) if spec.marked_trail_types else None
-    content_hash = _compute_content_hash(spec, stages, photos, pin, configured_base(settings))
+    weather_pin = resolve_weather_pin(db, project.id, stages, spec)
+    content_hash = _compute_content_hash(
+        spec, stages, photos, pin, configured_base(settings), weather_pin
+    )
     now = datetime.now(UTC)
 
     cached_hit = db.scalar(
@@ -342,7 +354,9 @@ def create_render_job(
             idempotency_key=clean_key,
             idempotency_hash=payload_hash,
             content_hash=content_hash,
-            spec_json=spec_json_with_pin(spec.model_dump(mode="json"), pin),
+            spec_json=spec_json_with_weather_pin(
+                spec_json_with_pin(spec.model_dump(mode="json"), pin), weather_pin
+            ),
             status="succeeded",
             progress_pct=100,
             attempt_count=0,
@@ -411,7 +425,9 @@ def create_render_job(
             idempotency_key=clean_key,
             idempotency_hash=payload_hash,
             content_hash=content_hash,
-            spec_json=spec_json_with_pin(spec.model_dump(mode="json"), pin),
+            spec_json=spec_json_with_weather_pin(
+                spec_json_with_pin(spec.model_dump(mode="json"), pin), weather_pin
+            ),
             status="queued",
             progress_pct=0,
             attempt_count=0,

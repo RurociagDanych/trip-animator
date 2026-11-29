@@ -10,11 +10,13 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from trip_telemetry import LodLevel
 
+from trip_api.activity_weather import build_activity_weather
 from trip_api.config import Settings
 from trip_api.db import Project, ProjectPhoto, RenderJob, Stage
 from trip_api.deps import AppSettings, DbSession, StoreDep, get_client_ip
 from trip_api.rate_limit import check_rate_limit
 from trip_api.schemas import (
+    ActivityWeatherOut,
     ProjectHighlightsOut,
     PublicProjectOut,
     TelemetryChartOut,
@@ -179,6 +181,19 @@ def get_public_shared_timeline(
         return build_project_timeline(store, project.id, stages)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/weather", response_model=ActivityWeatherOut)
+def get_public_shared_weather(
+    slug: str,
+    request: Request,
+    db: DbSession,
+    settings: AppSettings,
+) -> ActivityWeatherOut:
+    """Return the stored Activity Weather of a shared project; never calls the provider."""
+    _rate_limit_share(request, db, settings)
+    project = _get_shared_project(db, slug)
+    return build_activity_weather(db, project.id, get_project_stages(db, project.id))
 
 
 @router.get("/analytics/highlights", response_model=ProjectHighlightsOut)

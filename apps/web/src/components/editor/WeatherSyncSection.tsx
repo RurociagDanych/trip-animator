@@ -12,8 +12,7 @@ import {
   type WeatherSyncStateOut,
 } from "../../lib/api/types";
 import { isWeatherSyncActive, weatherSyncQueryKey } from "../../lib/query/weather-queries";
-
-const VISUAL_CROSSING_URL = "https://www.visualcrossing.com/";
+import { WeatherCredit } from "../weather/WeatherCredit";
 
 const SKIP_REASON_TEXT: Record<WeatherSkipReason, string> = {
   no_data: "no timestamps or GPS",
@@ -210,17 +209,7 @@ export function WeatherSyncSection({
         </p>
       ) : null}
 
-      <p className="text-ink-muted">
-        Weather Data Provided by{" "}
-        <a
-          href={VISUAL_CROSSING_URL}
-          target="_blank"
-          rel="noopener noreferrer"
-          className="underline hover:text-ink"
-        >
-          Visual Crossing
-        </a>
-      </p>
+      <WeatherCredit />
     </section>
   );
 }
