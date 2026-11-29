@@ -114,6 +114,9 @@ def stage_fingerprint(stage: Stage) -> str:
         repr(stage.trim_start_s),
         repr(stage.trim_end_s),
         str(bool(stage.has_timestamps)),
+        # Fixed slot: any change to this formula marks every stored plan stale, so shared
+        # playback and new renders lose weather until each owner syncs again.
+        "True",
     ]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 
@@ -171,11 +174,9 @@ def plan_stage(store: ObjectStore, stage: Stage) -> StagePlan:
     """Return the hourly samples of a stage from its raw Silver points, honouring trims.
 
     A stage that cannot have weather gets a skip reason: `no_data` (no timestamps, no
-    GPS, bad or empty trim window), `too_long` (above the hour cap) or `unreadable`
-    (the Silver object cannot be read). Never raises for a bad stage.
+    usable coordinates in Silver, bad or empty trim window), `too_long` (above the hour
+    cap) or `unreadable` (the Silver object cannot be read). Never raises for a bad stage.
     """
-    # GPS is judged from the Silver points: stages copied from the Activity Library can
-    # lack the stored bounding box while their track has coordinates.
     if not stage.has_timestamps:
         return StagePlan([], "no_data")
     try:
