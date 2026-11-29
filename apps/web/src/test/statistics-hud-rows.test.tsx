@@ -133,7 +133,7 @@ describe("two-row horizontal statistics panel", () => {
   });
 
   it("uses two rows at the configured scale before shrinking in a 720 wide frame", () => {
-    const size = estimateStatisticsHudSize(panel(EIGHT), false, true, 720, null, 1280);
+    const size = estimateStatisticsHudSize(panel(EIGHT), false, true, 720, null, 405);
     expect(size.rows).toBe(2);
     expect(size.scale).toBe(1);
     expect(size.width).toBe(536);
@@ -141,8 +141,8 @@ describe("two-row horizontal statistics panel", () => {
   });
 
   it("keeps the default five metrics in one row at 720 wide and splits them in two at 600 wide", () => {
-    expect(estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), false, true, 720, null, 1280).rows).toBe(1);
-    const narrow = estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), false, true, 600, null, 1067);
+    expect(estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), false, true, 720, null, 405).rows).toBe(1);
+    const narrow = estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), false, true, 600, null, 338);
     expect(narrow.rows).toBe(2);
     expect(narrow.scale).toBe(1);
   });
@@ -176,17 +176,17 @@ describe("two-row horizontal statistics panel", () => {
 
   it("leaves side panels in a single column", () => {
     const left = estimateStatisticsHudSize(panel(EIGHT, { position: "left" }), false, true, 1080, null, 1920);
-    expect(left).toEqual({ width: 132, height: 436, scale: 1, rows: 1 });
+    expect(left).toEqual({ width: 212, height: 700, scale: 1.6, rows: 1 });
     const right = estimateStatisticsHudSize(panel(EIGHT, { position: "right" }), true, true, 303, null, 540);
-    expect(right).toEqual({ width: 116, height: 324, scale: 0.85, rows: 1 });
+    expect(right).toEqual({ width: 180, height: 516, scale: 1.35, rows: 1 });
   });
 
   it("renders the even split with the first row taking the extra metric", () => {
-    const eight = renderPlaced(panel(EIGHT), 720, 1280, false);
+    const eight = renderPlaced(panel(EIGHT), 720, 405, false);
     expect(metricsPerRow(eight.view.container)).toEqual([EIGHT.slice(0, 4), EIGHT.slice(4)]);
     eight.view.unmount();
 
-    const five = renderPlaced(panel(createDefaultStatisticsPanelConfig().metrics), 600, 1067, false);
+    const five = renderPlaced(panel(createDefaultStatisticsPanelConfig().metrics), 600, 338, false);
     const all = createDefaultStatisticsPanelConfig().metrics;
     expect(metricsPerRow(five.view.container)).toEqual([all.slice(0, 3), all.slice(3)]);
   });
@@ -198,7 +198,7 @@ describe("two-row horizontal statistics panel", () => {
   });
 
   it("keeps the activity chip in the first row", () => {
-    const { view } = renderPlaced(panel(EIGHT), 720, 1280, false);
+    const { view } = renderPlaced(panel(EIGHT), 720, 405, false);
     const rows = view.container.querySelectorAll("[data-hud-row]");
     expect(rows[0]!.querySelector("[data-testid='hud-activity-chip']")).not.toBeNull();
     expect(rows[1]!.querySelector("[data-testid='hud-activity-chip']")).toBeNull();

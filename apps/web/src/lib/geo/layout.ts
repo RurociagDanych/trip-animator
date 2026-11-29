@@ -270,6 +270,14 @@ export function estimateWeatherMetricWidth(metric: StatisticMetric, valueFontSiz
   }
 }
 
+/** Portrait and square frames draw the panel this much larger than landscape frames. */
+export const NARROW_FRAME_HUD_SCALE = 1.6;
+
+/** Panel size multiplier for a frame: 1.6 when the frame is not wider than tall, else 1. */
+export function hudFrameScaleFactor(frameW: number, frameH: number): number {
+  return frameH >= frameW ? NARROW_FRAME_HUD_SCALE : 1;
+}
+
 /** Splits metrics over two rows, the first row taking the extra one when the count is odd. */
 export function splitMetricsIntoTwoRows<T>(metrics: readonly T[]): [T[], T[]] {
   const firstRowCount = Math.ceil(metrics.length / 2);
@@ -292,7 +300,8 @@ export function estimateStatisticsHudSize(
   measuredUnscaled?: MeasuredHudSize | null,
   viewportH = 1080,
 ): { width: number; height: number; scale: number; rows: HudRowCount } {
-  const baseScale = compact ? Math.min(config.scale, 0.85) : config.scale;
+  const baseScale =
+    (compact ? Math.min(config.scale, 0.85) : config.scale) * hudFrameScaleFactor(viewportW, viewportH);
   const valueFontSize = Math.round(config.text_size * (compact ? 0.62 : 0.78));
   const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
   const isHorizontal = config.position === "top" || config.position === "bottom";
