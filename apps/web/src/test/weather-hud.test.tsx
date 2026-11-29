@@ -251,27 +251,24 @@ describe("layout with the weather caption", () => {
       evaluated: evaluateTimeline([stage], spec, 0.5),
       viewportW: 1920,
       viewportH: 1080,
-      compact: false,
       isPreview: false,
       hasActivePhoto: false,
     });
   }
 
   it("adds the caption height to the estimated panel size", () => {
-    const plain = estimateStatisticsHudSize(panel(["speed", "elevation"], { scale: 1 }), false, false);
+    const plain = estimateStatisticsHudSize(panel(["speed", "elevation"], { scale: 1 }), false);
     const withWeather = estimateStatisticsHudSize(
       panel(["speed", "weather-temperature"], { scale: 1 }),
-      false,
       false,
     );
     expect(withWeather.height - plain.height).toBeGreaterThanOrEqual(WEATHER_CAPTION_HEIGHT_PX);
   });
 
   it("scales the reserved caption height with the panel", () => {
-    const plain = estimateStatisticsHudSize(panel(["speed", "elevation"], { scale: 2 }), false, false);
+    const plain = estimateStatisticsHudSize(panel(["speed", "elevation"], { scale: 2 }), false);
     const withWeather = estimateStatisticsHudSize(
       panel(["speed", "weather-temperature"], { scale: 2 }),
-      false,
       false,
     );
     expect(withWeather.height - plain.height).toBeGreaterThanOrEqual(WEATHER_CAPTION_HEIGHT_PX * 2);
@@ -337,9 +334,7 @@ describe("weather metric widths in the estimator", () => {
       const size = estimateStatisticsHudSize(
         panel([metric], { position: "right", text_size: textSize, scale: 1 }),
         false,
-        false,
         4000,
-        null,
         4000,
       );
       expect(size.width).toBeGreaterThanOrEqual(
@@ -353,9 +348,7 @@ describe("weather metric widths in the estimator", () => {
       const size = estimateStatisticsHudSize(
         panel([metric], { position: "top", text_size: textSize, scale: 1 }),
         false,
-        false,
         4000,
-        null,
         4000,
       );
       expect(size.width).toBeGreaterThanOrEqual(
@@ -369,9 +362,7 @@ describe("weather metric widths in the estimator", () => {
     const size = estimateStatisticsHudSize(
       panel(WEATHER_METRICS, { position: "top", text_size: 24, scale: 1 }),
       false,
-      false,
       4000,
-      null,
       4000,
     );
     const required = WEATHER_METRICS.reduce((sum, metric) => sum + requiredValueWidth(metric, fs), 0);
@@ -432,7 +423,6 @@ describe("weather metric widths in the estimator", () => {
       evaluated: evaluateTimeline([stage], spec, 0.5),
       viewportW: 1920,
       viewportH: 1080,
-      compact: false,
       isPreview: false,
       hasActivePhoto: false,
     });

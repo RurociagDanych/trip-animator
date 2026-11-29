@@ -1224,7 +1224,6 @@ export function TripStageCanvas({
         evaluated,
         viewportW: frameSize.width,
         viewportH: frameSize.height,
-        compact: false,
         isPreview: isPreview || spec.is_preview,
         hasActivePhoto: spec.photo_card_style !== "cinematic_stop" && Boolean(activePhoto?.photo.src),
         hasActiveChapterCard,

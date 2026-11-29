@@ -202,12 +202,6 @@ export function projectLngLatToScreen(
   };
 }
 
-export interface MeasuredHudSize {
-  width: number;
-  height: number;
-  orientation?: "horizontal" | "vertical";
-}
-
 /** Unscaled height reserved below a panel for the provider caption, at panel scale 1. */
 export const WEATHER_CAPTION_HEIGHT_PX = 18;
 /** Minimum unscaled width of a panel with a weather metric, so the provider caption fits. */
@@ -305,18 +299,14 @@ export function splitMetricsIntoTwoRows<T>(metrics: readonly T[]): [T[], T[]] {
  */
 export function estimateStatisticsHudSize(
   config: StatisticsPanelConfig,
-  compact: boolean,
   hasActivityChip: boolean,
   viewportW = 1920,
-  measuredUnscaled?: MeasuredHudSize | null,
   viewportH = 1080,
 ): { width: number; height: number; scale: number; rows: HudRowCount } {
-  const baseScale =
-    (compact ? Math.min(config.scale, 0.85) : config.scale) * hudFrameScaleFactor(viewportW, viewportH);
-  const valueFontSize = Math.round(config.text_size * (compact ? 0.62 : 0.78));
+  const baseScale = config.scale * hudFrameScaleFactor(viewportW, viewportH);
+  const valueFontSize = Math.round(config.text_size * 0.78);
   const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
   const isHorizontal = config.position === "top" || config.position === "bottom";
-  const orientation: "horizontal" | "vertical" = isHorizontal ? "horizontal" : "vertical";
 
   let unscaledW: number;
   let unscaledH: number;
@@ -353,16 +343,6 @@ export function estimateStatisticsHudSize(
     const chipH = hasActivityChip ? 26 : 0;
     const rowH = Math.ceil(labelFontSize * 1.25) + Math.ceil(valueFontSize * 1.25);
     unscaledH = 26 + chipH + (hasActivityChip ? 10 : 0) + config.metrics.length * rowH + Math.max(0, config.metrics.length - 1) * 10;
-  }
-
-  if (
-    measuredUnscaled &&
-    measuredUnscaled.width > 0 &&
-    measuredUnscaled.height > 0 &&
-    (!measuredUnscaled.orientation || measuredUnscaled.orientation === orientation)
-  ) {
-    unscaledW = Math.max(unscaledW, measuredUnscaled.width);
-    unscaledH = Math.max(unscaledH, measuredUnscaled.height);
   }
 
   const hasWeather = panelUsesWeatherMetric(config);
@@ -414,18 +394,12 @@ export function estimateColorLegendSize(
   };
 }
 
-export function estimateElevationOverlaySize(compact: boolean): { width: number; height: number } {
-  return compact ? { width: 234, height: 82 } : { width: 236, height: 84 };
+export function estimateElevationOverlaySize(): { width: number; height: number } {
+  return { width: 236, height: 84 };
 }
 
-export function estimateWatermarkSize(isPreview: boolean, compact: boolean): { width: number; height: number } | null {
-  if (isPreview) {
-    return { width: 192, height: 28 };
-  }
-  if (compact) {
-    return { width: 146, height: 24 };
-  }
-  return null;
+export function estimateWatermarkSize(isPreview: boolean): { width: number; height: number } | null {
+  return isPreview ? { width: 192, height: 28 } : null;
 }
 
 export function estimatePhotoCardSize(
@@ -447,24 +421,19 @@ export function estimatePhotoCardSize(
   return { width, height };
 }
 
-export function estimateChapterCardSize(
-  viewportW: number,
-  compact: boolean,
-): { width: number; height: number } {
+export function estimateChapterCardSize(viewportW: number): { width: number; height: number } {
   const width = Math.round(Math.min(340, Math.max(200, viewportW * 0.28)));
-  const height = compact ? 64 : 76;
-  return { width, height };
+  return { width, height: 76 };
 }
 
 export function estimateFinalePosterSize(
   viewportW: number,
   viewportH: number,
-  compact: boolean,
 ): { width: number; height: number } {
   const maxW = Math.max(200, viewportW - EDGE_MARGIN * 2);
   const maxH = Math.max(140, viewportH - EDGE_MARGIN * 2);
-  const width = Math.round(Math.min(maxW, compact ? 360 : 460));
-  const height = Math.round(Math.min(maxH, compact ? 200 : 250));
+  const width = Math.round(Math.min(maxW, 460));
+  const height = Math.round(Math.min(maxH, 250));
   return { width, height };
 }
 
@@ -635,7 +604,6 @@ export interface SolveStageLayoutInput {
   evaluated: EvaluatedTimelineState;
   viewportW: number;
   viewportH: number;
-  compact: boolean;
   isPreview: boolean;
   hasActivePhoto: boolean;
   hasActiveChapterCard?: boolean;
@@ -649,7 +617,6 @@ export interface SolveStageLayoutInput {
     bearing: number;
   };
   travelDurationS?: number;
-  measuredHudsUnscaled?: readonly (MeasuredHudSize | null | undefined)[] | null;
 }
 
 /**
@@ -663,18 +630,16 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     evaluated,
     viewportW,
     viewportH,
-    compact,
     isPreview,
     hasActivePhoto,
     followCamera,
-    measuredHudsUnscaled,
   } = input;
 
   const safeW = Math.max(240, Math.round(viewportW));
   const safeH = Math.max(240, Math.round(viewportH));
-  const gutter = compact ? 16 : 20;
+  const gutter = 20;
 
-  const wmSize = estimateWatermarkSize(isPreview || spec.is_preview, compact);
+  const wmSize = estimateWatermarkSize(isPreview || spec.is_preview);
   const watermarkRect: Rect | null = wmSize
     ? clampRectToViewport(
         {
@@ -694,18 +659,16 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (!panel.enabled || panel.metrics.length === 0) return null;
     const size = estimateStatisticsHudSize(
       panel,
-      compact,
       hasActivityChip && index === chipPanelIndex,
       safeW,
-      measuredHudsUnscaled?.[index] ?? null,
       safeH,
     );
     const slot = positionToNominalSlot(panel.position);
     return { panel, size, slot, rect: slotToRect(slot, size.width, size.height, safeW, safeH) };
   });
 
-  const basePad = compact ? 32 : 48;
-  const elevSize = spec.elevation_chart_overlay ? estimateElevationOverlaySize(compact) : null;
+  const basePad = 48;
+  const elevSize = spec.elevation_chart_overlay ? estimateElevationOverlaySize() : null;
 
   const rawSafePad: ViewportPadding = {
     top: basePad,
@@ -838,10 +801,8 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         }
         return estimateStatisticsHudSize(
           { ...panel, position: panelPos },
-          compact,
           hasActivityChip && planIndex === chipPanelIndex,
           safeW,
-          null,
           safeH,
         );
       };
@@ -1165,7 +1126,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
   let resolvedChapterCard: StageLayoutSolution["chapterCard"] = null;
   if (activeChapter) {
-    const chSize = estimateChapterCardSize(safeW, compact);
+    const chSize = estimateChapterCardSize(safeW);
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
@@ -1254,7 +1215,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     input.hasActiveFinalePoster ?? (spec.show_finale_poster && evaluated.progressRatio >= 0.999);
   let resolvedFinalePoster: StageLayoutSolution["finalePoster"] = null;
   if (activeFinale) {
-    const fpSize = estimateFinalePosterSize(safeW, safeH, compact);
+    const fpSize = estimateFinalePosterSize(safeW, safeH);
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
@@ -1343,8 +1304,8 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
 
   if (calloutTargets.length > 0) {
-    const pillW = compact ? 116 : 136;
-    const pillH = compact ? 28 : 32;
+    const pillW = 136;
+    const pillH = 32;
     const staticObstacles: Rect[] = [];
     staticObstacles.push(...placedHudRects);
     if (resolvedElevation) staticObstacles.push(resolvedElevation.rect);

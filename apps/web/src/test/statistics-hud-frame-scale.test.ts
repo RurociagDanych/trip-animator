@@ -25,7 +25,7 @@ function panel(metrics: StatisticMetric[], patch: Partial<StatisticsPanelConfig>
 const FIVE = createDefaultStatisticsPanelConfig().metrics;
 
 function valueFontPercentOfWidth(config: StatisticsPanelConfig, w: number, h: number): number {
-  const size = estimateStatisticsHudSize(config, false, true, w, null, h);
+  const size = estimateStatisticsHudSize(config, true, w, h);
   const valueFont = Math.round(config.text_size * 0.78);
   return ((valueFont * size.scale) / w) * 100;
 }
@@ -41,34 +41,34 @@ describe("frame-relative statistics panel size", () => {
   });
 
   it("draws a five metric panel at scale 1.6 in one row on a 1080x1920 frame", () => {
-    const size = estimateStatisticsHudSize(panel(FIVE), false, true, 1080, null, 1920);
+    const size = estimateStatisticsHudSize(panel(FIVE), true, 1080, 1920);
     expect(size.scale).toBe(1.6);
     expect(size.rows).toBe(1);
   });
 
   it("multiplies the configured scale instead of replacing it", () => {
-    const size = estimateStatisticsHudSize(panel(FIVE, { scale: 0.5 }), false, true, 1080, null, 1920);
+    const size = estimateStatisticsHudSize(panel(FIVE, { scale: 0.5 }), true, 1080, 1920);
     expect(size.scale).toBe(0.8);
   });
 
   it("splits eight metrics into two rows at full 1.6 scale on a 1080x1920 frame", () => {
-    const size = estimateStatisticsHudSize(panel(EIGHT), false, true, 1080, null, 1920);
+    const size = estimateStatisticsHudSize(panel(EIGHT), true, 1080, 1920);
     expect(size.rows).toBe(2);
     expect(size.scale).toBe(1.6);
   });
 
   it("shrinks only after two rows no longer fit on a 720x1280 frame", () => {
-    const five = estimateStatisticsHudSize(panel(FIVE), false, true, 720, null, 1280);
+    const five = estimateStatisticsHudSize(panel(FIVE), true, 720, 1280);
     expect(five.rows).toBe(2);
     expect(five.scale).toBe(1.6);
-    const eight = estimateStatisticsHudSize(panel(EIGHT), false, true, 720, null, 1280);
+    const eight = estimateStatisticsHudSize(panel(EIGHT), true, 720, 1280);
     expect(eight.rows).toBe(2);
     expect(eight.scale).toBeLessThan(1.6);
     expect(eight.scale).toBeGreaterThan(1);
   });
 
   it("keeps the landscape size of the unscaled panel", () => {
-    expect(estimateStatisticsHudSize(panel(EIGHT), false, true, 1920, null, 1080)).toMatchObject({
+    expect(estimateStatisticsHudSize(panel(EIGHT), true, 1920, 1080)).toMatchObject({
       scale: 1,
       rows: 1,
     });
@@ -87,8 +87,8 @@ describe("frame-relative statistics panel size", () => {
 
   it("scales the weather caption and its minimum width with the frame factor", () => {
     const config = panel(["weather-temperature", "speed"], { position: "top" as PanelPosition });
-    const portrait = estimateStatisticsHudSize(config, false, false, 1080, null, 1920);
-    const landscape = estimateStatisticsHudSize(config, false, false, 1920, null, 1080);
+    const portrait = estimateStatisticsHudSize(config, false, 1080, 1920);
+    const landscape = estimateStatisticsHudSize(config, false, 1920, 1080);
     expect(portrait.scale).toBe(1.6);
     expect(portrait.width).toBeGreaterThanOrEqual(Math.round(168 * 1.6) - 4);
     expect(landscape.scale).toBe(1);

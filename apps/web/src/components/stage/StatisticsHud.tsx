@@ -11,7 +11,7 @@ import {
   Wind,
   type LucideIcon,
 } from "lucide-react";
-import { type ReactNode, useEffect, useRef } from "react";
+import type { ReactNode } from "react";
 import {
   type StatisticMetric,
   type StatisticsPanelConfig,
@@ -37,7 +37,6 @@ import {
 import {
   type HudRowCount,
   type HudSlotId,
-  type MeasuredHudSize,
   type Rect,
   splitMetricsIntoTwoRows,
   weatherCaptionFontPx,
@@ -64,12 +63,10 @@ export interface StatisticsHudProps {
   config: StatisticsPanelConfig;
   units: UnitsMode;
   state: EvaluatedTimelineState;
-  compact?: boolean;
   showActivityChip?: boolean;
   layoutPlacement?: StatisticsHudLayoutPlacement | null;
   /** Map bearing in degrees; the wind arrow is rotated against it. Defaults to north up. */
   mapBearingDeg?: number;
-  onMeasuredUnscaledSize?: (size: MeasuredHudSize) => void;
 }
 
 const METRIC_LABELS: Record<StatisticMetric, string> = {
@@ -214,14 +211,10 @@ export function StatisticsHud({
   config,
   units,
   state,
-  compact = false,
   showActivityChip = true,
   layoutPlacement = null,
   mapBearingDeg = 0,
-  onMeasuredUnscaledSize,
 }: StatisticsHudProps) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-
   const effectivePosition = layoutPlacement
     ? layoutPlacement.slot.startsWith("left")
       ? "left"
@@ -232,23 +225,6 @@ export function StatisticsHud({
           : "top"
     : config.position;
   const isHorizontal = effectivePosition === "top" || effectivePosition === "bottom";
-
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el || !onMeasuredUnscaledSize || typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const orientation: "horizontal" | "vertical" = isHorizontal ? "horizontal" : "vertical";
-    const observer = new ResizeObserver(() => {
-      const w = Math.ceil(el.offsetWidth / 8) * 8;
-      const h = Math.ceil(el.offsetHeight / 8) * 8;
-      if (w > 0 && h > 0) {
-        onMeasuredUnscaledSize({ width: w, height: h, orientation });
-      }
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [onMeasuredUnscaledSize, config.enabled, isHorizontal, config.metrics.length, config.text_size, compact]);
 
   if (!config.enabled || config.metrics.length === 0) {
     return null;
@@ -261,12 +237,8 @@ export function StatisticsHud({
     right: "right-3 top-1/2 -translate-y-1/2",
   };
 
-  const baseScale = layoutPlacement
-    ? layoutPlacement.scale
-    : compact
-      ? Math.min(config.scale, 0.85)
-      : config.scale;
-  const valueFontSize = Math.round(config.text_size * (compact ? 0.62 : 0.78));
+  const baseScale = layoutPlacement ? layoutPlacement.scale : config.scale;
+  const valueFontSize = Math.round(config.text_size * 0.78);
   const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
   const showWeatherCaption = panelUsesWeatherMetric(config);
   const captionUnit = weatherCaptionUnit(baseScale);
@@ -351,7 +323,6 @@ export function StatisticsHud({
 
   return (
     <div
-      ref={hostRef}
       data-testid="statistics-hud"
       data-hud-position={config.position}
       data-hud-slot={layoutPlacement?.slot ?? config.position}

@@ -84,7 +84,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
             evaluated,
             viewportW,
             viewportH,
-            compact: true,
             isPreview: true,
             hasActivePhoto: true,
           });
@@ -132,7 +131,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
           evaluated,
           viewportW: vp.w,
           viewportH: vp.h,
-          compact: false,
           isPreview: true,
           hasActivePhoto: true,
         });
@@ -194,7 +192,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       evaluated,
       viewportW: 1280,
       viewportH: 720,
-      compact: false,
       isPreview: false,
       hasActivePhoto: false,
       followCamera: centeredFollowCamera,
@@ -215,7 +212,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       evaluated,
       viewportW: 1280,
       viewportH: 720,
-      compact: false,
       isPreview: false,
       hasActivePhoto: false,
       followCamera: collidingFollowCamera,
@@ -227,7 +223,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       evaluated,
       viewportW: 1280,
       viewportH: 720,
-      compact: false,
       isPreview: false,
       hasActivePhoto: false,
       followCamera: collidingFollowCamera,
@@ -247,7 +242,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       evaluated,
       viewportW: 1280,
       viewportH: 720,
-      compact: false,
       isPreview: false,
       hasActivePhoto: false,
       followCamera: collidingFollowCamera,
@@ -283,7 +277,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
           evaluated,
           viewportW: vp.w,
           viewportH: vp.h,
-          compact: false,
           isPreview: true,
           hasActivePhoto: true,
           hasActiveChapterCard: true,
@@ -333,7 +326,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       evaluated,
       viewportW: 1280,
       viewportH: 720,
-      compact: false,
       isPreview: false,
       hasActivePhoto: false,
       climbCalloutTargets: [{ id: "c-hidden", screenX: 600, screenY: 360 }],
@@ -346,7 +338,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       evaluated,
       viewportW: 1280,
       viewportH: 720,
-      compact: false,
       isPreview: false,
       hasActivePhoto: false,
       climbCalloutTargets: [
@@ -389,7 +380,6 @@ describe("Layout solver with two statistics panels", () => {
       evaluated,
       viewportW: options.viewportW ?? 1920,
       viewportH: options.viewportH ?? 1080,
-      compact: false,
       isPreview: false,
       hasActivePhoto: options.hasActivePhoto ?? false,
     });
@@ -447,8 +437,8 @@ describe("Layout solver with two statistics panels", () => {
   it("reserves activity chip space only for the first enabled panel", () => {
     const spec = twoPanelSpec("top", "bottom");
     const [firstConfig, secondConfig] = spec.statistics_panels;
-    const withChip = estimateStatisticsHudSize(firstConfig!, false, true);
-    const withoutChip = estimateStatisticsHudSize(secondConfig!, false, false, 1920, null, 1080);
+    const withChip = estimateStatisticsHudSize(firstConfig!, true);
+    const withoutChip = estimateStatisticsHudSize(secondConfig!, false, 1920, 1080);
     expect(withChip.width).toBeGreaterThan(withoutChip.width);
 
     const layout = solve(spec);
@@ -515,9 +505,8 @@ describe("Layout solver with two statistics panels", () => {
         fc.constantFrom("fit-track" as const, "follow-marker" as const),
         fc.constantFrom("corner" as const, "polaroid" as const, "cinematic" as const),
         fc.boolean(),
-        fc.boolean(),
         fc.double({ min: 0.05, max: 0.95, noNaN: true }),
-        ([viewportW, viewportH], [first, second], cameraMode, cardStyle, elev, compact, progress) => {
+        ([viewportW, viewportH], [first, second], cameraMode, cardStyle, elev, progress) => {
           const spec = twoPanelSpec(first, second);
           spec.camera_mode = cameraMode;
           spec.photo_card_style = cardStyle;
@@ -530,7 +519,6 @@ describe("Layout solver with two statistics panels", () => {
             evaluated,
             viewportW,
             viewportH,
-            compact,
             isPreview: false,
             hasActivePhoto: true,
             hasActiveChapterCard: true,
