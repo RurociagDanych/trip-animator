@@ -453,7 +453,7 @@ class IngestJob(Base):
 
 
 class WeatherCache(Base):
-    """Shared hourly weather per 0.05 degree cell; holds no user or project data."""
+    """Shared hourly weather per 0.25 degree cell; holds no user or project data."""
 
     __tablename__ = "weather_cache"
 

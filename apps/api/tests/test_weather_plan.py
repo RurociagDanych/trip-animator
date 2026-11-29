@@ -111,14 +111,23 @@ def test_fingerprint_changes_with_each_input_that_decides_the_samples(
     assert stage_fingerprint(_stage(**change)) != stage_fingerprint(_stage())  # type: ignore[arg-type]
 
 
+def test_fingerprint_changes_with_the_cell_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    import trip_api.weather_plan as weather_plan
+
+    before = stage_fingerprint(_stage())  # type: ignore[arg-type]
+    monkeypatch.setattr(weather_plan, "CELL_DEGREES", 0.5)
+
+    assert stage_fingerprint(_stage()) != before  # type: ignore[arg-type]
+
+
 def test_fingerprint_ignores_the_stored_bounding_box() -> None:
     assert stage_fingerprint(_stage(min_lat=None)) == stage_fingerprint(_stage())  # type: ignore[arg-type]
 
 
-def test_fingerprint_of_a_stage_with_a_bounding_box_matches_plans_stored_before() -> None:
+def test_fingerprint_of_a_stage_with_a_bounding_box_is_pinned_to_the_current_formula() -> None:
     assert (
         stage_fingerprint(_stage())  # type: ignore[arg-type]
-        == "3b752476c9e0c7724e0fe9bfedfc1ef7d783dd984397d4fea334ffb04eef7009"
+        == "5d9683bbbd5484b056f17bfd39f40c23085faee16eb756fbd068664e21cf585a"
     )
 
 

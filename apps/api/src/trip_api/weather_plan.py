@@ -18,8 +18,8 @@ from trip_telemetry.stage_timeline import validate_trim
 from trip_api.db import Stage
 from trip_api.services import materialize_silver_parquet
 
-CELL_DEGREES = 0.05
-_CELLS_PER_DEGREE = 20
+CELL_DEGREES = 0.25
+_CELLS_PER_DEGREE = 4
 _HOUR = timedelta(hours=1)
 
 # A stage longer than this is almost always bad timestamps, and every hour costs a billed record.
@@ -55,9 +55,9 @@ class StagePlan:
 
 
 def weather_cell(lat: float, lon: float) -> tuple[float, float]:
-    """Round a point to its 0.05 degree cache cell.
+    """Round a point to its 0.25 degree cache cell.
 
-    Computed as an integer cell index divided by 20 so equal cells always give
+    Computed as an integer cell index divided by 4 so equal cells always give
     bit-identical floats, which the cache uses as primary key parts. Exact halves round
     to the even index (Python `round`), symmetrically around zero.
     """
@@ -117,6 +117,8 @@ def stage_fingerprint(stage: Stage) -> str:
         # Fixed slot: any change to this formula marks every stored plan stale, so shared
         # playback and new renders lose weather until each owner syncs again.
         "True",
+        # A new cell size moves every sample to another cache key, so stored plans must re-plan.
+        f"cell={CELL_DEGREES!r}",
     ]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()
 

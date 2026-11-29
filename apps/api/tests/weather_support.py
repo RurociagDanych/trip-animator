@@ -3,7 +3,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select
@@ -47,23 +47,27 @@ class FakeProvider:
     name: str = "fake"
     errors: dict[int, Exception] = field(default_factory=dict)
     on_call: Callable[[int], None] | None = None
-    calls: list[tuple[float, float, datetime]] = field(default_factory=list)
+    calls: list[tuple[float, float, date]] = field(default_factory=list)
 
-    def fetch_hour(self, lat: float, lon: float, hour: datetime) -> WeatherRecord:
-        self.calls.append((lat, lon, hour))
+    def fetch_day(self, lat: float, lon: float, day: date) -> dict[datetime, WeatherRecord]:
+        self.calls.append((lat, lon, day))
         number = len(self.calls)
         if self.on_call is not None:
             self.on_call(number)
         if number in self.errors:
             raise self.errors[number]
-        return WeatherRecord(
-            temperature_c=hour.hour + 0.5,
-            wind_speed_kmh=12.0,
-            wind_direction_deg=270.0,
-            precipitation_mm=0.0,
-            condition="Clear",
-            icon="clear-day",
-        )
+        midnight = datetime(day.year, day.month, day.day, tzinfo=UTC)
+        return {
+            midnight + timedelta(hours=hour): WeatherRecord(
+                temperature_c=hour + 0.5,
+                wind_speed_kmh=12.0,
+                wind_direction_deg=270.0,
+                precipitation_mm=0.0,
+                condition="Clear",
+                icon="clear-day",
+            )
+            for hour in range(24)
+        }
 
 
 class World:
@@ -111,8 +115,8 @@ class World:
             return int(db.scalar(select(func.count()).select_from(WeatherCache)) or 0)
 
 
-def hours_of(provider: FakeProvider) -> list[int]:
-    return [hour.hour for _, _, hour in provider.calls]
+def cells_of(provider: FakeProvider) -> list[tuple[float, float]]:
+    return [(lat, lon) for lat, lon, _ in provider.calls]
 
 
 class FakeClock:

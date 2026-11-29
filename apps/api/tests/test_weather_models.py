@@ -153,14 +153,14 @@ def test_sync_job_rejects_an_unknown_status_and_error_code(harness) -> None:
 @pytest.mark.parametrize(
     ("lat", "lon", "expected"),
     [
-        (47.0501, 8.2999, (47.05, 8.3)),
-        (47.0249, 8.0251, (47.0, 8.05)),
-        (-33.8688, 151.2093, (-33.85, 151.2)),
+        (47.0501, 8.2999, (47.0, 8.25)),
+        (47.1251, 8.3749, (47.25, 8.25)),
+        (-33.8688, 151.2093, (-33.75, 151.25)),
         (0.0, 0.0, (0.0, 0.0)),
         (-0.01, -0.01, (0.0, 0.0)),
     ],
 )
-def test_weather_cell_rounds_to_five_hundredths_of_a_degree(
+def test_weather_cell_rounds_to_a_quarter_of_a_degree(
     lat: float, lon: float, expected: tuple[float, float]
 ) -> None:
     assert weather_cell(lat, lon) == expected
