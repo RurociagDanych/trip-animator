@@ -27,8 +27,9 @@ The trip author can show two Statistics Panels in a film, one at the top and one
 bottom, each with its own metrics and style. Four weather metrics (temperature,
 conditions, wind and precipitation) can be added to either panel. When the author ticks one,
 the trip editor starts a Weather Sync for the trip by itself and shows a status line above
-the metric checkboxes: progress per stage, then the result or an error. The metrics change during playback with the hour and place the marker reaches, in the
-editor preview, in shared playback and in Server Renders and Local Exports. Weather data
+the metric checkboxes: progress per stage, then the result or an error. The metrics change
+during playback with the hour and place the marker reaches, in the editor preview, in
+shared playback and in Server Renders and Local Exports. Weather data
 comes from Visual Crossing and is credited next to the weather metrics.
 
 ## User Stories
@@ -115,11 +116,15 @@ comes from Visual Crossing and is credited next to the weather metrics.
   `needs_sync`, for example after adding a stage or changing trims). Stages that are skipped
   do not count. This covers ticking the checkbox and later stage changes while a weather
   metric stays selected.
-- The editor starts at most one sync per change of the stages. A failed sync
-  (`quota_exhausted` or `provider_error`), a rejected start request and a sync that ended
-  with stages still lacking weather are not started again until the user clicks Retry in the
-  status line or the stages change. A failed sync loaded when the editor opens counts as the
-  attempt for the stages as loaded. The start logic and the polling live in an
+- The editor starts at most one sync per change of the stages within one visit to the
+  editor; the guard is not kept across visits, so opening the editor again can start one
+  more sync. A failed sync (`quota_exhausted` or `provider_error`), a rejected start
+  request (including a rate limit) and a sync that ended with stages still lacking weather
+  are not started again until the user clicks Retry in the status line or the stages
+  change. A failed sync loaded when the editor opens counts as the attempt for the stages
+  as loaded. When the editor saw a sync active and it finishes, no start is considered
+  until the weather reload that follows has completed, so a sync that another visit or tab
+  started is not followed by a second one. The start logic and the polling live in an
   editor page hook that takes no playback state, so they stay off the 60 Hz path.
 - A Weather Sync is a durable job for one project, stored in its own table with status
   (queued, running, succeeded, failed), per-stage progress (stages done and total), a
@@ -206,21 +211,27 @@ comes from Visual Crossing and is credited next to the weather metrics.
 
 ### Status line
 
-- Each Statistics Panel section of the HUD tab that has a weather metric selected shows a
-  status line above its metric checkboxes. With no weather metric selected the editor shows
-  nothing about weather. There is no Fetch weather button.
+- The HUD tab shows one status line, above the metric checkboxes of the first enabled
+  Statistics Panel that has a weather metric selected. Other panels show nothing about
+  weather. With no weather metric selected the editor shows nothing about weather. There is
+  no Fetch weather button.
 - The line shows one state: "Fetching weather... N of M stages" with a progress bar while a
   sync is queued or running; "Weather fetched" after a successful sync or when weather is
-  loaded; "Weather limit reached, try again later" with a Retry link after a quota error;
-  "Weather could not be fetched" with a Retry link after a provider error or a rejected
-  start request.
+  loaded and no stage needs weather; "N stages still need weather" with a Retry link after
+  a succeeded sync that left stages needing weather; "Weather limit reached, try again
+  later" with a Retry link after a quota error; "Weather could not be fetched" with a Retry
+  link after a provider error or a rejected start request. When the start request is
+  rejected as rate limited (429), the line shows the server's message, or "Weather requests
+  are limited, try again later", with a Retry link. A start failure message disappears once
+  a later sync succeeds.
 - Below the state it lists the skipped stages by name with the reason (no timestamps or
-  GPS, longer than 14 days, track could not be read) and shows the credit "Weather Data
-  Provided by Visual Crossing" with a link. A failed status request shows "The weather
-  status could not be loaded." with its own Retry link.
+  GPS, longer than 14 days, track could not be read), without Retry, and shows the credit
+  "Weather Data Provided by Visual Crossing" with a link. A failed status request shows
+  "The weather status could not be loaded." with its own Retry link.
 - When the server reports weather as unavailable, the weather metric checkboxes that are
-  not ticked are disabled and the panel explains that weather is not configured on this
-  server. Ticked weather metrics stay enabled so that they can be removed.
+  not ticked are disabled in every panel and the status line, shown once in the first panel
+  that has a weather metric or else the first panel, explains that weather is not
+  configured on this server. Ticked weather metrics stay enabled so that they can be removed.
 
 ## Testing Decisions
 
