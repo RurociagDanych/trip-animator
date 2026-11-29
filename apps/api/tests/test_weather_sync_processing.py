@@ -99,7 +99,9 @@ def test_stage_without_timestamps_is_skipped_and_listed(sync_harness: AppHarness
     assert str(timed) not in job.skipped_stage_ids
 
 
-def test_stage_without_gps_is_skipped(sync_harness: AppHarness) -> None:
+def test_stage_without_a_stored_bounding_box_is_planned_from_its_points(
+    sync_harness: AppHarness,
+) -> None:
     world = World(sync_harness)
     stage_id = world.add_stage(make_gpx(_START, 2))
     with sync_harness.session_factory() as db:
@@ -113,9 +115,9 @@ def test_stage_without_gps_is_skipped(sync_harness: AppHarness) -> None:
     world.run(provider)
 
     job = world.job(job_id)
-    assert job.skipped_stage_ids == [str(stage_id)]
-    assert (job.stages_total, job.stages_done) == (0, 0)
-    assert provider.calls == []
+    assert job.skipped_stage_ids == []
+    assert (job.status, job.stages_total, job.stages_done) == ("succeeded", 1, 1)
+    assert hours_of(provider) == [8, 9, 10]
 
 
 def test_trims_limit_the_sampled_hours(sync_harness: AppHarness) -> None:

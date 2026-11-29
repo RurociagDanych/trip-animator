@@ -103,10 +103,44 @@ def test_fingerprint_is_stable_for_the_same_stage_inputs() -> None:
         {"trim_start_s": 60.0},
         {"trim_end_s": 60.0},
         {"has_timestamps": False},
-        {"min_lat": None},
     ],
 )
 def test_fingerprint_changes_with_each_input_that_decides_the_samples(
     change: dict[str, object],
 ) -> None:
     assert stage_fingerprint(_stage(**change)) != stage_fingerprint(_stage())  # type: ignore[arg-type]
+
+
+def test_fingerprint_ignores_the_stored_bounding_box() -> None:
+    assert stage_fingerprint(_stage(min_lat=None)) == stage_fingerprint(_stage())  # type: ignore[arg-type]
+
+
+def test_fingerprint_of_a_stage_with_a_bounding_box_matches_plans_stored_before() -> None:
+    assert (
+        stage_fingerprint(_stage())  # type: ignore[arg-type]
+        == "3b752476c9e0c7724e0fe9bfedfc1ef7d783dd984397d4fea334ffb04eef7009"
+    )
+
+
+def test_stage_with_timestamps_but_no_coordinates_is_skipped_as_no_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import contextlib
+
+    import trip_api.weather_plan as weather_plan
+
+    monkeypatch.setattr(
+        weather_plan, "materialize_silver_parquet", lambda store, stage: contextlib.nullcontext("x")
+    )
+    monkeypatch.setattr(weather_plan, "read_track_points", lambda path, **kwargs: [])
+
+    plan = weather_plan.plan_stage(None, _stage())  # type: ignore[arg-type]
+
+    assert (plan.samples, plan.skip_reason) == ([], "no_data")
+
+
+def test_plan_stored_with_the_old_rule_for_a_stage_without_a_bounding_box_goes_stale() -> None:
+    assert (
+        stage_fingerprint(_stage(min_lat=None))  # type: ignore[arg-type]
+        != "e2a8d7e69195e21206da77732d194a8b2f3b4ebecf98845316a972772f68ac90"
+    )
