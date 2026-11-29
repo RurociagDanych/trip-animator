@@ -6,9 +6,10 @@ import uuid
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from trip_telemetry import LodLevel
+from trip_telemetry import LodLevel, RenderSpecV2, spec_uses_weather_metric
 
 from trip_api.activity_weather import build_activity_weather
 from trip_api.config import Settings
@@ -61,6 +62,14 @@ def _get_shared_project(db: Session, slug: str) -> Project:
     if project is None:
         raise HTTPException(status_code=404, detail="Shared trip not found")
     return project
+
+
+def _shows_weather(project: Project) -> bool:
+    try:
+        spec = RenderSpecV2.model_validate(project.settings_json or {})
+    except ValidationError:
+        return False
+    return spec_uses_weather_metric(spec)
 
 
 def _select_shared_stages(
@@ -193,6 +202,8 @@ def get_public_shared_weather(
     """Return the stored Activity Weather of a shared project; never calls the provider."""
     _rate_limit_share(request, db, settings)
     project = _get_shared_project(db, slug)
+    if not _shows_weather(project):
+        raise HTTPException(status_code=404, detail="Shared trip not found")
     return build_activity_weather(db, project.id, get_project_stages(db, project.id))
 
 

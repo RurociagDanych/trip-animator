@@ -37,7 +37,18 @@ def _synced_world(harness: AppHarness) -> World:
     return world
 
 
-def _share(world: World) -> str:
+def _set_panels(world: World, panels: list[dict[str, object]]) -> None:
+    detail = world.client.get(f"/api/v1/projects/{world.project_id}").json()
+    response = world.client.patch(
+        f"/api/v1/projects/{world.project_id}",
+        json={"revision": detail["revision"], "settings": {"statistics_panels": panels}},
+        headers=world.headers,
+    )
+    assert response.status_code == 200, response.text
+
+
+def _share(world: World, panels: list[dict[str, object]] | None = None) -> str:
+    _set_panels(world, panels or [{"metrics": ["speed", "weather-temperature"]}])
     response = world.client.post(
         f"/api/v1/projects/{world.project_id}/share", headers=world.headers
     )
@@ -98,3 +109,46 @@ def test_share_weather_never_calls_the_provider(api_harness: AppHarness) -> None
     TestClient(api_harness.app).get(f"/api/v1/share/{slug}/weather")
 
     assert fake.calls == []
+
+
+def test_share_weather_is_not_found_when_no_panel_shows_a_weather_metric(
+    api_harness: AppHarness,
+) -> None:
+    world = _synced_world(api_harness)
+    slug = _share(world, [{"metrics": ["speed", "elevation"]}])
+    anon = TestClient(api_harness.app)
+
+    response = anon.get(f"/api/v1/share/{slug}/weather")
+
+    assert response.status_code == 404
+    assert response.json() == anon.get("/api/v1/share/not-a-real-slug/weather").json()
+
+
+def test_share_weather_is_not_found_when_the_weather_panel_is_disabled(
+    api_harness: AppHarness,
+) -> None:
+    world = _synced_world(api_harness)
+    slug = _share(
+        world,
+        [
+            {"position": "top", "metrics": ["speed"]},
+            {"position": "bottom", "enabled": False, "metrics": ["weather-wind"]},
+        ],
+    )
+
+    assert TestClient(api_harness.app).get(f"/api/v1/share/{slug}/weather").status_code == 404
+
+
+def test_share_weather_is_served_when_the_second_panel_shows_weather(
+    api_harness: AppHarness,
+) -> None:
+    world = _synced_world(api_harness)
+    slug = _share(
+        world,
+        [
+            {"position": "top", "metrics": ["speed"]},
+            {"position": "bottom", "metrics": ["weather-wind"]},
+        ],
+    )
+
+    assert TestClient(api_harness.app).get(f"/api/v1/share/{slug}/weather").status_code == 200

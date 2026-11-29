@@ -140,7 +140,7 @@ def test_manifest_spec_does_not_expose_the_pin_key(
     assert ACTIVITY_WEATHER_PIN_KEY not in manifest.model_dump(mode="json")["spec"]
 
 
-def test_manifest_from_an_older_worker_without_the_field_still_loads(
+def test_manifest_without_the_weather_field_still_loads(
     stage_and_store: tuple[StageRecord, _Store],
 ) -> None:
     stage, store = stage_and_store
@@ -165,6 +165,21 @@ def test_malformed_pin_is_dropped_instead_of_failing_the_render(
         ([{"metrics": ["speed"]}], False),
         ([{"metrics": ["speed", "weather-wind"]}], True),
         ([{"metrics": ["speed"]}, {"position": "bottom", "metrics": ["weather-conditions"]}], True),
+        ([{"enabled": False, "metrics": ["weather-wind"]}], False),
+        (
+            [
+                {"metrics": ["speed"]},
+                {"position": "bottom", "enabled": False, "metrics": ["weather-wind"]},
+            ],
+            False,
+        ),
+        (
+            [
+                {"enabled": False, "metrics": ["weather-wind"]},
+                {"position": "bottom", "metrics": ["weather-wind"]},
+            ],
+            True,
+        ),
     ],
 )
 def test_spec_uses_weather_metric_checks_every_panel(

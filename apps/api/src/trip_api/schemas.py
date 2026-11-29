@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field, StringConstraints, model_validator
+from trip_telemetry import WeatherSkipReason, WeatherStageState
 from trip_telemetry.schemas import (
     ActivityType,
     RenderSpecV2,
@@ -951,10 +952,6 @@ class WeatherSampleOut(BaseModel):
     condition: str | None = None
     icon: str | None = None
     provider: str
-
-
-WeatherStageState = Literal["ready", "needs_sync", "skipped"]
-WeatherSkipReason = Literal["no_data", "too_long", "unreadable"]
 
 
 class StageWeatherOut(BaseModel):

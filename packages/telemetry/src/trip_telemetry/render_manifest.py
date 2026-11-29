@@ -244,6 +244,9 @@ def marked_trails_pin_from_spec_json(
 
 
 ACTIVITY_WEATHER_PIN_KEY = "activity_weather_pin"
+INTERNAL_SPEC_KEYS = frozenset({MARKED_TRAILS_PIN_KEY, ACTIVITY_WEATHER_PIN_KEY})
+WeatherStageState = Literal["ready", "needs_sync", "skipped"]
+WeatherSkipReason = Literal["no_data", "too_long", "unreadable"]
 
 
 class ManifestWeatherSample(BaseModel):
@@ -261,8 +264,8 @@ class ManifestWeatherSample(BaseModel):
 
 class ManifestStageWeather(BaseModel):
     stage_id: str
-    state: Literal["ready", "needs_sync", "skipped"]
-    skip_reason: Literal["no_data", "too_long", "unreadable"] | None = None
+    state: WeatherStageState
+    skip_reason: WeatherSkipReason | None = None
     samples: list[ManifestWeatherSample] = Field(default_factory=list)
 
 
@@ -274,10 +277,11 @@ class ManifestActivityWeather(BaseModel):
 
 
 def spec_uses_weather_metric(spec: RenderSpecV2) -> bool:
-    """True when any Statistics Panel lists a `weather-*` metric."""
+    """True when an enabled Statistics Panel lists a `weather-*` metric."""
     return any(
         metric.startswith("weather-")
         for panel in spec.statistics_panels
+        if panel.enabled
         for metric in panel.metrics
     )
 

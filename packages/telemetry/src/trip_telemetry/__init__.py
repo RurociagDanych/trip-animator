@@ -97,6 +97,7 @@ from trip_telemetry.pipeline import (
 from trip_telemetry.ref_data import build_reference_parquets, resolve_ref_data_dir
 from trip_telemetry.render_manifest import (
     ACTIVITY_WEATHER_PIN_KEY,
+    INTERNAL_SPEC_KEYS,
     MARKED_TRAILS_PIN_KEY,
     ByteStore,
     FrameSpan,
@@ -113,6 +114,8 @@ from trip_telemetry.render_manifest import (
     RenderBundle,
     RenderManifest,
     StageRecord,
+    WeatherSkipReason,
+    WeatherStageState,
     build_color_segments,
     build_render_bundle,
     build_render_manifest,
@@ -228,6 +231,9 @@ __all__ = [
     "StageRecord",
     "build_color_segments",
     "ACTIVITY_WEATHER_PIN_KEY",
+    "INTERNAL_SPEC_KEYS",
+    "WeatherSkipReason",
+    "WeatherStageState",
     "MARKED_TRAILS_PIN_KEY",
     "ManifestActivityWeather",
     "ManifestStageWeather",

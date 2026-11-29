@@ -267,3 +267,206 @@ def test_remote_bundle_manifest_carries_the_pinned_weather(make_harness: Any) ->
     assert weather is not None
     assert [s.stage_id for s in weather.stages] == [str(stage_id)]
     assert weather.stages[0].samples[0].temperature_c == 8.5
+
+
+_DISABLED_WEATHER_SPEC: dict[str, Any] = {
+    "statistics_panels": [
+        {"position": "top", "metrics": ["speed"]},
+        {"position": "bottom", "enabled": False, "metrics": ["weather-wind"]},
+    ]
+}
+_STILL_FETCHING = "Weather is still being fetched; try again when the Weather Sync finishes"
+
+
+def _post_render(world: World, spec: dict[str, Any], key: str) -> Any:
+    return world.client.post(
+        f"/api/v1/projects/{world.project_id}/renders",
+        json=spec,
+        headers={**world.headers, "Idempotency-Key": key},
+    )
+
+
+def test_disabled_weather_panel_pins_no_weather_and_keeps_the_hash(
+    api_harness: AppHarness,
+) -> None:
+    world, _ = _synced_world(api_harness)
+    first = _enqueue(world, _DISABLED_WEATHER_SPEC, "wx-off-00000001")
+    _finish(api_harness, first["id"])
+
+    _change_cached_temperature(api_harness, 30.0)
+
+    assert "activity_weather_pin" not in _job(api_harness, first["id"]).spec_json
+    assert _quote(world, _DISABLED_WEATHER_SPEC)["cached"] is True
+    assert _enqueue(world, _DISABLED_WEATHER_SPEC, "wx-off-00000002")["status"] == "succeeded"
+
+
+def test_enqueue_is_rejected_while_a_weather_sync_is_active(api_harness: AppHarness) -> None:
+    world, _ = _synced_world(api_harness)
+    world.queue_sync()
+
+    response = _post_render(world, _WEATHER_SPEC, "wx-active-00001")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == _STILL_FETCHING
+
+
+def test_quote_stays_allowed_while_a_weather_sync_is_active(api_harness: AppHarness) -> None:
+    world, _ = _synced_world(api_harness)
+    world.queue_sync()
+
+    assert _quote(world, _WEATHER_SPEC)["cached"] is False
+
+
+def test_active_weather_sync_does_not_block_specs_that_show_no_weather(
+    api_harness: AppHarness,
+) -> None:
+    world, _ = _synced_world(api_harness)
+    world.queue_sync()
+
+    plain = _enqueue(world, _PLAIN_SPEC, "wx-active-00002")
+    _finish(api_harness, plain["id"])
+    disabled = _enqueue(world, _DISABLED_WEATHER_SPEC, "wx-active-00003")
+
+    assert plain["status"] == "queued"
+    assert disabled["status"] == "queued"
+
+
+def test_enqueue_is_allowed_again_once_the_weather_sync_finished(
+    api_harness: AppHarness,
+) -> None:
+    world, _ = _synced_world(api_harness)
+    sync_id = world.queue_sync()
+    assert _post_render(world, _WEATHER_SPEC, "wx-active-00004").status_code == 409
+
+    world.run(FakeProvider())
+
+    assert world.job(sync_id).status == "succeeded"
+    assert _post_render(world, _WEATHER_SPEC, "wx-active-00005").status_code == 202
+
+
+def test_pinned_weather_cap_is_5000_hourly_samples() -> None:
+    from trip_api.activity_weather import MAX_PINNED_WEATHER_SAMPLES
+
+    assert MAX_PINNED_WEATHER_SAMPLES == 5000
+
+
+def test_enqueue_above_the_pinned_weather_cap_is_rejected(
+    api_harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, _ = _synced_world(api_harness)
+    monkeypatch.setattr("trip_api.activity_weather.MAX_PINNED_WEATHER_SAMPLES", 3)
+
+    response = _post_render(world, _WEATHER_SPEC, "wx-cap-00000001")
+
+    assert response.status_code == 422
+    assert "5000" not in response.json()["detail"]
+    assert "weather" in response.json()["detail"].lower()
+    assert _quote(world, _WEATHER_SPEC)["cached"] is False
+
+
+def test_enqueue_at_the_pinned_weather_cap_is_accepted(
+    api_harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world, _ = _synced_world(api_harness)
+    monkeypatch.setattr("trip_api.activity_weather.MAX_PINNED_WEATHER_SAMPLES", 4)
+
+    assert _post_render(world, _WEATHER_SPEC, "wx-cap-00000002").status_code == 202
+
+
+def test_client_supplied_weather_pin_is_not_stored_by_project_update_or_quote(
+    api_harness: AppHarness,
+) -> None:
+    world, _ = _synced_world(api_harness)
+    forged = {"project_id": "x", "stages": []}
+    detail = world.client.get(f"/api/v1/projects/{world.project_id}").json()
+
+    patched = world.client.patch(
+        f"/api/v1/projects/{world.project_id}",
+        json={
+            "revision": detail["revision"],
+            "settings": {**_WEATHER_SPEC, "activity_weather_pin": forged},
+        },
+        headers=world.headers,
+    )
+    quote = world.client.post(
+        f"/api/v1/projects/{world.project_id}/renders/quote",
+        json={**_WEATHER_SPEC, "activity_weather_pin": forged},
+    )
+
+    assert patched.status_code == 200, patched.text
+    assert "activity_weather_pin" not in patched.json()["settings"]
+    with api_harness.session_factory() as db:
+        from trip_api.db import Project
+
+        project = db.get(Project, world.project_id)
+        assert project is not None
+        assert "activity_weather_pin" not in project.settings_json
+    assert quote.status_code == 200, quote.text
+    assert "activity_weather_pin" not in quote.text
+
+
+def test_pin_is_hidden_in_the_render_list_and_the_event_stream(api_harness: AppHarness) -> None:
+    world, _ = _synced_world(api_harness)
+    queued = _enqueue(world, _WEATHER_SPEC, "wx-hidden-00002")
+    _finish(api_harness, queued["id"])
+
+    listed = world.client.get(f"/api/v1/projects/{world.project_id}/renders")
+    with world.client.stream("GET", f"/api/v1/renders/{queued['id']}/events") as sse:
+        body = "".join(sse.iter_text())
+
+    assert listed.status_code == 200
+    assert [job["id"] for job in listed.json()] == [queued["id"]]
+    assert "activity_weather_pin" not in listed.text
+    assert '"status": "succeeded"' in body
+    assert "activity_weather_pin" not in body
+
+
+def test_pin_lists_stages_in_project_order_with_hours_ascending(api_harness: AppHarness) -> None:
+    fake = FakeProvider()
+    api_harness.app.dependency_overrides[get_weather_provider] = lambda: fake
+    world = World(api_harness)
+    first = world.add_stage(make_gpx(_START, 3))
+    second = world.add_stage(make_gpx(_START.replace(day=20), 2))
+    world.client.post(f"/api/v1/projects/{world.project_id}/weather-sync", headers=world.headers)
+    world.run(fake)
+
+    queued = _enqueue(world, _WEATHER_SPEC, "wx-order-0000001")
+
+    pin = _job(api_harness, queued["id"]).spec_json["activity_weather_pin"]
+    assert isinstance(pin, dict)
+    assert [s["stage_id"] for s in pin["stages"]] == [str(first), str(second)]
+    for stage in pin["stages"]:
+        hours = [s["hour_utc"] for s in stage["samples"]]
+        assert hours == sorted(hours)
+        assert len(hours) > 0
+
+
+def test_replayed_idempotency_key_returns_the_original_job_after_a_weather_change(
+    api_harness: AppHarness,
+) -> None:
+    world, _ = _synced_world(api_harness)
+    first = _enqueue(world, _WEATHER_SPEC, "wx-replay-000001")
+    pin = _job(api_harness, first["id"]).spec_json["activity_weather_pin"]
+
+    _change_cached_temperature(api_harness, -40.0)
+    replay = _post_render(world, _WEATHER_SPEC, "wx-replay-000001")
+
+    assert replay.status_code == 202
+    assert replay.json()["id"] == first["id"]
+    assert _job(api_harness, first["id"]).spec_json["activity_weather_pin"] == pin
+
+
+def test_manifest_weather_models_cover_every_field_of_the_api_schema() -> None:
+    from trip_api.schemas import ActivityWeatherOut, StageWeatherOut, WeatherSampleOut
+    from trip_telemetry import ManifestActivityWeather, ManifestStageWeather, ManifestWeatherSample
+
+    pairs = [
+        (ActivityWeatherOut, ManifestActivityWeather),
+        (StageWeatherOut, ManifestStageWeather),
+        (WeatherSampleOut, ManifestWeatherSample),
+    ]
+    for api_model, manifest_model in pairs:
+        assert set(api_model.model_fields) == set(manifest_model.model_fields)
+        api_states = api_model.model_json_schema()["properties"].get("state")
+        manifest_states = manifest_model.model_json_schema()["properties"].get("state")
+        assert api_states == manifest_states

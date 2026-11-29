@@ -21,10 +21,9 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from trip_object_store import InvalidRangeError, ObjectStore, materialize
 from trip_telemetry import (
-    ACTIVITY_WEATHER_PIN_KEY,
     CURRENT_ETL_VERSION,
     DEFAULT_ACTIVITY_TYPE,
-    MARKED_TRAILS_PIN_KEY,
+    INTERNAL_SPEC_KEYS,
     ActivityType,
     LodLevel,
     ParsedTrack,
@@ -346,9 +345,6 @@ def audit_event_to_out(event: AuditEvent) -> AuditEventOut:
         metadata=dict(event.metadata_json or {}),
         created_at=ensure_utc(event.created_at),
     )
-
-
-INTERNAL_SPEC_KEYS = frozenset({MARKED_TRAILS_PIN_KEY, ACTIVITY_WEATHER_PIN_KEY})
 
 
 def render_job_to_out(job: RenderJob) -> RenderJobOut:

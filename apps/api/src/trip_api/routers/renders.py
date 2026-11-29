@@ -19,7 +19,11 @@ from trip_object_store import ObjectStore
 from trip_telemetry import MarkedTrailsPin, calculate_render_credit_quote, spec_uses_weather_metric
 from trip_telemetry.schemas import RenderSpecV2
 
-from trip_api.activity_weather import resolve_weather_pin, spec_json_with_weather_pin
+from trip_api.activity_weather import (
+    reject_enqueue_during_weather_sync,
+    resolve_weather_pin,
+    spec_json_with_weather_pin,
+)
 from trip_api.credits import (
     debit_render_credits,
     get_user_credit_balance,
@@ -321,7 +325,9 @@ def create_render_job(
     # Network read before the content hash and before any row lock (see AGENTS.md code
     # invariants). The hash includes the pinned build, so the reuse lookup needs it first.
     pin = get_marked_trails_pin(settings) if spec.marked_trail_types else None
-    weather_pin = resolve_weather_pin(db, project.id, stages, spec)
+    if spec_uses_weather_metric(spec):
+        reject_enqueue_during_weather_sync(db, project.id)
+    weather_pin = resolve_weather_pin(db, project.id, stages, spec, enforce_cap=True)
     content_hash = _compute_content_hash(
         spec, stages, photos, pin, configured_base(settings), weather_pin
     )
