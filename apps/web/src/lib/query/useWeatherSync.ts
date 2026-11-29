@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef } from "react";
+import { ApiError } from "../api/client";
 import { weatherApi } from "../api/endpoints";
 import type { ActivityWeatherOut, WeatherSyncOut, WeatherSyncStateOut } from "../api/types";
 import {
@@ -24,9 +25,13 @@ export interface WeatherSyncViewState {
   starting: boolean;
   /** True when the last request to start a Weather Sync was rejected. */
   startFailed: boolean;
+  /** Message to show when the last start request was rejected as rate limited, else null. */
+  startLimitMessage: string | null;
   /** Starts a Weather Sync now, for the Retry link. */
   onRetryFetch: () => void;
 }
+
+const RATE_LIMIT_FALLBACK = "Weather requests are limited, try again later";
 
 export interface WeatherAutoStartOptions {
   /** True when an enabled Statistics Panel uses a weather metric. */
@@ -42,8 +47,11 @@ export interface WeatherAutoStartOptions {
  * polling and the reload continue whichever tab is open. It takes no playback state, so it
  * stays off the 60 Hz path.
  *
- * At most one sync starts per `stagesKey`: a failed or partial sync is not retried
- * automatically, and the same guard stops a double effect under React strict mode.
+ * The editor starts at most one sync per `stagesKey` within one visit to the page: a failed,
+ * rejected or partial sync is not retried automatically, and the same guard stops a double
+ * effect under React strict mode. The guard is not kept across visits, so opening the editor
+ * again can start one more sync. While a sync that was seen active is finishing, no start is
+ * considered until the weather reload that follows has completed.
  */
 export function useWeatherSync(
   projectId: string,
@@ -57,6 +65,7 @@ export function useWeatherSync(
   const sync = syncQuery.data?.sync ?? null;
   const handledRef = useRef<string | null>(null);
   const seenActiveRef = useRef<Set<string>>(new Set());
+  const reloadBaselineRef = useRef<number | null>(null);
   const weatherUpdatedAt = weatherQuery.dataUpdatedAt;
   const weatherPending = weatherQuery.isPending;
 
@@ -76,6 +85,7 @@ export function useWeatherSync(
     // reload without comparing the server's finished_at with the browser clock.
     if (seenActiveRef.current.has(sync.id)) {
       handledRef.current = handledKey;
+      reloadBaselineRef.current = weatherUpdatedAt;
       void queryClient.invalidateQueries({ queryKey: weatherQueryKey(projectId) });
       return;
     }
@@ -88,11 +98,21 @@ export function useWeatherSync(
     if (Number.isFinite(finishedMs) && finishedMs <= weatherUpdatedAt) {
       return;
     }
+    reloadBaselineRef.current = weatherUpdatedAt;
     void queryClient.invalidateQueries({ queryKey: weatherQueryKey(projectId) });
   }, [sync, weatherPending, weatherUpdatedAt, projectId, queryClient]);
 
+  const syncIdRef = useRef<string | null>(null);
+  const failedAtSyncIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    syncIdRef.current = sync?.id ?? null;
+  }, [sync?.id]);
+
   const startMutation = useMutation<WeatherSyncOut, Error>({
     mutationFn: () => weatherApi.startSync(projectId),
+    onError: () => {
+      failedAtSyncIdRef.current = syncIdRef.current;
+    },
     onSuccess: (started) => {
       queryClient.setQueryData<WeatherSyncStateOut>(weatherSyncQueryKey(projectId), {
         weather_available: true,
@@ -101,7 +121,15 @@ export function useWeatherSync(
     },
   });
   const startSync = startMutation.mutate;
+  const resetStart = startMutation.reset;
   const startPending = startMutation.isPending;
+  const startFailed = startMutation.isError;
+
+  useEffect(() => {
+    if (startFailed && sync?.status === "succeeded" && sync.id !== failedAtSyncIdRef.current) {
+      resetStart();
+    }
+  }, [startFailed, sync, resetStart]);
 
   const attemptedKeyRef = useRef<string | null>(null);
   const available = syncQuery.data?.weather_available === true;
@@ -116,6 +144,13 @@ export function useWeatherSync(
   useEffect(() => {
     if (!enabled || !weatherSelected || !syncLoaded || !weatherReady) {
       return;
+    }
+    const baseline = reloadBaselineRef.current;
+    if (baseline !== null) {
+      if (weatherUpdatedAt <= baseline) {
+        return;
+      }
+      reloadBaselineRef.current = null;
     }
     // A sync that failed in an earlier session counts as the attempt for the stages as loaded.
     if (attemptedKeyRef.current === null && syncFailed) {
@@ -141,6 +176,7 @@ export function useWeatherSync(
     needsSync,
     stagesKey,
     startSync,
+    weatherUpdatedAt,
   ]);
 
   const refetchSync = syncQuery.refetch;
@@ -159,7 +195,11 @@ export function useWeatherSync(
       weather: weatherQuery.data,
       weatherLoaded: weatherQuery.isSuccess,
       starting: startPending,
-      startFailed: startMutation.isError,
+      startFailed,
+      startLimitMessage:
+        startFailed && startMutation.error instanceof ApiError && startMutation.error.status === 429
+          ? startMutation.error.message || RATE_LIMIT_FALLBACK
+          : null,
       onRetryFetch: retryFetch,
     }),
     [
@@ -169,7 +209,8 @@ export function useWeatherSync(
       weatherQuery.data,
       weatherQuery.isSuccess,
       startPending,
-      startMutation.isError,
+      startFailed,
+      startMutation.error,
       retryFetch,
     ],
   );

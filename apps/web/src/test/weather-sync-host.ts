@@ -6,6 +6,7 @@ import { InspectorPanel } from "../components/editor/InspectorPanel";
 import {
   type ActivityWeatherOut,
   createDefaultRenderSpecV2,
+  createDefaultStatisticsPanelConfig,
   type StageWeatherOut,
   type StatisticMetric,
   usesWeatherMetric,
@@ -75,18 +76,24 @@ export const READY_WEATHER = weatherOf("ready");
 
 interface HostProps {
   metrics: StatisticMetric[];
+  secondMetrics?: StatisticMetric[];
   stagesKey: string;
   section: "hud" | "camera";
 }
 
-function Host({ metrics: initialMetrics, stagesKey, section }: HostProps) {
+function Host({ metrics: initialMetrics, secondMetrics, stagesKey, section }: HostProps) {
   const [metrics, setMetrics] = useState<StatisticMetric[]>(initialMetrics);
   const base = createDefaultRenderSpecV2();
   const spec = {
     ...base,
-    statistics_panels: base.statistics_panels.map((panel, index) =>
-      index === 0 ? { ...panel, metrics } : panel,
-    ),
+    statistics_panels: [
+      ...base.statistics_panels.map((panel, index) =>
+        index === 0 ? { ...panel, metrics } : panel,
+      ),
+      ...(secondMetrics
+        ? [{ ...createDefaultStatisticsPanelConfig(), position: "bottom" as const, metrics: secondMetrics }]
+        : []),
+    ],
   };
   const { viewState } = useWeatherSync("proj-1", true, {
     weatherSelected: usesWeatherMetric(spec.statistics_panels),
@@ -112,11 +119,16 @@ function Host({ metrics: initialMetrics, stagesKey, section }: HostProps) {
 
 interface RenderOptions {
   metrics?: StatisticMetric[];
+  secondMetrics?: StatisticMetric[];
   strict?: boolean;
 }
 
 /** Renders the HUD tab with the editor page's weather hook, as EditorPage wires them. */
-export function renderHud({ metrics = ["speed"], strict = false }: RenderOptions = {}) {
+export function renderHud({
+  metrics = ["speed"],
+  secondMetrics,
+  strict = false,
+}: RenderOptions = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -124,7 +136,7 @@ export function renderHud({ metrics = ["speed"], strict = false }: RenderOptions
     const host = createElement(
       QueryClientProvider,
       { client },
-      createElement(Host, { metrics, stagesKey: "v1", section: "hud", ...props }),
+      createElement(Host, { metrics, secondMetrics, stagesKey: "v1", section: "hud", ...props }),
     );
     return strict ? createElement(StrictMode, null, host) : host;
   };

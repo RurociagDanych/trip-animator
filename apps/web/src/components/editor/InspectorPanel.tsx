@@ -60,6 +60,7 @@ const NO_WEATHER_SYNC: WeatherSyncViewState = {
   weatherLoaded: false,
   starting: false,
   startFailed: false,
+  startLimitMessage: null,
   onRetryFetch: () => undefined,
 };
 
@@ -157,6 +158,7 @@ interface StatisticsPanelSectionProps {
   canRemove: boolean;
   weatherStages: readonly { id: string; name: string }[];
   weatherSync: WeatherSyncViewState;
+  showWeatherStatus: boolean;
   onUpdate: (patch: Partial<StatisticsPanelConfig>) => void;
   onRemove: () => void;
 }
@@ -168,12 +170,12 @@ function StatisticsPanelSection({
   canRemove,
   weatherStages,
   weatherSync,
+  showWeatherStatus,
   onUpdate,
   onRemove,
 }: StatisticsPanelSectionProps) {
   const weatherUnavailable =
     weatherSync.syncState !== undefined && !weatherSync.syncState.weather_available;
-  const showWeatherStatus = weatherUnavailable || panelUsesWeatherMetric(hud);
 
   function toggleMetric(metric: StatisticMetric) {
     const exists = hud.metrics.includes(metric);
@@ -428,6 +430,11 @@ export function InspectorPanel({
   markedTrailsAvailability = "not-configured",
 }: InspectorPanelProps) {
   const effectiveDays = Math.max(1, dayCount ?? stageCount);
+  const firstWeatherPanel = spec.statistics_panels.findIndex(panelUsesWeatherMetric);
+  const weatherUnavailable =
+    weatherSync.syncState !== undefined && !weatherSync.syncState.weather_available;
+  const weatherStatusPanelIndex =
+    firstWeatherPanel >= 0 ? firstWeatherPanel : weatherUnavailable ? 0 : -1;
 
   function handleSelectDirectorPreset(preset: DirectorPreset) {
     if (onApplyDirectorPreset) {
@@ -1480,6 +1487,7 @@ export function InspectorPanel({
                 canRemove={spec.statistics_panels.length > 1}
                 weatherStages={weatherStages}
                 weatherSync={weatherSync}
+                showWeatherStatus={index === weatherStatusPanelIndex}
                 onUpdate={(patch) => onUpdateHud(index, patch)}
                 onRemove={() => handleRemovePanel(index)}
               />

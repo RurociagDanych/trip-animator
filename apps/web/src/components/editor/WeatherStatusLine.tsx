@@ -26,9 +26,13 @@ function weatherStageList(weather: ActivityWeatherOut | undefined): StageWeather
   return Array.isArray(weather?.stages) ? weather.stages : [];
 }
 
-function failureText(sync: WeatherSyncOut | null, startFailed: boolean): string | null {
+function failureText(
+  sync: WeatherSyncOut | null,
+  startFailed: boolean,
+  startLimitMessage: string | null,
+): string | null {
   if (startFailed) {
-    return "Weather could not be fetched";
+    return startLimitMessage ?? "Weather could not be fetched";
   }
   if (sync?.status !== "failed") {
     return null;
@@ -57,9 +61,14 @@ export function WeatherStatusLine({ view, stages }: WeatherStatusLineProps) {
 
   const sync = syncState?.sync ?? null;
   const fetching = isWeatherSyncActive(sync) || view.starting;
-  const failure = fetching ? null : failureText(sync, view.startFailed);
+  const failure = fetching ? null : failureText(sync, view.startFailed, view.startLimitMessage);
   const hasSamples = weatherStageList(weather).some((stage) => stage.samples.length > 0);
-  const fetched = !fetching && !failure && (sync?.status === "succeeded" || hasSamples);
+  const needSyncCount = weatherStageList(weather).filter(
+    (stage) => stage.state === "needs_sync",
+  ).length;
+  const stillMissing = !fetching && !failure && sync?.status === "succeeded" && needSyncCount > 0;
+  const fetched =
+    !fetching && !failure && needSyncCount === 0 && (sync?.status === "succeeded" || hasSamples);
 
   const stageNames = new Map(stages.map((stage) => [stage.id, stage.name]));
   const skipReasons = new Map<string, WeatherSkipReason | null>();
@@ -110,6 +119,19 @@ export function WeatherStatusLine({ view, stages }: WeatherStatusLineProps) {
         <div className="flex items-center justify-between gap-2">
           <p role="alert" className="text-amber-accent">
             {failure}
+          </p>
+          <button type="button" onClick={view.onRetryFetch} className={RETRY_CLASS}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+
+      {stillMissing ? (
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-amber-accent">
+            {needSyncCount === 1
+              ? "1 stage still needs weather"
+              : `${needSyncCount} stages still need weather`}
           </p>
           <button type="button" onClick={view.onRetryFetch} className={RETRY_CLASS}>
             Retry
