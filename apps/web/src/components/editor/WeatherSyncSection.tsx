@@ -35,7 +35,7 @@ export interface WeatherSyncViewState {
 export interface WeatherSyncSectionProps extends WeatherSyncViewState {
   projectId: string;
   stages: readonly { id: string; name: string }[];
-  panels: readonly Pick<StatisticsPanelConfig, "metrics">[];
+  panels: readonly Pick<StatisticsPanelConfig, "enabled" | "metrics">[];
 }
 
 function weatherStageList(weather: ActivityWeatherOut | undefined): StageWeatherOut[] {

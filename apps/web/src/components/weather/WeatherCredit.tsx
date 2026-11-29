@@ -1,4 +1,4 @@
-export const VISUAL_CROSSING_URL = "https://www.visualcrossing.com/";
+const VISUAL_CROSSING_URL = "https://www.visualcrossing.com/";
 
 /** Weather provider credit required wherever weather is shown (Visual Crossing terms). */
 export function WeatherCredit({ className = "text-ink-muted" }: { className?: string }) {

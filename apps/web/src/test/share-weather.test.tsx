@@ -15,9 +15,9 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 const START_MS = Date.parse("2001-06-14T08:00:00Z");
 
-function mockShare(options: { metrics: string[]; weatherStatus?: number }) {
+function mockShare(options: { metrics: string[]; enabled?: boolean; weatherStatus?: number }) {
   const spec = createDefaultRenderSpecV2();
-  spec.statistics_panels[0]!.enabled = true;
+  spec.statistics_panels[0]!.enabled = options.enabled ?? true;
   spec.statistics_panels[0]!.metrics = options.metrics as never;
   const requested: string[] = [];
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -168,12 +168,25 @@ describe("ShareViewPage Activity Weather", () => {
     expect(screen.queryByRole("link", { name: "Visual Crossing" })).toBeNull();
   });
 
-  it("still plays the film with placeholders when the weather request fails", async () => {
-    mockShare({ metrics: ["weather-temperature"], weatherStatus: 500 });
+  it("neither requests weather nor shows the credit when the weather panel is disabled", async () => {
+    const requested = mockShare({ metrics: ["weather-temperature"], enabled: false });
 
     renderShare();
 
     expect(await screen.findByText("Shared Weather Trip")).toBeInTheDocument();
+    expect(requested.some((url) => url.includes("/weather"))).toBe(false);
+    expect(screen.queryByRole("link", { name: "Visual Crossing" })).toBeNull();
+  });
+
+  it("still plays the film with placeholders when the weather request fails", async () => {
+    const requested = mockShare({ metrics: ["weather-temperature"], weatherStatus: 500 });
+
+    renderShare();
+
+    expect(await screen.findByText("Shared Weather Trip")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(requested.some((url) => url.endsWith("/api/v1/share/wx-slug/weather"))).toBe(true),
+    );
     await waitFor(() => expect(screen.getByTestId("statistics-hud")).toHaveTextContent("--°C"));
     expect(screen.getByRole("link", { name: "Visual Crossing" })).toBeInTheDocument();
   });
