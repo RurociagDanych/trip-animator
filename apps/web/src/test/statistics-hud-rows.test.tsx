@@ -116,6 +116,52 @@ describe("landscape parity with the single-row solver", () => {
   }
 });
 
+const LARGE_TEXT_LANDSCAPE: Record<
+  string,
+  { rect: { x: number; y: number; width: number; height: number }; scale: number }
+> = {
+  "1280x720-5-top-48-1": { rect: { x: 122, y: 12, width: 1036, height: 100 }, scale: 1 },
+  "1280x720-5-top-48-1.5": { rect: { x: 138, y: 12, width: 1004, height: 276 }, scale: 1.5 },
+  "1280x720-5-top-72-1.5": { rect: { x: 14, y: 12, width: 1252, height: 348 }, scale: 1.36 },
+  "1280x720-8-top-48-1": { rect: { x: 214, y: 12, width: 852, height: 184 }, scale: 1 },
+  "1280x720-8-top-48-1.5": { rect: { x: 12, y: 12, width: 1256, height: 272 }, scale: 1.47 },
+  "1280x720-8-top-72-1.5": { rect: { x: 12, y: 12, width: 1256, height: 272 }, scale: 1.06 },
+  "1280x720-5-bottom-48-1": { rect: { x: 122, y: 608, width: 1036, height: 100 }, scale: 1 },
+  "1280x720-5-bottom-48-1.5": { rect: { x: 138, y: 432, width: 1004, height: 276 }, scale: 1.5 },
+  "1280x720-5-bottom-72-1.5": { rect: { x: 14, y: 360, width: 1252, height: 348 }, scale: 1.36 },
+  "1280x720-8-bottom-48-1": { rect: { x: 214, y: 524, width: 852, height: 184 }, scale: 1 },
+  "1280x720-8-bottom-48-1.5": { rect: { x: 12, y: 436, width: 1256, height: 272 }, scale: 1.47 },
+  "1280x720-8-bottom-72-1.5": { rect: { x: 12, y: 436, width: 1256, height: 272 }, scale: 1.06 },
+  "1920x1080-5-top-48-1": { rect: { x: 442, y: 12, width: 1036, height: 100 }, scale: 1 },
+  "1920x1080-5-top-48-1.5": { rect: { x: 182, y: 12, width: 1556, height: 152 }, scale: 1.5 },
+  "1920x1080-5-top-72-1.5": { rect: { x: 270, y: 12, width: 1380, height: 384 }, scale: 1.5 },
+  "1920x1080-8-top-48-1": { rect: { x: 168, y: 12, width: 1584, height: 100 }, scale: 1 },
+  "1920x1080-8-top-48-1.5": { rect: { x: 320, y: 12, width: 1280, height: 276 }, scale: 1.5 },
+  "1920x1080-8-top-72-1.5": { rect: { x: 72, y: 12, width: 1776, height: 384 }, scale: 1.5 },
+  "1920x1080-5-bottom-48-1": { rect: { x: 442, y: 968, width: 1036, height: 100 }, scale: 1 },
+  "1920x1080-5-bottom-48-1.5": { rect: { x: 182, y: 916, width: 1556, height: 152 }, scale: 1.5 },
+  "1920x1080-5-bottom-72-1.5": { rect: { x: 270, y: 684, width: 1380, height: 384 }, scale: 1.5 },
+  "1920x1080-8-bottom-48-1": { rect: { x: 168, y: 968, width: 1584, height: 100 }, scale: 1 },
+  "1920x1080-8-bottom-48-1.5": { rect: { x: 320, y: 792, width: 1280, height: 276 }, scale: 1.5 },
+  "1920x1080-8-bottom-72-1.5": { rect: { x: 72, y: 684, width: 1776, height: 384 }, scale: 1.5 },
+};
+
+describe("landscape panels at large text size and scale", () => {
+  for (const [key, expected] of Object.entries(LARGE_TEXT_LANDSCAPE)) {
+    it(`pins ${key} to the two-row layout`, () => {
+      const [size, count, position, textSize, scale] = key.split("-") as [string, string, PanelPosition, string, string];
+      const [w, h] = size.split("x").map(Number) as [number, number];
+      const config = panel(count === "8" ? EIGHT : createDefaultStatisticsPanelConfig().metrics, {
+        position,
+        text_size: Number(textSize),
+        scale: Number(scale),
+      });
+      const { hud } = solveFor(config, w, h);
+      expect({ rect: hud.rect, scale: hud.scale }).toEqual(expected);
+    });
+  }
+});
+
 describe("two-row horizontal statistics panel", () => {
   it("reports one row when the metrics fit in one row", () => {
     const size = estimateStatisticsHudSize(panel(EIGHT), true, 1920, 1080);
