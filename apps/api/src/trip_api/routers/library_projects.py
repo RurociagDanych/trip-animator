@@ -288,6 +288,10 @@ def _standalone_original(store: StoreDep, activity: VaultActivity) -> Stage | No
         elevation_loss_m=summary.elevation_loss_m,
         moving_seconds=summary.moving_seconds,
         elapsed_seconds=summary.elapsed_seconds,
+        min_lat=summary.min_lat,
+        max_lat=summary.max_lat,
+        min_lon=summary.min_lon,
+        max_lon=summary.max_lon,
         has_timestamps=parsed.has_timestamps,
         warnings_json=[],
     )

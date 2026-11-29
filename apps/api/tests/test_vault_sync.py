@@ -166,7 +166,7 @@ def test_alembic_vault_sqlite_upgrade_downgrade_roundtrip(
         } <= set(insp.get_table_names())
         with engine.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0016_weather_cache_and_sync_jobs"
+            assert ver == "0017_backfill_stage_bboxes"
     finally:
         engine.dispose()
 
