@@ -2,7 +2,7 @@
 
 > Purpose: Record how Activity Weather is retrieved, cached and licensed.
 > Audience: contributors, reviewers
-> Last reviewed: 2026-11-28
+> Last reviewed: 2026-11-29
 
 Sections:
 
@@ -16,14 +16,18 @@ Sections:
 Trip films should show the weather the user actually had (temperature, conditions, wind,
 precipitation) in a Statistics Panel. Weather depends on the place and hour of every
 stage, so there is no global history to mirror: data is always fetched for a route.
+Selecting a weather metric is the user's request for weather, so no separate fetch button is
+needed.
 Server renders run in a browser that may only reach map tiles, so weather must be part of
 the render input, never fetched during a render. Trip Animator charges for Server Renders,
 which makes it commercial use under weather provider terms.
 
 ## Decision
 
-- Activity Weather is fetched on demand by a Weather Sync that the user starts for one
-  trip. The sync runs as a queued job and reports progress per stage. There is no
+- Activity Weather is fetched on demand by a Weather Sync for one trip. The editor starts it
+  automatically when an enabled Statistics Panel uses a weather metric and a stage has no
+  weather yet, and does not start it again after a failure until the user retries or the
+  stages change. The sync runs as a queued job and reports progress per stage. There is no
   library-wide backfill and no scheduled daily sync.
 - The route is sampled at every full hour (marker position at that hour). Values between
   samples are interpolated; the condition icon switches stepwise.

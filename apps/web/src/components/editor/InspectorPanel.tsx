@@ -34,13 +34,16 @@ import {
   ALL_STATISTIC_METRICS,
   MAX_STATISTICS_PANELS,
   createDefaultStatisticsPanelConfig,
+  isWeatherStatisticMetric,
+  panelUsesWeatherMetric,
 } from "../../lib/api/types";
 import { generateDirectorKeyframes } from "../../lib/geo/director";
 import { type MarkedTrailsAvailability, toggleMarkedTrailType } from "../../lib/geo/marked-trails";
+import type { WeatherSyncViewState } from "../../lib/query/useWeatherSync";
 import type { InspectorSection } from "../../lib/state/editor-store";
 import { ExportPanel } from "./ExportPanel";
 import type { LocalExportSource } from "./LocalExportControls";
-import { WeatherSyncSection, type WeatherSyncViewState } from "./WeatherSyncSection";
+import { WeatherStatusLine } from "./WeatherStatusLine";
 
 const MARKED_TRAIL_TOGGLES: readonly { type: MarkedTrailType; label: string }[] = [
   { type: "hiking", label: "Hiking Marked Trails" },
@@ -55,6 +58,9 @@ const NO_WEATHER_SYNC: WeatherSyncViewState = {
   onRetrySync: () => undefined,
   weather: undefined,
   weatherLoaded: false,
+  starting: false,
+  startFailed: false,
+  onRetryFetch: () => undefined,
 };
 
 const INSPECTOR_TABS: readonly { id: InspectorSection; label: string }[] = [
@@ -149,6 +155,8 @@ interface StatisticsPanelSectionProps {
   hud: StatisticsPanelConfig;
   takenPositions: PanelPosition[];
   canRemove: boolean;
+  weatherStages: readonly { id: string; name: string }[];
+  weatherSync: WeatherSyncViewState;
   onUpdate: (patch: Partial<StatisticsPanelConfig>) => void;
   onRemove: () => void;
 }
@@ -158,9 +166,15 @@ function StatisticsPanelSection({
   hud,
   takenPositions,
   canRemove,
+  weatherStages,
+  weatherSync,
   onUpdate,
   onRemove,
 }: StatisticsPanelSectionProps) {
+  const weatherUnavailable =
+    weatherSync.syncState !== undefined && !weatherSync.syncState.weather_available;
+  const showWeatherStatus = weatherUnavailable || panelUsesWeatherMetric(hud);
+
   function toggleMetric(metric: StatisticMetric) {
     const exists = hud.metrics.includes(metric);
     const next = exists ? hud.metrics.filter((m) => m !== metric) : [...hud.metrics, metric];
@@ -335,6 +349,9 @@ function StatisticsPanelSection({
         <span className="block font-medium text-ink-muted">
           Metrics (toggle &amp; reorder)
         </span>
+        {showWeatherStatus ? (
+          <WeatherStatusLine view={weatherSync} stages={weatherStages} />
+        ) : null}
         <ul className="space-y-1">
           {orderedMetrics.map((metric) => {
             const enabled = hud.metrics.includes(metric);
@@ -348,6 +365,7 @@ function StatisticsPanelSection({
                   <input
                     type="checkbox"
                     checked={enabled}
+                    disabled={weatherUnavailable && !enabled && isWeatherStatisticMetric(metric)}
                     onChange={() => toggleMetric(metric)}
                     className="accent-sky-accent"
                   />
@@ -1460,6 +1478,8 @@ export function InspectorPanel({
                   .filter((_, other) => other !== index)
                   .map((other) => other.position)}
                 canRemove={spec.statistics_panels.length > 1}
+                weatherStages={weatherStages}
+                weatherSync={weatherSync}
                 onUpdate={(patch) => onUpdateHud(index, patch)}
                 onRemove={() => handleRemovePanel(index)}
               />
@@ -1473,12 +1493,6 @@ export function InspectorPanel({
                 Add statistics panel
               </button>
             ) : null}
-            <WeatherSyncSection
-              projectId={projectId}
-              stages={weatherStages}
-              panels={spec.statistics_panels}
-              {...weatherSync}
-            />
           </div>
         ) : null}
 
