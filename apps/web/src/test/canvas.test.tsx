@@ -1049,4 +1049,94 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     expect(screen.getByTestId("climb-leader-climb-early")).toBeInTheDocument();
     expect(parseFloat(screen.getByTestId("climb-callout-climb-early").style.opacity)).toBeCloseTo(1, 2);
   });
+  describe("editor preview matches the export", () => {
+    const FRAMES = ["1920x1080", "1080x1920", "1080x1080", "720x1280"] as const;
+    const EIGHT_METRICS = [
+      "trip-day",
+      "distance-travelled",
+      "distance-remaining",
+      "speed",
+      "elevation",
+      "elapsed-time",
+      "grade",
+      "hr",
+    ] as const;
+
+    function frameSpec(resolution: (typeof FRAMES)[number], count: number) {
+      const spec = createDefaultRenderSpecV2();
+      spec.camera_mode = "fit-track";
+      spec.resolution = resolution;
+      spec.statistics_panels = [
+        {
+          ...createDefaultStatisticsPanelConfig(),
+          position: "bottom",
+          metrics: EIGHT_METRICS.slice(0, count) as unknown as typeof spec.statistics_panels[0]["metrics"],
+        },
+      ];
+      return spec;
+    }
+
+    function renderFrame(spec: ReturnType<typeof frameSpec>, mode: "interactive" | "deterministic") {
+      const [w, h] = spec.resolution.split("x").map(Number) as [number, number];
+      return render(
+        <TripStageCanvas
+          stages={[makeStage()]}
+          spec={spec}
+          progressRatio={0.5}
+          durationS={20}
+          travelDurationS={20}
+          renderMode={mode}
+          exactSize={mode === "deterministic" ? { width: w, height: h } : undefined}
+        />,
+      );
+    }
+
+    function overlayScale(): number {
+      const layer = screen.queryByTestId("stage-overlay-layer");
+      if (!layer) return 1;
+      return parseFloat(/scale\(([^)]+)\)/.exec(layer.style.transform)?.[1] ?? "NaN");
+    }
+
+    function valueFontPercentOfWidth(frameWidth: number): number {
+      const hud = screen.getByTestId("statistics-hud");
+      const hudScale = parseFloat(/scale\(([^)]+)\)/.exec(hud.style.transform)?.[1] ?? "NaN");
+      const value = hud.querySelector("[data-metric] span:last-child") as HTMLElement;
+      return ((parseFloat(value.style.fontSize) * hudScale * overlayScale()) / frameWidth) * 100;
+    }
+
+    it("lays the preview HUD out at the export resolution and scales the overlay layer", () => {
+      const spec = frameSpec("1080x1920", 5);
+      const exported = renderFrame(spec, "deterministic");
+      const exportHud = screen.getByTestId("statistics-hud");
+      const expected = {
+        left: exportHud.style.left,
+        top: exportHud.style.top,
+        transform: exportHud.style.transform,
+      };
+      exported.unmount();
+
+      renderFrame(spec, "interactive");
+      const layer = screen.getByTestId("stage-overlay-layer");
+      expect(layer.style.width).toBe("1080px");
+      expect(layer.style.height).toBe("1920px");
+      expect(overlayScale()).toBeCloseTo(960 / 1080, 4);
+      const hud = screen.getByTestId("statistics-hud");
+      expect({ left: hud.style.left, top: hud.style.top, transform: hud.style.transform }).toEqual(expected);
+    });
+
+    for (const resolution of FRAMES) {
+      for (const count of [5, 8]) {
+        it(`keeps the panel value font within 5 percent of the export for ${resolution} with ${count} metrics`, () => {
+          const [w] = resolution.split("x").map(Number) as [number, number];
+          const spec = frameSpec(resolution, count);
+          const exported = renderFrame(spec, "deterministic");
+          const exportPct = valueFontPercentOfWidth(w);
+          exported.unmount();
+          renderFrame(spec, "interactive");
+          const previewPct = valueFontPercentOfWidth(960);
+          expect(Math.abs(previewPct - exportPct) / exportPct).toBeLessThan(0.05);
+        });
+      }
+    }
+  });
 });

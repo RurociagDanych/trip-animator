@@ -278,6 +278,17 @@ export function hudFrameScaleFactor(frameW: number, frameH: number): number {
   return frameH >= frameW ? NARROW_FRAME_HUD_SCALE : 1;
 }
 
+/** Padding in displayed px for a layout solved in frame px that is shown at `scale`. */
+export function scaleViewportPadding(padding: ViewportPadding, scale: number): ViewportPadding {
+  if (scale === 1) return padding;
+  return {
+    top: padding.top * scale,
+    bottom: padding.bottom * scale,
+    left: padding.left * scale,
+    right: padding.right * scale,
+  };
+}
+
 /** Splits metrics over two rows, the first row taking the extra one when the count is odd. */
 export function splitMetricsIntoTwoRows<T>(metrics: readonly T[]): [T[], T[]] {
   const firstRowCount = Math.ceil(metrics.length / 2);
