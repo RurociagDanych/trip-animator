@@ -176,7 +176,7 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - Enqueueing a Server Render whose spec uses weather is rejected with 409 while the
   project's Weather Sync is queued or running, because the film would freeze the hours
   delivered so far. The quote stays allowed. The export panel shows the message.
-- The pinned weather is capped at 5000 hourly samples in total (about 200 KB of JSON). An
+- The pinned weather is capped at 5000 hourly samples in total (about 1.2 MB of JSON). An
   enqueue above the cap is rejected with 422 and a message.
 - The render manifest carries the resolved weather, the Render Bundle includes it for the
   remote Render Backend, and the render page feeds it to the timeline in the same shape the

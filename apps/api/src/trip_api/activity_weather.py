@@ -15,7 +15,8 @@ from trip_api.deps import ensure_utc
 from trip_api.schemas import ActivityWeatherOut, StageWeatherOut, WeatherSampleOut
 from trip_api.weather_sync import ACTIVE_STATUSES, load_stage_weather
 
-# About 200 KB of JSON, far above a multi-week trip of hourly samples.
+# About 1.2 MB of JSON (about 240 bytes per sample), far above a multi-week trip of hourly
+# samples.
 MAX_PINNED_WEATHER_SAMPLES = 5000
 WEATHER_STILL_FETCHING = "Weather is still being fetched; try again when the Weather Sync finishes"
 

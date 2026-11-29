@@ -328,6 +328,10 @@ def create_render_job(
     if spec_uses_weather_metric(spec):
         reject_enqueue_during_weather_sync(db, project.id)
     weather_pin = resolve_weather_pin(db, project.id, stages, spec, enforce_cap=True)
+    if weather_pin is not None:
+        # A sync queued while the weather was read could leave partial hours in the pin;
+        # each query sees fresh data under READ COMMITTED, so checking again narrows the window.
+        reject_enqueue_during_weather_sync(db, project.id)
     content_hash = _compute_content_hash(
         spec, stages, photos, pin, configured_base(settings), weather_pin
     )

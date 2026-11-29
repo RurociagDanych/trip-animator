@@ -36,6 +36,8 @@ from trip_api.services import (
     stream_video_response,
 )
 
+_SHARE_NOT_FOUND = "Shared trip not found"
+
 router = APIRouter(prefix="/api/v1/share/{slug}", tags=["share"])
 
 
@@ -52,7 +54,7 @@ def _rate_limit_share(request: Request, db: Session, settings: Settings) -> None
 def _get_shared_project(db: Session, slug: str) -> Project:
     clean_slug = slug.strip()
     if not clean_slug or len(clean_slug) > 64:
-        raise HTTPException(status_code=404, detail="Shared trip not found")
+        raise HTTPException(status_code=404, detail=_SHARE_NOT_FOUND)
     project = db.scalar(
         select(Project).where(
             Project.share_slug == clean_slug,
@@ -60,7 +62,7 @@ def _get_shared_project(db: Session, slug: str) -> Project:
         )
     )
     if project is None:
-        raise HTTPException(status_code=404, detail="Shared trip not found")
+        raise HTTPException(status_code=404, detail=_SHARE_NOT_FOUND)
     return project
 
 
@@ -203,7 +205,7 @@ def get_public_shared_weather(
     _rate_limit_share(request, db, settings)
     project = _get_shared_project(db, slug)
     if not _shows_weather(project):
-        raise HTTPException(status_code=404, detail="Shared trip not found")
+        raise HTTPException(status_code=404, detail=_SHARE_NOT_FOUND)
     return build_activity_weather(db, project.id, get_project_stages(db, project.id))
 
 

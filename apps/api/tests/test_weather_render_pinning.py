@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from sqlalchemy import update
+from sqlalchemy import select, update
 from test_postgres_concurrency import (  # noqa: F401  # registers isolated PostgreSQL fixtures
     pg_app_factory,
     pg_temp_db_url,
@@ -470,3 +470,24 @@ def test_manifest_weather_models_cover_every_field_of_the_api_schema() -> None:
         api_states = api_model.model_json_schema()["properties"].get("state")
         manifest_states = manifest_model.model_json_schema()["properties"].get("state")
         assert api_states == manifest_states
+
+
+def test_sync_started_while_the_weather_is_read_rejects_the_enqueue(
+    api_harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.activity_weather as activity_weather
+
+    world, _ = _synced_world(api_harness)
+    real = activity_weather.load_stage_weather
+
+    def load_while_a_sync_starts(*args: Any, **kwargs: Any) -> Any:
+        world.queue_sync()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(activity_weather, "load_stage_weather", load_while_a_sync_starts)
+
+    response = _post_render(world, _WEATHER_SPEC, "wx-race-0000001")
+
+    assert response.status_code == 409
+    with api_harness.session_factory() as db:
+        assert db.scalars(select(RenderJob)).all() == []
