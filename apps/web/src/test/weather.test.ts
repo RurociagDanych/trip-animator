@@ -128,11 +128,25 @@ describe("evaluateActivityWeather", () => {
 
   it("returns null outside the sampled range and without samples", () => {
     expect(evaluateActivityWeather(weather, "s-1", START_MS - 1)).toBeNull();
-    expect(evaluateActivityWeather(weather, "s-1", START_MS + 2 * HOUR_MS + 1)).toBeNull();
+    expect(evaluateActivityWeather(weather, "s-1", START_MS + 3 * HOUR_MS + 1)).toBeNull();
     expect(evaluateActivityWeather(weather, "other", START_MS)).toBeNull();
     expect(evaluateActivityWeather(weatherFor("s-1", []), "s-1", START_MS)).toBeNull();
     expect(evaluateActivityWeather(null, "s-1", START_MS)).toBeNull();
     expect(evaluateActivityWeather(weather, "s-1", null)).toBeNull();
+  });
+
+  it("keeps the last sample's values for up to an hour after its hour", () => {
+    const afterLast = evaluateActivityWeather(weather, "s-1", START_MS + 2 * HOUR_MS + HOUR_MS / 2);
+    expect(afterLast?.temperatureC).toBe(18);
+    expect(afterLast?.icon).toBe("cloudy");
+    expect(evaluateActivityWeather(weather, "s-1", START_MS + 3 * HOUR_MS)?.temperatureC).toBe(18);
+    expect(evaluateActivityWeather(weather, "s-1", START_MS + 3 * HOUR_MS + 1)).toBeNull();
+  });
+
+  it("does not hold the last sample's values after a gap before it", () => {
+    const gap = weatherFor("s-1", [sample(0), sample(3)]);
+    expect(evaluateActivityWeather(gap, "s-1", START_MS + 3 * HOUR_MS + HOUR_MS / 2)?.temperatureC).toBe(10);
+    expect(evaluateActivityWeather(gap, "s-1", START_MS + 2 * HOUR_MS)).toBeNull();
   });
 
   it("does not interpolate across a missing hour", () => {
