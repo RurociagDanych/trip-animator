@@ -137,10 +137,14 @@ comes from Visual Crossing and is credited next to the weather metrics.
   Silver telemetry, honouring trims: every full UTC hour from the hour at or before the
   first point to the hour at or after the last point. The sample position is the point
   closest in time to that hour, clamped to the first or last point at the ends.
-- Each sample maps to a cache key: latitude and longitude rounded to 0.05 degrees and the
-  UTC hour. Keys already in the cache are not fetched again.
-- The sync calls the provider once per missing key and stores each result as soon as it
-  arrives, so a failed or interrupted sync keeps its progress.
+- Each sample maps to a cache key: latitude and longitude rounded to 0.25 degrees (about
+  28 km) and the UTC hour. Keys already in the cache are not fetched again.
+- The sync calls the provider once per missing cell and UTC day, with the cell coordinates,
+  and stores all 24 hours of that day as soon as the answer arrives, so a failed or
+  interrupted sync keeps its progress. A second stage in the same cell and day, in this or
+  another sync, needs no new call. One day fetch is the unit of work for the time budget.
+- The cell size is part of the stage plan fingerprint, so a change of the cell size marks
+  every stored plan as `needs_sync`.
 - A provider quota or rate-limit error ends the sync as failed with the code
   `quota_exhausted`; other provider errors end it with `provider_error`. Cached results
   stay.
@@ -149,7 +153,8 @@ comes from Visual Crossing and is credited next to the weather metrics.
 
 ### Weather cache
 
-- One table holds the cache: rounded latitude, rounded longitude and UTC hour as the key,
+- One table holds the cache: latitude and longitude of the 0.25 degree cell and UTC hour
+  as the key,
   then temperature in degrees Celsius, wind speed in km/h, wind direction in degrees,
   precipitation in mm, the provider condition and icon, the provider name and the fetch
   time. The table has no user or project columns.
@@ -157,11 +162,12 @@ comes from Visual Crossing and is credited next to the weather metrics.
 
 ### Weather provider
 
-- A provider interface takes a point and a UTC hour and returns one weather record or
-  raises a quota error or a provider error.
-- The Visual Crossing adapter calls the Timeline API for that exact datetime with
-  `include=current`, `timezone=Z` and `unitGroup=metric`, which bills one record per
-  request, and reads `currentConditions`.
+- A provider interface takes a point and a UTC day and returns the hourly weather records
+  of that day, keyed by UTC hour, or raises a quota error or a provider error.
+- The Visual Crossing adapter calls the Timeline API for that date with `include=hours`,
+  `timezone=Z` and `unitGroup=metric`, and reads the hours of the first day, using
+  `datetimeEpoch` as the UTC hour. A request bills 24 records, one per hour of the day,
+  even when the trip needs only some of them.
 - The key is read from `VISUAL_CROSSING_API_KEY` on the server and added to
   `.env.example` with an empty value. Without a key the weather metric checkboxes are
   disabled with an explanation.
@@ -265,6 +271,8 @@ comes from Visual Crossing and is credited next to the weather metrics.
 ## Further Notes
 
 - Visual Crossing terms require the credit next to weather data on plans below Corporate.
-- One hourly sample costs one record. A nine-day ride trip produces about 100 samples, so
-  the free plan's 1,000 records per day cover about ten such trips per day, fewer than
-  that for first syncs and more when the cache already holds the hours.
+- One cell and UTC day costs 24 records. A three-day hiking trip crosses about 5 to 6 cell
+  and day pairs, so a first sync costs about 130 to 150 records. The free plan's daily
+  record limit covers only a few such first syncs per day, so a paid Metered plan is
+  advised for production. The shared cache makes repeated syncs and trips over the same
+  cells and days free.

@@ -27,11 +27,13 @@ which makes it commercial use under weather provider terms.
   library-wide backfill and no scheduled daily sync.
 - The route is sampled at every full hour (marker position at that hour). Values between
   samples are interpolated; the condition icon switches stepwise.
-- Results are cached globally, keyed by location cell and UTC hour, with no user data in
-  the cache. Any trip or stage that passes the same cell and hour reuses the entry.
+- Results are cached globally, keyed by location cell (0.25 degrees) and UTC hour, with no
+  user data in the cache. Any trip or stage that passes the same cell and hour reuses the
+  entry.
 - Weather is served through one provider interface. The provider is the Visual Crossing
-  Timeline API: commercial use is allowed on all plans, one request returns one hour at an
-  exact point for one billed record, and it returns a condition icon directly.
+  Timeline API: commercial use is allowed on all plans, one request returns the hourly
+  timeline of one UTC day at a point, and it returns a condition icon directly. The request
+  bills 24 records, one per hour of the day.
 - Attribution ("Weather Data Provided by Visual Crossing", with a link) is shown in the
   editor and on the share page, and a small caption sits next to the weather metrics in the
   film, as the provider's terms require on plans below Corporate.
@@ -41,6 +43,15 @@ Selecting a weather metric is the request for weather, so the editor starts the 
 automatically when an enabled Statistics Panel uses a weather metric and a stage has no
 weather yet. It does not start again after a failure until the user retries or the stages
 change.
+
+Revised 2026-11-29: the provider fetches the hourly timeline of one location cell and one
+UTC day per request, and the cell is 0.25 degrees instead of 0.05. The earlier request for
+one hour (`include=current`) returned values for historical dates from another station
+set, 5 to 8 degrees Celsius too low at midday, and it is no longer used. A day request
+bills 24 records per cell and day, even when the trip needs a few hours of it, so the
+larger cell keeps the number of cell-days of a trip small, and all 24 hours are cached at
+once. The stored plans of all stages are re-planned once because the cell size is part of
+the plan fingerprint.
 
 ## Considered options
 
@@ -59,5 +70,5 @@ change.
 
 - The render manifest carries the resolved hourly weather samples for its stages.
 - Stages without timestamps or GPS show no weather metrics; the editor shows a warning.
-- Visual Crossing bills per record above a free daily quota, so production needs a paid
-  plan; the shared cache keeps repeated syncs free.
+- Visual Crossing bills per record above a free daily quota, 24 records per cell and UTC
+  day, so production needs a paid plan; the shared cache keeps repeated syncs free.
