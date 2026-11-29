@@ -22,7 +22,8 @@ CELL_DEGREES = 0.25
 _CELLS_PER_DEGREE = 4
 _HOUR = timedelta(hours=1)
 
-# A stage longer than this is almost always bad timestamps, and every hour costs a billed record.
+# A stage longer than this is almost always bad timestamps, and every cell-day costs 24
+# billed records.
 MAX_HOURS_PER_STAGE = 24 * 14
 
 SkipReason = Literal["no_data", "too_long", "unreadable"]
@@ -59,12 +60,13 @@ def weather_cell(lat: float, lon: float) -> tuple[float, float]:
 
     Computed as an integer cell index divided by 4 so equal cells always give
     bit-identical floats, which the cache uses as primary key parts. Exact halves round
-    to the even index (Python `round`), symmetrically around zero.
+    to the even index (Python `round`), symmetrically around zero. Longitude 180 and
+    -180 are one place and both map to -180.
     """
-    return (
-        round(lat * _CELLS_PER_DEGREE) / _CELLS_PER_DEGREE,
-        round(lon * _CELLS_PER_DEGREE) / _CELLS_PER_DEGREE,
-    )
+    lon_index = round(lon * _CELLS_PER_DEGREE)
+    if lon_index == 180 * _CELLS_PER_DEGREE:
+        lon_index = -lon_index
+    return (round(lat * _CELLS_PER_DEGREE) / _CELLS_PER_DEGREE, lon_index / _CELLS_PER_DEGREE)
 
 
 def _floor_hour(ts: datetime) -> datetime:
@@ -74,8 +76,10 @@ def _floor_hour(ts: datetime) -> datetime:
 def sample_hours(points: Sequence[TrackSample]) -> list[HourSample]:
     """Sample a stage at every full UTC hour from the hour at or before its first point.
 
-    The last sample is the hour at or after the last point. The position of an hour is
-    the point closest in time, which clamps to the first or last point at the ends.
+    The last sample is the hour at or after the last point, except that it is dropped
+    when it is the only sample of its UTC day: a whole extra cell-day would be billed for
+    one interpolation endpoint, and the previous hour covers the end. The position of an
+    hour is the point closest in time, which clamps to the first or last point at the ends.
     Raises ValueError when the stage spans more than MAX_HOURS_PER_STAGE hours.
     """
     if not points:
@@ -103,6 +107,8 @@ def sample_hours(points: Sequence[TrackSample]) -> list[HourSample]:
             nearest = before if target - epochs[idx - 1] <= epochs[idx] - target else after
         lat_cell, lon_cell = weather_cell(nearest.lat, nearest.lon)
         samples.append(HourSample(hour=hour, lat_cell=lat_cell, lon_cell=lon_cell))
+    if len(samples) > 1 and samples[-1].hour.date() != samples[-2].hour.date():
+        samples.pop()
     return samples
 
 
@@ -117,7 +123,8 @@ def stage_fingerprint(stage: Stage) -> str:
         # Fixed slot: any change to this formula marks every stored plan stale, so shared
         # playback and new renders lose weather until each owner syncs again.
         "True",
-        # A new cell size moves every sample to another cache key, so stored plans must re-plan.
+        # A new cell size moves most samples to other cache keys, so stored plans must re-plan;
+        # rows at coinciding keys are reused.
         f"cell={CELL_DEGREES!r}",
     ]
     return hashlib.sha256("\x1f".join(parts).encode()).hexdigest()

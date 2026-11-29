@@ -35,7 +35,7 @@ _httpx_logger = logging.getLogger("httpx")
 if not any(isinstance(f, _RedactKeyFilter) for f in _httpx_logger.filters):
     _httpx_logger.addFilter(_RedactKeyFilter())
 
-VISUAL_CROSSING_NAME = "visualcrossing"
+WEATHER_METHOD_TAG = "visualcrossing-hourly-v1"
 _TIMELINE_URL = (
     "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline"
 )
@@ -92,13 +92,13 @@ def _text(value: object) -> str | None:
 class VisualCrossingProvider:
     """Visual Crossing Timeline API adapter; one request bills 24 records (one UTC day).
 
-    The hourly timeline is used because `include=current` answers historical dates
-    from another station set, several degrees colder at midday. Visual Crossing
+    The hourly timeline is used because `include=current` returned midday values 5 to
+    8 degrees Celsius below the hourly timeline for historical dates. Visual Crossing
     answers every exhausted limit (rate, concurrency, daily and monthly records)
     with HTTP 429, so only that status is a quota error.
     """
 
-    name = VISUAL_CROSSING_NAME
+    name = WEATHER_METHOD_TAG
 
     def __init__(self, api_key: str, *, client: httpx.Client | None = None) -> None:
         self._api_key = api_key
@@ -153,7 +153,10 @@ class VisualCrossingProvider:
             epoch = item.get("datetimeEpoch") if isinstance(item, dict) else None
             if isinstance(epoch, bool) or not isinstance(epoch, int | float):
                 continue
-            hour = datetime.fromtimestamp(epoch, UTC).replace(minute=0, second=0, microsecond=0)
+            try:
+                hour = datetime.fromtimestamp(epoch, UTC).replace(minute=0, second=0, microsecond=0)
+            except (ValueError, OverflowError, OSError):
+                continue
             if hour.date() != day:
                 continue
             records[hour] = WeatherRecord(

@@ -136,15 +136,23 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - For each stage with timestamps and GPS, the sync derives sample hours from the stage's
   Silver telemetry, honouring trims: every full UTC hour from the hour at or before the
   first point to the hour at or after the last point. The sample position is the point
-  closest in time to that hour, clamped to the first or last point at the ends.
+  closest in time to that hour, clamped to the first or last point at the ends. The
+  final hour is dropped when it is the only sample of its UTC day, so one interpolation
+  endpoint never bills a whole extra cell-day.
 - Each sample maps to a cache key: latitude and longitude rounded to 0.25 degrees (about
-  28 km) and the UTC hour. Keys already in the cache are not fetched again.
+  28 km north-south, less east-west) and the UTC hour. Longitude 180 and -180 share one
+  key. Only rows written under the current method tag count as cached.
 - The sync calls the provider once per missing cell and UTC day, with the cell coordinates,
-  and stores all 24 hours of that day as soon as the answer arrives, so a failed or
-  interrupted sync keeps its progress. A second stage in the same cell and day, in this or
+  and stores the hours of that day that the cache lacks and that have ended as soon as
+  the answer arrives, so a failed or interrupted sync keeps its progress. An hour the
+  provider left out gets an empty row, so the day is complete and is not billed again;
+  hours that have not ended are not stored, and a later sync fetches the day again.
+  Rows are inserted with a conflict-ignoring insert, so two workers fetching one day do
+  not fail each other. A second stage in the same cell and day, in this or
   another sync, needs no new call. One day fetch is the unit of work for the time budget.
 - The cell size is part of the stage plan fingerprint, so a change of the cell size marks
-  every stored plan as `needs_sync`.
+  every stored plan as `needs_sync`. Cache rows carry a method tag in the provider
+  column; rows with another tag are ignored and replaced when their day is fetched.
 - A provider quota or rate-limit error ends the sync as failed with the code
   `quota_exhausted`; other provider errors end it with `provider_error`. Cached results
   stay.
@@ -156,8 +164,9 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - One table holds the cache: latitude and longitude of the 0.25 degree cell and UTC hour
   as the key,
   then temperature in degrees Celsius, wind speed in km/h, wind direction in degrees,
-  precipitation in mm, the provider condition and icon, the provider name and the fetch
-  time. The table has no user or project columns.
+  precipitation in mm, the provider condition and icon, the method tag (in the provider
+  column) and the fetch time. An empty row (all values null) marks an ended hour that the
+  provider did not return. The table has no user or project columns.
 - Values are stored in metric units; conversion happens only for display.
 
 ### Weather provider
@@ -272,7 +281,7 @@ comes from Visual Crossing and is credited next to the weather metrics.
 
 - Visual Crossing terms require the credit next to weather data on plans below Corporate.
 - One cell and UTC day costs 24 records. A three-day hiking trip crosses about 5 to 6 cell
-  and day pairs, so a first sync costs about 130 to 150 records. The free plan's daily
+  and day pairs, so a first sync costs 120 to 144 records. The free plan's daily
   record limit covers only a few such first syncs per day, so a paid Metered plan is
   advised for production. The shared cache makes repeated syncs and trips over the same
   cells and days free.

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select
 from trip_api.db import WeatherCache, WeatherSyncJob
-from trip_api.weather_provider import WeatherRecord
+from trip_api.weather_provider import WEATHER_METHOD_TAG, WeatherRecord
 from trip_api.weather_sync import process_pending_weather_syncs
 
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ def make_gpx(
 
 @dataclass
 class FakeProvider:
-    name: str = "fake"
+    name: str = WEATHER_METHOD_TAG
     errors: dict[int, Exception] = field(default_factory=dict)
     on_call: Callable[[int], None] | None = None
     calls: list[tuple[float, float, date]] = field(default_factory=list)

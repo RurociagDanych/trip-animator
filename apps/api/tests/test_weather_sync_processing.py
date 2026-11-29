@@ -1,20 +1,29 @@
 from __future__ import annotations
 
+import json
 import threading
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
+import httpx
 import pytest
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import delete, func, insert, select, text
 from test_postgres_concurrency import (  # noqa: F401  # registers isolated PostgreSQL fixtures
     pg_app_factory,
     pg_temp_db_url,
 )
 from trip_api.cli import run_ingest_worker_loop
 from trip_api.db import Stage, WeatherCache, WeatherStagePlan, WeatherStageSample, WeatherSyncJob
-from trip_api.weather_plan import stage_fingerprint
-from trip_api.weather_provider import WeatherProviderError, WeatherQuotaError
+from trip_api.weather_plan import HourSample, stage_fingerprint
+from trip_api.weather_provider import (
+    WEATHER_METHOD_TAG,
+    VisualCrossingProvider,
+    WeatherProviderError,
+    WeatherQuotaError,
+    WeatherRecord,
+)
+from trip_api.weather_sync import load_cached_weather, load_stage_weather
 from weather_support import FakeClock, FakeProvider, World, cells_of, make_gpx
 
 if TYPE_CHECKING:
@@ -557,6 +566,11 @@ def test_stale_worker_stops_writing_after_its_job_was_reclaimed(
     job = world.job(job_id)
     assert (job.status, job.lease_expires_at) == ("queued", None)
     assert job.attempt_count == 1
+    with sync_harness.session_factory() as db:
+        stored = db.execute(select(WeatherCache.lat_cell, WeatherCache.provider)).all()
+    assert sorted({lat for lat, _ in stored}) == [47.0]
+    assert len(stored) == 24
+    assert {provider for _, provider in stored} == {WEATHER_METHOD_TAG}
 
 
 @pytest.mark.postgres
@@ -759,3 +773,354 @@ def test_replan_of_a_stage_whose_plan_vanished_does_not_leave_the_sync_running(
     job = world.job(job_id)
     assert job.status != "running"
     assert job.attempt_count <= 1
+
+
+_DAY = date(2026, 6, 19)
+_OLD_TAG = "visualcrossing"
+
+
+def _hour(hour: int, day: int = 19) -> datetime:
+    return datetime(2026, 6, day, hour, tzinfo=UTC)
+
+
+def _rows(harness: AppHarness) -> dict[tuple[float, float, datetime], WeatherCache]:
+    with harness.session_factory() as db:
+        return {
+            (r.lat_cell, r.lon_cell, r.hour_utc.replace(tzinfo=UTC)): r
+            for r in db.scalars(select(WeatherCache))
+        }
+
+
+def _seed(
+    harness: AppHarness, hours: range, *, provider: str, temperature_c: float, day: int = 19
+) -> None:
+    with harness.session_factory() as db:
+        db.execute(
+            insert(WeatherCache.__table__),
+            [
+                {
+                    "lat_cell": 47.0,
+                    "lon_cell": 8.0,
+                    "hour_utc": _hour(hour, day),
+                    "temperature_c": temperature_c,
+                    "provider": provider,
+                }
+                for hour in hours
+            ],
+        )
+        db.commit()
+
+
+class PartialProvider(FakeProvider):
+    def __init__(self, missing: set[int]) -> None:
+        super().__init__()
+        self.missing = missing
+
+    def fetch_day(self, lat: float, lon: float, day: date) -> dict[datetime, WeatherRecord]:
+        records = super().fetch_day(lat, lon, day)
+        for hour in self.missing:
+            records.pop(datetime(day.year, day.month, day.day, hour, tzinfo=UTC), None)
+        return records
+
+
+def test_hours_that_have_not_ended_are_not_stored(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+
+    world.run(FakeProvider(), now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC))
+
+    assert sorted(h.hour for _, _, h in _rows(sync_harness)) == list(range(10))
+
+
+def test_a_day_with_future_hours_is_fetched_again_for_the_remaining_hours(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    first = FakeProvider()
+    world.run(first, now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC))
+    before = _rows(sync_harness)
+    world.queue_sync()
+    second = FakeProvider()
+
+    world.run(second, now=datetime(2026, 6, 19, 12, 0, tzinfo=UTC))
+
+    assert len(first.calls) == len(second.calls) == 1
+    after = _rows(sync_harness)
+    assert sorted(h.hour for _, _, h in after) == list(range(12))
+    assert all(after[key].fetched_at == before[key].fetched_at for key in before)
+
+
+def test_a_finished_day_is_not_fetched_again(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(FakeProvider(), now=datetime(2026, 6, 20, 0, 0, tzinfo=UTC))
+    world.queue_sync()
+    again = FakeProvider()
+
+    world.run(again, now=datetime(2026, 6, 20, 6, 0, tzinfo=UTC))
+
+    assert again.calls == []
+    assert len(_rows(sync_harness)) == 24
+
+
+def test_a_sync_before_the_stage_hours_end_still_succeeds(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    job_id = world.queue_sync()
+
+    world.run(FakeProvider(), now=datetime(2026, 6, 19, 8, 30, tzinfo=UTC))
+
+    assert world.job(job_id).status == "succeeded"
+    assert sorted(h.hour for _, _, h in _rows(sync_harness)) == list(range(8))
+
+
+def test_hours_the_provider_left_out_are_stored_as_empty_rows(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+
+    world.run(PartialProvider({9}))
+
+    rows = _rows(sync_harness)
+    assert len(rows) == 24
+    gap = rows[(47.0, 8.0, _hour(9))]
+    assert gap.provider == WEATHER_METHOD_TAG
+    assert (gap.temperature_c, gap.wind_speed_kmh, gap.wind_direction_deg) == (None, None, None)
+    assert (gap.precipitation_mm, gap.condition, gap.icon) == (None, None, None)
+    assert rows[(47.0, 8.0, _hour(10))].temperature_c == 10.5
+
+
+def test_a_day_with_a_gap_is_not_billed_again_by_later_syncs(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(PartialProvider({9}))
+    world.queue_sync()
+    second = FakeProvider()
+
+    world.run(second)
+
+    assert second.calls == []
+
+
+def test_a_missing_future_hour_gets_no_empty_row(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+
+    world.run(PartialProvider({9, 11}), now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC))
+
+    rows = _rows(sync_harness)
+    assert sorted(h.hour for _, _, h in rows) == list(range(10))
+    assert rows[(47.0, 8.0, _hour(9))].temperature_c is None
+
+
+def test_rows_with_another_method_tag_are_not_read_as_cached(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    _seed(sync_harness, range(24), provider=_OLD_TAG, temperature_c=-99.0)
+    world.queue_sync()
+    provider = FakeProvider()
+
+    world.run(provider)
+
+    assert provider.calls == [(47.0, 8.0, _DAY)]
+
+
+def test_old_method_rows_of_a_fetched_day_are_replaced(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    _seed(sync_harness, range(8, 12), provider=_OLD_TAG, temperature_c=-99.0)
+    world.queue_sync()
+
+    world.run(FakeProvider())
+
+    rows = _rows(sync_harness)
+    assert len(rows) == 24
+    assert {r.provider for r in rows.values()} == {WEATHER_METHOD_TAG}
+    assert rows[(47.0, 8.0, _hour(9))].temperature_c == 9.5
+
+
+def test_old_method_rows_of_another_day_are_left_alone(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    _seed(sync_harness, range(0, 24), provider=_OLD_TAG, temperature_c=-99.0, day=18)
+    world.queue_sync()
+
+    world.run(FakeProvider())
+
+    rows = _rows(sync_harness)
+    assert len(rows) == 48
+    assert {r.provider for r in rows.values() if r.hour_utc.day == 18} == {_OLD_TAG}
+
+
+def test_the_cache_loader_ignores_rows_with_another_method_tag(sync_harness: AppHarness) -> None:
+    _seed(sync_harness, range(8, 10), provider=_OLD_TAG, temperature_c=1.0)
+    _seed(sync_harness, range(10, 12), provider=WEATHER_METHOD_TAG, temperature_c=2.0)
+    samples = [HourSample(_hour(h), 47.0, 8.0) for h in range(8, 12)]
+
+    with sync_harness.session_factory() as db:
+        found = load_cached_weather(db, samples)
+
+    assert sorted(key[2].hour for key in found) == [10, 11]
+
+
+def test_stage_weather_ignores_rows_with_another_method_tag(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(FakeProvider())
+    with sync_harness.session_factory() as db:
+        row = db.get(WeatherCache, (47.0, 8.0, _hour(9)))
+        assert row is not None
+        row.provider = _OLD_TAG
+        db.commit()
+
+    with sync_harness.session_factory() as db:
+        stage = db.get(Stage, stage_id)
+        assert stage is not None
+        (item,) = load_stage_weather(db, [stage])
+
+    assert [r.hour_utc.hour for r in item.rows] == [8, 10, 11]
+
+
+def test_hours_stored_by_another_sync_while_a_day_is_fetched_are_kept(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    job_id = world.queue_sync()
+
+    def another_sync_stores_some_hours(call_number: int) -> None:
+        _seed(sync_harness, range(5, 15), provider=WEATHER_METHOD_TAG, temperature_c=-7.0)
+
+    provider = FakeProvider(on_call=another_sync_stores_some_hours)
+
+    world.run(provider)
+
+    rows = _rows(sync_harness)
+    assert world.job(job_id).status == "succeeded"
+    assert len(rows) == 24
+    assert rows[(47.0, 8.0, _hour(9))].temperature_c == -7.0
+    assert rows[(47.0, 8.0, _hour(20))].temperature_c == 20.5
+
+
+def test_a_stage_ending_in_the_last_hour_of_a_day_does_not_fetch_the_next_day(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(datetime(2026, 6, 19, 21, 10, tzinfo=UTC), 3, dlat=0.01))
+    world.queue_sync()
+    provider = FakeProvider()
+
+    world.run(provider)
+
+    assert [day for _, _, day in provider.calls] == [_DAY]
+
+
+def test_a_stage_ending_early_on_the_next_day_fetches_both_days(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(datetime(2026, 6, 19, 22, 30, tzinfo=UTC), 3, dlat=0.01))
+    world.queue_sync()
+    provider = FakeProvider()
+
+    world.run(provider)
+
+    assert [day for _, _, day in provider.calls] == [_DAY, date(2026, 6, 20)]
+
+
+def _day_body(day: date, bad_epoch: str) -> str:
+    midnight = int(datetime(day.year, day.month, day.day, tzinfo=UTC).timestamp())
+    hours = [{"datetimeEpoch": midnight + h * 3600, "temp": float(h)} for h in range(24) if h != 9]
+    bad_item = f'{{"datetimeEpoch": {bad_epoch}, "temp": 1.0}}, '
+    return json.dumps({"days": [{"hours": hours}]}).replace(
+        '"hours": [', '"hours": [' + bad_item, 1
+    )
+
+
+def test_a_malformed_epoch_from_the_provider_does_not_leave_the_sync_running(
+    sync_harness: AppHarness,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        day = date.fromisoformat(request.url.path.rsplit("/", 1)[1])
+        return httpx.Response(200, text=_day_body(day, "NaN"))
+
+    provider: Any = VisualCrossingProvider(
+        "unit-test-key", client=httpx.Client(transport=httpx.MockTransport(handler))
+    )
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    job_id = world.queue_sync()
+
+    world.run(provider)
+
+    job = world.job(job_id)
+    assert (job.status, job.error_code) == ("succeeded", None)
+    rows = _rows(sync_harness)
+    assert len(rows) == 24
+    assert rows[(47.0, 8.0, _hour(9))].temperature_c is None
+    assert rows[(47.0, 8.0, _hour(10))].temperature_c == 10.0
+
+
+def test_the_worker_that_lost_its_job_keeps_the_day_it_had_fetched(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    job_id = world.queue_sync()
+
+    def another_worker_takes_the_claim(call_number: int) -> None:
+        with sync_harness.session_factory() as db:
+            job = db.get(WeatherSyncJob, job_id)
+            assert job is not None
+            job.claim_token = uuid.uuid4()
+            db.commit()
+
+    outcome = world.run(FakeProvider(on_call=another_worker_takes_the_claim))
+
+    assert outcome["lost"] == 1
+    rows = _rows(sync_harness)
+    assert sorted(h.hour for _, _, h in rows) == list(range(24))
+    assert {r.provider for r in rows.values()} == {WEATHER_METHOD_TAG}
+
+
+def test_the_lost_worker_stores_only_ended_hours_and_keeps_existing_rows(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    job_id = world.queue_sync()
+    _seed(sync_harness, range(0, 3), provider=WEATHER_METHOD_TAG, temperature_c=-7.0)
+
+    def another_worker_takes_the_claim(call_number: int) -> None:
+        with sync_harness.session_factory() as db:
+            job = db.get(WeatherSyncJob, job_id)
+            assert job is not None
+            job.claim_token = uuid.uuid4()
+            db.commit()
+
+    world.run(
+        FakeProvider(on_call=another_worker_takes_the_claim),
+        now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC),
+    )
+
+    rows = _rows(sync_harness)
+    assert sorted(h.hour for _, _, h in rows) == list(range(10))
+    assert rows[(47.0, 8.0, _hour(1))].temperature_c == -7.0
+    assert rows[(47.0, 8.0, _hour(3))].temperature_c == 3.5
+
+
+def test_an_hour_is_stored_once_its_end_equals_the_fetch_time(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+
+    world.run(FakeProvider(), now=_hour(10))
+
+    assert sorted(h.hour for _, _, h in _rows(sync_harness)) == list(range(10))
