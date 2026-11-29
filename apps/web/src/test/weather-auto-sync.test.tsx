@@ -227,6 +227,25 @@ describe("automatic Weather Sync", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(weatherApi.startSync).toHaveBeenCalledTimes(2));
   });
+
+  it("does not offer Retry for missing stages while the weather reloads after a sync", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.mocked(weatherApi.startSync).mockResolvedValue(makeSync({ status: "running" }));
+    vi.mocked(weatherApi.getSync).mockResolvedValue(syncState(null));
+    renderHud({ metrics: ["weather-wind"] });
+    await waitFor(() => expect(weatherApi.startSync).toHaveBeenCalledTimes(1));
+
+    vi.mocked(weatherApi.get).mockReturnValue(new Promise(() => undefined));
+    vi.mocked(weatherApi.getSync).mockResolvedValue(
+      syncState(makeSync({ status: "succeeded", stages_done: 3 })),
+    );
+    await advance(2100);
+    await advance(3000);
+
+    await waitFor(() => expect(weatherApi.get).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("3 stages still need weather")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
 });
 
 describe("weather status line", () => {

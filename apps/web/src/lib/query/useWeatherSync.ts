@@ -21,6 +21,8 @@ export interface WeatherSyncViewState {
   weather: ActivityWeatherOut | undefined;
   /** True once the Activity Weather request has succeeded. */
   weatherLoaded: boolean;
+  /** True while Activity Weather is being loaded or reloaded. */
+  weatherReloading: boolean;
   /** True while a request to start a Weather Sync is in flight. */
   starting: boolean;
   /** True when the last request to start a Weather Sync was rejected. */
@@ -50,8 +52,9 @@ export interface WeatherAutoStartOptions {
  * The editor starts at most one sync per `stagesKey` within one visit to the page: a failed,
  * rejected or partial sync is not retried automatically, and the same guard stops a double
  * effect under React strict mode. The guard is not kept across visits, so opening the editor
- * again can start one more sync. While a sync that was seen active is finishing, no start is
- * considered until the weather reload that follows has completed.
+ * again can start one more sync. When a sync finishes, whether it was seen active or loaded
+ * already finished, no start is considered until the weather reload that follows has
+ * completed.
  */
 export function useWeatherSync(
   projectId: string,
@@ -194,6 +197,7 @@ export function useWeatherSync(
       },
       weather: weatherQuery.data,
       weatherLoaded: weatherQuery.isSuccess,
+      weatherReloading: weatherQuery.isFetching,
       starting: startPending,
       startFailed,
       startLimitMessage:
@@ -208,6 +212,7 @@ export function useWeatherSync(
       refetchSync,
       weatherQuery.data,
       weatherQuery.isSuccess,
+      weatherQuery.isFetching,
       startPending,
       startFailed,
       startMutation.error,

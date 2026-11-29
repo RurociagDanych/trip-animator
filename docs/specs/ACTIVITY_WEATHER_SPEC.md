@@ -122,9 +122,10 @@ comes from Visual Crossing and is credited next to the weather metrics.
   request (including a rate limit) and a sync that ended with stages still lacking weather
   are not started again until the user clicks Retry in the status line or the stages
   change. A failed sync loaded when the editor opens counts as the attempt for the stages
-  as loaded. When the editor saw a sync active and it finishes, no start is considered
-  until the weather reload that follows has completed, so a sync that another visit or tab
-  started is not followed by a second one. The start logic and the polling live in an
+  as loaded. When a sync finishes, whether the editor saw it running or loaded it already
+  finished, no start is considered until the weather reload that follows has completed, so
+  the finished sync is judged on fresh weather; if it left stages without weather, this
+  visit can start one more. The start logic and the polling live in an
   editor page hook that takes no playback state, so they stay off the 60 Hz path.
 - A Weather Sync is a durable job for one project, stored in its own table with status
   (queued, running, succeeded, failed), per-stage progress (stages done and total), a

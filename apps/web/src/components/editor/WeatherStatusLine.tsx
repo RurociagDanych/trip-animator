@@ -66,7 +66,14 @@ export function WeatherStatusLine({ view, stages }: WeatherStatusLineProps) {
   const needSyncCount = weatherStageList(weather).filter(
     (stage) => stage.state === "needs_sync",
   ).length;
-  const stillMissing = !fetching && !failure && sync?.status === "succeeded" && needSyncCount > 0;
+  // A sync that just finished is followed by a weather reload; until it lands the loaded
+  // stages are the ones from before the sync, so they are not reported as missing.
+  const stillMissing =
+    !fetching &&
+    !failure &&
+    !view.weatherReloading &&
+    sync?.status === "succeeded" &&
+    needSyncCount > 0;
   const fetched =
     !fetching && !failure && needSyncCount === 0 && (sync?.status === "succeeded" || hasSamples);
 

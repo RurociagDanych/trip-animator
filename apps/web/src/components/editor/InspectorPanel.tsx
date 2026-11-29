@@ -58,6 +58,7 @@ const NO_WEATHER_SYNC: WeatherSyncViewState = {
   onRetrySync: () => undefined,
   weather: undefined,
   weatherLoaded: false,
+  weatherReloading: false,
   starting: false,
   startFailed: false,
   startLimitMessage: null,
