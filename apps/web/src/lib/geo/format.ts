@@ -123,6 +123,7 @@ function isFiniteNumber(value: number | null | undefined): value is number {
   return value !== null && value !== undefined && Number.isFinite(value);
 }
 
+/** Temperature as whole degrees in C or F; a missing value shows "--" with the unit. */
 export function formatTemperature(celsius: number | null | undefined, units: UnitsMode): string {
   const unit = units === "imperial" ? "°F" : "°C";
   if (!isFiniteNumber(celsius)) {
@@ -132,6 +133,7 @@ export function formatTemperature(celsius: number | null | undefined, units: Uni
   return `${Math.round(value)}${unit}`;
 }
 
+/** Wind speed with one decimal in km/h or mph; a missing value shows "--" with the unit. */
 export function formatWindSpeed(kmh: number | null | undefined, units: UnitsMode): string {
   if (!isFiniteNumber(kmh)) {
     return units === "imperial" ? "-- mph" : "-- km/h";
@@ -143,6 +145,7 @@ export function formatWindSpeed(kmh: number | null | undefined, units: UnitsMode
   return `${safe.toFixed(1)} km/h`;
 }
 
+/** Hourly precipitation in mm (one decimal) or inches (two); a missing value shows "--" with the unit. */
 export function formatPrecipitation(mm: number | null | undefined, units: UnitsMode): string {
   if (!isFiniteNumber(mm)) {
     return units === "imperial" ? "-- in" : "-- mm";

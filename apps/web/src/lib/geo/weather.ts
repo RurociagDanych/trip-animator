@@ -173,28 +173,38 @@ function kindFromIcon(icon: string): WeatherConditionKind {
   return "cloudy";
 }
 
-/** Maps a Visual Crossing icon string to the fixed icon set; unknown values become cloudy. */
-export function resolveWeatherCondition(
-  icon: string | null | undefined,
-  condition: string | null | undefined,
-): WeatherCondition {
+/**
+ * Maps a Visual Crossing icon string to the fixed icon set; unknown values become cloudy.
+ * The label comes from the closed set of kinds, never from the provider's free text, so
+ * its width is bounded.
+ */
+export function resolveWeatherCondition(icon: string | null | undefined): WeatherCondition {
   const normalized = (icon ?? "").trim().toLowerCase();
   const kind = kindFromIcon(normalized);
-  const provided = condition?.trim() ?? "";
   return {
     kind,
     night: kind !== "cloudy" && normalized.endsWith("-night"),
-    label: provided.length > 0 ? provided : KIND_LABELS[kind],
+    label: KIND_LABELS[kind],
   };
 }
 
-/** Wind direction is where the wind comes from; the arrow points where it blows. */
-export function weatherArrowRotationDeg(windDirectionDeg: number): number {
-  return (((windDirectionDeg + 180) % 360) + 360) % 360;
+/** Longest fixed condition label, used to size the weather metric in the layout estimator. */
+export const MAX_WEATHER_LABEL_CHARS = Math.max(
+  ...Object.values(KIND_LABELS).map((label) => label.length),
+);
+
+/**
+ * Screen rotation in degrees of the wind arrow. Wind direction is where the wind comes
+ * from and the arrow points where it blows; the map bearing is subtracted so the arrow
+ * stays true to the map when the camera rotates (0 keeps north up).
+ */
+export function weatherArrowRotationDeg(windDirectionDeg: number, mapBearingDeg = 0): number {
+  return (((windDirectionDeg + 180 - mapBearingDeg) % 360) + 360) % 360;
 }
 
 const COMPASS_POINTS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"] as const;
 
+/** Eight-point compass name ("N", "SW") of a wind direction in degrees, or null when unknown. */
 export function formatWindDirection(windDirectionDeg: number | null | undefined): string | null {
   if (windDirectionDeg === null || windDirectionDeg === undefined || !Number.isFinite(windDirectionDeg)) {
     return null;

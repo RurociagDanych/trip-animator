@@ -52,6 +52,8 @@ export interface TimelineStage {
   movingSeconds: number;
   elapsedSeconds: number;
   hasTimestamps: boolean;
+  /** True when point timestamps are recorded clock times, not a constant-speed estimate. */
+  realTimestamps?: boolean;
   points: TimelinePoint[];
   colorSegments?: ManifestColorSegment[];
 }
@@ -248,6 +250,7 @@ export function buildTimelineFromManifest(manifest: RenderManifest): TimelineSta
       movingSeconds: stage.moving_seconds,
       elapsedSeconds: stage.elapsed_seconds,
       hasTimestamps: hasPointElapsed,
+      realTimestamps: pts.some((pt) => pt.tsUtcMs !== null),
       points: pts,
       colorSegments: stage.color_segments,
     };
@@ -499,6 +502,7 @@ export function buildTimelineFromProject(
       movingSeconds: stage.moving_seconds,
       elapsedSeconds: stage.elapsed_seconds,
       hasTimestamps: stage.has_timestamps,
+      realTimestamps: realTimestamps !== null,
       points,
     };
   });
@@ -1510,7 +1514,7 @@ export function evaluateTimeline(
     hrBpm: activePoint.hrBpm ?? null,
     watts: activePoint.watts ?? null,
     vamMPerH,
-    weather: activeStage
+    weather: activeStage?.realTimestamps
       ? evaluateActivityWeather(options?.weather, activeStage.id, activePoint.tsUtcMs)
       : null,
     distanceTravelledM: activePoint.globalDistM,

@@ -7,6 +7,7 @@ import {
   type StatisticMetric,
   type StatisticsPanelConfig,
 } from "../lib/api/types";
+import { formatPrecipitation, formatTemperature, formatWindSpeed } from "../lib/geo/format";
 import {
   estimateStatisticsHudSize,
   solveStageLayout,
@@ -14,7 +15,7 @@ import {
 } from "../lib/geo/layout";
 import type { EvaluatedTimelineState, TimelinePoint, TimelineStage } from "../lib/geo/timeline";
 import { evaluateTimeline } from "../lib/geo/timeline";
-import type { EvaluatedWeather } from "../lib/geo/weather";
+import { type EvaluatedWeather, MAX_WEATHER_LABEL_CHARS } from "../lib/geo/weather";
 
 const WEATHER_METRICS: StatisticMetric[] = [
   "weather-temperature",
@@ -66,7 +67,8 @@ describe("StatisticsHud weather metrics", () => {
     expect(screen.getByText("Wind")).toBeInTheDocument();
     expect(screen.getByText("Precipitation")).toBeInTheDocument();
     expect(screen.getByText("21°C")).toBeInTheDocument();
-    expect(screen.getByText("Rain, Overcast")).toBeInTheDocument();
+    expect(screen.getByText("Rain")).toBeInTheDocument();
+    expect(screen.queryByText("Rain, Overcast")).toBeNull();
     expect(screen.getByText("16.1 km/h")).toBeInTheDocument();
     expect(screen.getByText("2.5 mm")).toBeInTheDocument();
   });
@@ -84,6 +86,39 @@ describe("StatisticsHud weather metrics", () => {
     expect(icon).toHaveAttribute("data-condition", "rain");
     expect(icon).toHaveAttribute("data-night", "false");
     expect(screen.getByTestId("hud-wind-arrow").style.transform).toBe("rotate(90deg)");
+  });
+
+  it("shows the compass point next to the wind speed and labels the arrow as an image", () => {
+    render(<StatisticsHud config={panel(["weather-wind"])} units="metric" state={makeState(RAINY)} showActivityChip={false} />);
+    expect(screen.getByTestId("hud-wind-compass")).toHaveTextContent("W");
+    const arrow = screen.getByTestId("hud-wind-arrow");
+    expect(arrow).toHaveAttribute("role", "img");
+    expect(arrow).toHaveAttribute("aria-label", "Wind from W");
+  });
+
+  it("keeps the wind arrow true to the map when the camera is rotated", () => {
+    render(
+      <StatisticsHud
+        config={panel(["weather-wind"])}
+        units="metric"
+        state={makeState(RAINY)}
+        showActivityChip={false}
+        mapBearingDeg={90}
+      />,
+    );
+    expect(screen.getByTestId("hud-wind-arrow").style.transform).toBe("rotate(0deg)");
+  });
+
+  it("omits the compass text and arrow when the direction is missing", () => {
+    render(
+      <StatisticsHud
+        config={panel(["weather-wind"])}
+        units="metric"
+        state={makeState({ ...RAINY, windDirectionDeg: null })}
+        showActivityChip={false}
+      />,
+    );
+    expect(screen.queryByTestId("hud-wind-compass")).toBeNull();
   });
 
   it("uses the night variant of an icon", () => {
@@ -127,6 +162,20 @@ describe("StatisticsHud weather metrics", () => {
   it("draws the caption even when the weather value is missing", () => {
     render(<StatisticsHud config={panel(["weather-wind"])} units="metric" state={makeState(null)} />);
     expect(screen.getByTestId("hud-weather-caption")).toBeInTheDocument();
+  });
+
+  it("keeps the caption at least 10 px on screen when the panel is scaled down", () => {
+    const { rerender } = render(
+      <StatisticsHud config={panel(["weather-temperature"], { scale: 0.5 })} units="metric" state={makeState(RAINY)} />,
+    );
+    expect(screen.getByTestId("hud-weather-caption").style.fontSize).toBe("20px");
+    rerender(<StatisticsHud config={panel(["weather-temperature"], { scale: 2 })} units="metric" state={makeState(RAINY)} />);
+    expect(screen.getByTestId("hud-weather-caption").style.fontSize).toBe("10px");
+  });
+
+  it("widens the minimum panel width below scale 1 so the caption still fits", () => {
+    render(<StatisticsHud config={panel(["weather-temperature"], { scale: 0.5 })} units="metric" state={makeState(RAINY)} />);
+    expect(screen.getByTestId("statistics-hud").style.minWidth).toBe("336px");
   });
 
   it("draws no caption without weather metrics", () => {
@@ -215,5 +264,159 @@ describe("layout with the weather caption", () => {
     expect(bottomWeather.fitPadding.bottom).toBeGreaterThan(bottomPlain.fitPadding.bottom);
     const rect = bottomWeather.huds[0]!.rect;
     expect(rect.y + rect.height).toBeLessThanOrEqual(1080);
+  });
+});
+
+describe("weather metric widths in the estimator", () => {
+  const MONO_ADVANCE_EM = 0.6;
+  const GAP_PX = 6;
+  const TEXT_SIZES = [12, 24, 48, 72];
+
+  function valueFontSize(textSize: number): number {
+    return Math.round(textSize * 0.78);
+  }
+
+  function longestChars(values: string[]): number {
+    return Math.max(...values.map((value) => value.length));
+  }
+
+  const TEMPERATURE_CHARS = longestChars([
+    formatTemperature(-40, "metric"),
+    formatTemperature(60, "imperial"),
+    formatTemperature(-40, "imperial"),
+  ]);
+  const PRECIPITATION_CHARS = longestChars([
+    formatPrecipitation(99.9, "metric"),
+    formatPrecipitation(99.9, "imperial"),
+  ]);
+  const WIND_SPEED_CHARS = longestChars([
+    formatWindSpeed(199.9, "metric"),
+    formatWindSpeed(199.9, "imperial"),
+  ]);
+
+  function requiredValueWidth(metric: StatisticMetric, fs: number): number {
+    const advance = fs * MONO_ADVANCE_EM;
+    switch (metric) {
+      case "weather-conditions":
+        return MAX_WEATHER_LABEL_CHARS * advance + GAP_PX + fs;
+      case "weather-wind":
+        return (WIND_SPEED_CHARS + 2) * advance + 2 * GAP_PX + fs;
+      case "weather-temperature":
+        return TEMPERATURE_CHARS * advance;
+      default:
+        return PRECIPITATION_CHARS * advance;
+    }
+  }
+
+  it.each(WEATHER_METRICS)("keeps a rail panel wide enough for the longest %s value", (metric) => {
+    for (const textSize of TEXT_SIZES) {
+      const size = estimateStatisticsHudSize(
+        panel([metric], { position: "right", text_size: textSize, scale: 1 }),
+        false,
+        false,
+        4000,
+        null,
+        4000,
+      );
+      expect(size.width).toBeGreaterThanOrEqual(
+        Math.ceil(requiredValueWidth(metric, valueFontSize(textSize))) + 28,
+      );
+    }
+  });
+
+  it.each(WEATHER_METRICS)("keeps a top panel wide enough for the longest %s value", (metric) => {
+    for (const textSize of TEXT_SIZES) {
+      const size = estimateStatisticsHudSize(
+        panel([metric], { position: "top", text_size: textSize, scale: 1 }),
+        false,
+        false,
+        4000,
+        null,
+        4000,
+      );
+      expect(size.width).toBeGreaterThanOrEqual(
+        Math.ceil(requiredValueWidth(metric, valueFontSize(textSize))) + 32,
+      );
+    }
+  });
+
+  it("sums the width of every weather metric in a horizontal panel", () => {
+    const fs = valueFontSize(24);
+    const size = estimateStatisticsHudSize(
+      panel(WEATHER_METRICS, { position: "top", text_size: 24, scale: 1 }),
+      false,
+      false,
+      4000,
+      null,
+      4000,
+    );
+    const required = WEATHER_METRICS.reduce((sum, metric) => sum + requiredValueWidth(metric, fs), 0);
+    expect(size.width).toBeGreaterThanOrEqual(Math.ceil(required) + 32 + 3 * 20);
+  });
+
+  it("places a right rail with weather inside the viewport using the estimate alone", () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "fit-track";
+    spec.statistics_panels = [panel(WEATHER_METRICS, { position: "right", text_size: 24, scale: 1 })];
+    const stage: TimelineStage = {
+      id: "stage-rail",
+      name: "Rail Stage",
+      dayIndex: 1,
+      stageOrder: 0,
+      activityType: "cycling",
+      color: "#38bdf8",
+      transition: "none",
+      distanceM: 15_000,
+      elevationGainM: 200,
+      movingSeconds: 1500,
+      elapsedSeconds: 1500,
+      hasTimestamps: true,
+      points: [
+        {
+          lat: 0.2173,
+          lon: 0.4512,
+          lonUnwrapped: 0.4512,
+          elevM: 1200,
+          cumDistM: 0,
+          globalDistM: 0,
+          speedMps: 6,
+          gradePct: 1,
+          elapsedS: 0,
+          globalElapsedS: 0,
+          tsUtcMs: 1_750_000_000_000,
+          segmentIdx: 0,
+        },
+        {
+          lat: 0.3552,
+          lon: 0.7113,
+          lonUnwrapped: 0.7113,
+          elevM: 1200,
+          cumDistM: 15_000,
+          globalDistM: 15_000,
+          speedMps: 6,
+          gradePct: 1,
+          elapsedS: 1500,
+          globalElapsedS: 1500,
+          tsUtcMs: 1_750_001_500_000,
+          segmentIdx: 0,
+        },
+      ],
+    };
+    const layout = solveStageLayout({
+      stages: [stage],
+      spec,
+      evaluated: evaluateTimeline([stage], spec, 0.5),
+      viewportW: 1920,
+      viewportH: 1080,
+      compact: false,
+      isPreview: false,
+      hasActivePhoto: false,
+    });
+    const rect = layout.huds[0]!.rect;
+    const required = Math.max(
+      ...WEATHER_METRICS.map((metric) => requiredValueWidth(metric, valueFontSize(24))),
+    );
+    expect(rect.width).toBeGreaterThanOrEqual(Math.ceil(required) + 28);
+    expect(rect.x + rect.width).toBeLessThanOrEqual(1920);
   });
 });

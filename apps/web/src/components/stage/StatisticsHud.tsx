@@ -16,7 +16,7 @@ import {
   type StatisticMetric,
   type StatisticsPanelConfig,
   type UnitsMode,
-  usesWeatherMetric,
+  panelUsesWeatherMetric,
 } from "../../lib/api/types";
 import {
   formatDateInTimeZone,
@@ -38,8 +38,9 @@ import {
   type HudSlotId,
   type MeasuredHudSize,
   type Rect,
-  WEATHER_CAPTION_HEIGHT_PX,
-  WEATHER_CAPTION_MIN_WIDTH_PX,
+  weatherCaptionFontPx,
+  weatherCaptionMinWidthUnscaledPx,
+  weatherCaptionUnit,
 } from "../../lib/geo/layout";
 import type { EvaluatedTimelineState } from "../../lib/geo/timeline";
 import {
@@ -63,6 +64,8 @@ export interface StatisticsHudProps {
   compact?: boolean;
   showActivityChip?: boolean;
   layoutPlacement?: StatisticsHudLayoutPlacement | null;
+  /** Map bearing in degrees; the wind arrow is rotated against it. Defaults to north up. */
+  mapBearingDeg?: number;
   onMeasuredUnscaledSize?: (size: MeasuredHudSize) => void;
 }
 
@@ -100,6 +103,7 @@ function renderWeatherValue(
   state: EvaluatedTimelineState,
   units: UnitsMode,
   iconSize: number,
+  mapBearingDeg: number,
 ): ReactNode {
   const weather = state.weather ?? null;
   switch (metric) {
@@ -111,7 +115,7 @@ function renderWeatherValue(
       if (!weather) {
         return "--";
       }
-      const condition = resolveWeatherCondition(weather.icon, weather.condition);
+      const condition = resolveWeatherCondition(weather.icon);
       const Icon = WEATHER_ICONS[condition.kind][condition.night ? "night" : "day"];
       return (
         <span className="inline-flex items-center gap-1.5">
@@ -134,13 +138,19 @@ function renderWeatherValue(
         <span className="inline-flex items-center gap-1.5">
           <span>{formatWindSpeed(weather?.windSpeedKmh, units)}</span>
           {direction !== null && compass !== null ? (
-            <ArrowUp
-              data-testid="hud-wind-arrow"
-              width={iconSize}
-              height={iconSize}
-              style={{ transform: `rotate(${weatherArrowRotationDeg(direction)}deg)` }}
-              aria-label={`Wind from ${compass}`}
-            />
+            <>
+              <span data-testid="hud-wind-compass">{compass}</span>
+              <ArrowUp
+                data-testid="hud-wind-arrow"
+                role="img"
+                width={iconSize}
+                height={iconSize}
+                style={{
+                  transform: `rotate(${weatherArrowRotationDeg(direction, mapBearingDeg)}deg)`,
+                }}
+                aria-label={`Wind from ${compass}`}
+              />
+            </>
           ) : null}
         </span>
       );
@@ -156,6 +166,7 @@ function formatMetricValue(
   units: UnitsMode,
   timeZone: string,
   iconSize: number,
+  mapBearingDeg: number,
 ): ReactNode {
   switch (metric) {
     case "date":
@@ -192,7 +203,7 @@ function formatMetricValue(
     case "weather-conditions":
     case "weather-wind":
     case "weather-precipitation":
-      return renderWeatherValue(metric, state, units, iconSize);
+      return renderWeatherValue(metric, state, units, iconSize, mapBearingDeg);
   }
 }
 
@@ -203,6 +214,7 @@ export function StatisticsHud({
   compact = false,
   showActivityChip = true,
   layoutPlacement = null,
+  mapBearingDeg = 0,
   onMeasuredUnscaledSize,
 }: StatisticsHudProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -253,11 +265,12 @@ export function StatisticsHud({
       : config.scale;
   const valueFontSize = Math.round(config.text_size * (compact ? 0.62 : 0.78));
   const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
-  const showWeatherCaption = usesWeatherMetric([config]);
+  const showWeatherCaption = panelUsesWeatherMetric(config);
+  const captionUnit = weatherCaptionUnit(baseScale);
   const activeActivity = state.activeStage ? getActivityIconMeta(state.activeStage.activityType) : null;
 
   const weatherStyle: React.CSSProperties = showWeatherCaption
-    ? { minWidth: `${WEATHER_CAPTION_MIN_WIDTH_PX}px` }
+    ? { minWidth: `${weatherCaptionMinWidthUnscaledPx(baseScale)}px` }
     : {};
   const placementStyle: React.CSSProperties = layoutPlacement
     ? {
@@ -341,7 +354,7 @@ export function StatisticsHud({
                 fontSize: `${valueFontSize}px`,
               }}
             >
-              {formatMetricValue(metric, state, units, config.time_zone, valueFontSize)}
+              {formatMetricValue(metric, state, units, config.time_zone, valueFontSize, mapBearingDeg)}
             </span>
           </div>
         ))}
@@ -349,8 +362,12 @@ export function StatisticsHud({
       {showWeatherCaption ? (
         <div
           data-testid="hud-weather-caption"
-          className="absolute left-0 top-full mt-0.5 inline-flex items-center whitespace-nowrap rounded bg-black/45 px-1.5 text-[10px] leading-none text-white/90"
-          style={{ height: `${WEATHER_CAPTION_HEIGHT_PX - 2}px` }}
+          className="absolute left-0 top-full inline-flex items-center whitespace-nowrap rounded bg-black/45 px-1.5 leading-none text-white/90"
+          style={{
+            marginTop: `${2 * captionUnit}px`,
+            height: `${16 * captionUnit}px`,
+            fontSize: `${weatherCaptionFontPx(baseScale)}px`,
+          }}
         >
           Weather data: Visual Crossing
         </div>

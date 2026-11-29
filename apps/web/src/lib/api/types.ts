@@ -120,12 +120,19 @@ export const WEATHER_STATISTIC_METRICS: readonly StatisticMetric[] = [
   "weather-precipitation",
 ];
 
+/** True for the four Activity Weather statistic metrics. */
 export function isWeatherStatisticMetric(metric: StatisticMetric): boolean {
   return WEATHER_STATISTIC_METRICS.includes(metric);
 }
 
+/** True when one statistics panel shows at least one weather metric. */
+export function panelUsesWeatherMetric(panel: Pick<StatisticsPanelConfig, "metrics">): boolean {
+  return panel.metrics.some(isWeatherStatisticMetric);
+}
+
+/** True when any of the panels shows at least one weather metric. */
 export function usesWeatherMetric(panels: readonly Pick<StatisticsPanelConfig, "metrics">[]): boolean {
-  return panels.some((panel) => panel.metrics.some(isWeatherStatisticMetric));
+  return panels.some(panelUsesWeatherMetric);
 }
 
 export const ALL_STATISTIC_METRICS: readonly StatisticMetric[] = [

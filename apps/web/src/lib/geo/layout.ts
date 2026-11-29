@@ -3,8 +3,9 @@ import {
   type PanelPosition,
   type PhotoCardStyle,
   type RenderSpecV2,
+  type StatisticMetric,
   type StatisticsPanelConfig,
-  usesWeatherMetric,
+  panelUsesWeatherMetric,
 } from "../api/types";
 import type {
   ClimbProgressMarker,
@@ -12,6 +13,7 @@ import type {
   EvaluatedTimelineState,
   TimelineStage,
 } from "./timeline";
+import { MAX_WEATHER_LABEL_CHARS } from "./weather";
 
 export interface Rect {
   x: number;
@@ -202,8 +204,67 @@ export interface MeasuredHudSize {
   orientation?: "horizontal" | "vertical";
 }
 
+/** Unscaled height reserved below a panel for the provider caption, at panel scale 1. */
 export const WEATHER_CAPTION_HEIGHT_PX = 18;
+/** Minimum unscaled width of a panel with a weather metric, so the provider caption fits. */
 export const WEATHER_CAPTION_MIN_WIDTH_PX = 168;
+const WEATHER_CAPTION_FONT_PX = 10;
+
+/** Caption scale divisor: below scale 1 the caption grows in panel units to stay readable. */
+function captionScaleDivisor(scale: number): number {
+  return Math.min(1, Math.max(0.01, scale));
+}
+
+/** Factor from on-screen px to unscaled panel px for the caption: 1 at scale 1 and above. */
+export function weatherCaptionUnit(scale: number): number {
+  return 1 / captionScaleDivisor(scale);
+}
+
+/** Caption font size in unscaled panel px; on screen it never drops below 10 px. */
+export function weatherCaptionFontPx(scale: number): number {
+  return WEATHER_CAPTION_FONT_PX / captionScaleDivisor(scale);
+}
+
+/** Caption box height in unscaled panel px, matching `weatherCaptionFontPx`. */
+export function weatherCaptionHeightUnscaledPx(scale: number): number {
+  return WEATHER_CAPTION_HEIGHT_PX / captionScaleDivisor(scale);
+}
+
+/** Minimum unscaled panel width for the caption, widened below scale 1 like the caption font. */
+export function weatherCaptionMinWidthUnscaledPx(scale: number): number {
+  return WEATHER_CAPTION_MIN_WIDTH_PX / captionScaleDivisor(scale);
+}
+
+const MONO_ADVANCE_EM = 0.6;
+const WEATHER_GAP_PX = 6;
+// Longest strings the formatters produce in either unit mode: "-40°C"/"140°F", "99.9 mm",
+// "199.9 km/h" plus the two-letter compass point.
+const WEATHER_TEMPERATURE_CHARS = 5;
+const WEATHER_PRECIPITATION_CHARS = 7;
+const WEATHER_WIND_SPEED_CHARS = 10;
+const WEATHER_COMPASS_CHARS = 2;
+
+/**
+ * Estimated unscaled value width of one weather metric: the longest value in either unit
+ * mode in the monospace value font, plus its icon or arrow. Null for other metrics.
+ */
+export function estimateWeatherMetricWidth(metric: StatisticMetric, valueFontSize: number): number | null {
+  const advance = valueFontSize * MONO_ADVANCE_EM;
+  switch (metric) {
+    case "weather-temperature":
+      return Math.ceil(WEATHER_TEMPERATURE_CHARS * advance);
+    case "weather-precipitation":
+      return Math.ceil(WEATHER_PRECIPITATION_CHARS * advance);
+    case "weather-conditions":
+      return Math.ceil(MAX_WEATHER_LABEL_CHARS * advance + WEATHER_GAP_PX + valueFontSize);
+    case "weather-wind":
+      return Math.ceil(
+        (WEATHER_WIND_SPEED_CHARS + WEATHER_COMPASS_CHARS) * advance + 2 * WEATHER_GAP_PX + valueFontSize,
+      );
+    default:
+      return null;
+  }
+}
 
 /**
  * Deterministic analytical footprint estimator for StatisticsHud,
@@ -231,15 +292,22 @@ export function estimateStatisticsHudSize(
   if (isHorizontal) {
     const metricWidth = Math.max(66, Math.round(valueFontSize * 4.4));
     const chipWidth = hasActivityChip ? 88 : 0;
+    const metricsW = config.metrics.reduce(
+      (sum, metric) => sum + Math.max(metricWidth, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
+      0,
+    );
     const rawContentW =
-      32 + chipWidth + (hasActivityChip ? 20 : 0) + config.metrics.length * metricWidth + Math.max(0, config.metrics.length - 1) * 20;
+      32 + chipWidth + (hasActivityChip ? 20 : 0) + metricsW + Math.max(0, config.metrics.length - 1) * 20;
     const maxUnscaledW = Math.max(220, (viewportW - EDGE_MARGIN * 2) / Math.max(0.4, baseScale));
     const rows = rawContentW > maxUnscaledW ? Math.ceil(rawContentW / maxUnscaledW) : 1;
     unscaledW = Math.min(rawContentW, maxUnscaledW);
     const rowH = Math.ceil(labelFontSize * 1.25) + Math.ceil(valueFontSize * 1.25) + 4;
     unscaledH = 22 + rows * rowH + Math.max(0, rows - 1) * 6;
   } else {
-    const metricWidth = Math.max(104, Math.round(valueFontSize * 4.6));
+    const metricWidth = config.metrics.reduce(
+      (widest, metric) => Math.max(widest, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
+      Math.max(104, Math.round(valueFontSize * 4.6)),
+    );
     unscaledW = Math.max(132, metricWidth + 28);
     const chipH = hasActivityChip ? 26 : 0;
     const rowH = Math.ceil(labelFontSize * 1.25) + Math.ceil(valueFontSize * 1.25);
@@ -256,15 +324,16 @@ export function estimateStatisticsHudSize(
     unscaledH = Math.max(unscaledH, measuredUnscaled.height);
   }
 
-  if (usesWeatherMetric([config])) {
-    unscaledW = Math.max(unscaledW, WEATHER_CAPTION_MIN_WIDTH_PX);
-    unscaledH += WEATHER_CAPTION_HEIGHT_PX;
+  const hasWeather = panelUsesWeatherMetric(config);
+  if (hasWeather) {
+    unscaledW = Math.max(unscaledW, weatherCaptionMinWidthUnscaledPx(baseScale));
   }
 
   const maxAllowedW = Math.max(160, viewportW - EDGE_MARGIN * 2);
   const maxAllowedH = Math.max(120, viewportH - EDGE_MARGIN * 2);
   const fitScaleW = maxAllowedW / Math.max(1, unscaledW);
-  const fitScaleH = maxAllowedH / Math.max(1, unscaledH);
+  const fitScaleH =
+    maxAllowedH / Math.max(1, unscaledH + (hasWeather ? weatherCaptionHeightUnscaledPx(baseScale) : 0));
   const effectiveScale = Math.max(
     0.35,
     Math.floor(Math.min(baseScale, fitScaleW, fitScaleH) * 100) / 100,
@@ -272,7 +341,14 @@ export function estimateStatisticsHudSize(
 
   return {
     width: Math.min(maxAllowedW, roundToStep(unscaledW * effectiveScale, 4)),
-    height: Math.min(maxAllowedH, roundToStep(unscaledH * effectiveScale, 4)),
+    height: Math.min(
+      maxAllowedH,
+      roundToStep(
+        unscaledH * effectiveScale +
+          (hasWeather ? weatherCaptionHeightUnscaledPx(effectiveScale) * effectiveScale : 0),
+        4,
+      ),
+    ),
     scale: effectiveScale,
   };
 }

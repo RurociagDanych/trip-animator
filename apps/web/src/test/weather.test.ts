@@ -41,7 +41,12 @@ function weatherFor(stageId: string, samples: WeatherSampleOut[]): ActivityWeath
   };
 }
 
-function makeStage(id = "s-1", hours = 4): TimelineStage {
+function makeStage(
+  id = "s-1",
+  hours = 4,
+  startMs = START_MS,
+  realTimestamps = true,
+): TimelineStage {
   const points: TimelinePoint[] = [];
   for (let i = 0; i <= hours * 4; i += 1) {
     const elapsedS = i * 900;
@@ -56,7 +61,7 @@ function makeStage(id = "s-1", hours = 4): TimelineStage {
       gradePct: 0,
       elapsedS,
       globalElapsedS: elapsedS,
-      tsUtcMs: START_MS + elapsedS * 1000,
+      tsUtcMs: startMs + elapsedS * 1000,
       segmentIdx: 0,
     });
   }
@@ -73,6 +78,7 @@ function makeStage(id = "s-1", hours = 4): TimelineStage {
     movingSeconds: hours * 3600,
     elapsedSeconds: hours * 3600,
     hasTimestamps: true,
+    realTimestamps,
     points,
   };
 }
@@ -181,6 +187,81 @@ describe("evaluateTimeline weather", () => {
   it("is null for an empty timeline", () => {
     expect(evaluateTimeline([], spec, 0.5, { weather }).weather).toBeNull();
   });
+
+  it("is null while the stage only has estimated timestamps", () => {
+    const estimated = makeStage("s-1", 4, START_MS, false);
+    expect(evaluateTimeline([estimated], spec, 0.5, { weather }).weather).toBeNull();
+    expect(evaluateTimeline([{ ...estimated, realTimestamps: undefined }], spec, 0.5, { weather }).weather).toBeNull();
+  });
+
+  it("uses each stage's own samples and keeps the previous stage during a transfer", () => {
+    const first = makeStage("s-1", 2);
+    const second = makeStage("s-2", 2, START_MS + 10 * HOUR_MS);
+    const twoStages: ActivityWeatherOut = {
+      project_id: "proj-1",
+      stages: [
+        {
+          stage_id: "s-1",
+          state: "ready",
+          skip_reason: null,
+          samples: [sample(0, { temperature_c: 10 }), sample(1, { temperature_c: 20 }), sample(2, { temperature_c: 30 })],
+        },
+        {
+          stage_id: "s-2",
+          state: "ready",
+          skip_reason: null,
+          samples: [
+            sample(10, { temperature_c: 100 }),
+            sample(11, { temperature_c: 110 }),
+            sample(12, { temperature_c: 120 }),
+          ],
+        },
+      ],
+    };
+    const seen = new Set<string>();
+    for (let step = 0; step <= 100; step += 1) {
+      const state = evaluateTimeline([first, second], spec, step / 100, { weather: twoStages });
+      const id = state.activeStage?.id ?? "none";
+      const temperature = state.weather?.temperatureC ?? null;
+      if (temperature !== null) {
+        seen.add(id);
+        if (id === "s-1") {
+          expect(temperature).toBeGreaterThanOrEqual(10);
+          expect(temperature).toBeLessThanOrEqual(30);
+        } else {
+          expect(temperature).toBeGreaterThanOrEqual(100);
+          expect(temperature).toBeLessThanOrEqual(120);
+        }
+      }
+    }
+    expect(seen).toEqual(new Set(["s-1", "s-2"]));
+    expect(evaluateTimeline([first, second], spec, 1, { weather: twoStages }).weather?.temperatureC).toBe(120);
+  });
+
+  it("follows the recorded clock across a segment gap inside a stage", () => {
+    const hours = [0, 0.5, 1, 5, 5.5, 6];
+    const points: TimelinePoint[] = hours.map((hour, i) => ({
+      lat: 0.01,
+      lon: i * 0.001,
+      lonUnwrapped: i * 0.001,
+      elevM: 100,
+      cumDistM: i * 100,
+      globalDistM: i * 100,
+      speedMps: 5,
+      gradePct: 0,
+      elapsedS: hour * 3600,
+      globalElapsedS: hour * 3600,
+      tsUtcMs: START_MS + hour * HOUR_MS,
+      segmentIdx: i < 3 ? 0 : 1,
+    }));
+    const gapStage: TimelineStage = { ...makeStage("s-1", 6), points };
+    const hourly = weatherFor(
+      "s-1",
+      [0, 1, 2, 3, 4, 5, 6].map((h) => sample(h, { temperature_c: h * 10 })),
+    );
+    expect(evaluateTimeline([gapStage], spec, 1, { weather: hourly }).weather?.temperatureC).toBe(60);
+    expect(evaluateTimeline([gapStage], spec, 0, { weather: hourly }).weather?.temperatureC).toBe(0);
+  });
 });
 
 describe("weather formatting", () => {
@@ -227,23 +308,40 @@ describe("weather conditions", () => {
     ["fog", "fog", false],
     ["wind", "wind", false],
   ] as const)("maps %s to %s (night %s)", (icon, kind, night) => {
-    expect(resolveWeatherCondition(icon, null)).toMatchObject({ kind, night });
+    expect(resolveWeatherCondition(icon)).toMatchObject({ kind, night });
   });
 
   it("maps unknown or missing icons to cloudy", () => {
-    expect(resolveWeatherCondition("hail-of-frogs", null).kind).toBe("cloudy");
-    expect(resolveWeatherCondition(null, null).kind).toBe("cloudy");
+    expect(resolveWeatherCondition("hail-of-frogs").kind).toBe("cloudy");
+    expect(resolveWeatherCondition(null).kind).toBe("cloudy");
   });
 
-  it("uses the provider condition as label and falls back to the icon name", () => {
-    expect(resolveWeatherCondition("rain", "Rain, Overcast").label).toBe("Rain, Overcast");
-    expect(resolveWeatherCondition("snow", null).label).toBe("Snow");
-    expect(resolveWeatherCondition("partly-cloudy-night", "  ").label).toBe("Partly cloudy");
+  it.each([
+    ["clear-night", "Clear"],
+    ["partly-cloudy-day", "Partly cloudy"],
+    ["cloudy", "Cloudy"],
+    ["thunder-showers-day", "Rain"],
+    ["snow-showers-night", "Snow"],
+    ["fog", "Fog"],
+    ["wind", "Windy"],
+    ["unknown-icon", "Cloudy"],
+  ])("labels %s with the fixed text %s, never the provider text", (icon, label) => {
+    expect(resolveWeatherCondition(icon).label).toBe(label);
   });
 
   it("points the wind arrow where the wind blows", () => {
     expect(weatherArrowRotationDeg(0)).toBe(180);
     expect(weatherArrowRotationDeg(270)).toBe(90);
+  });
+
+  it("rotates the wind arrow against the map bearing so it matches the rotated map", () => {
+    expect(weatherArrowRotationDeg(0, 90)).toBe(90);
+    expect(weatherArrowRotationDeg(270, 90)).toBe(0);
+    expect(weatherArrowRotationDeg(90, -90)).toBe(0);
+    expect(weatherArrowRotationDeg(10, 0)).toBe(190);
+  });
+
+  it("names the compass point of the wind direction", () => {
     expect(formatWindDirection(null)).toBeNull();
     expect(formatWindDirection(90)).toBe("E");
     expect(formatWindDirection(350)).toBe("N");

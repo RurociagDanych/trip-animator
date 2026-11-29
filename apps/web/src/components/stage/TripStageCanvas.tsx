@@ -25,12 +25,13 @@ import {
   useState,
   type RefObject,
 } from "react";
-import type {
-  ActivityWeatherOut,
-  ClimbHighlightOut,
-  ManifestClimb,
-  RenderSpecV2,
-  TransitionIcon,
+import {
+  type ActivityWeatherOut,
+  type ClimbHighlightOut,
+  type ManifestClimb,
+  type RenderSpecV2,
+  type TransitionIcon,
+  usesWeatherMetric,
 } from "../../lib/api/types";
 import {
   computeCameraFrame,
@@ -879,14 +880,15 @@ export function TripStageCanvas({
     [isCinematicStop, spec, isPreview, durationS],
   );
 
+  const weatherInUse = usesWeatherMetric(spec.statistics_panels);
   const evaluated = useMemo(
     () =>
       evaluateTimeline(stages, spec, progressRatio, {
         durationS: journeyDurationS,
         isPreview,
-        weather,
+        weather: weatherInUse ? weather : null,
       }),
-    [stages, spec, progressRatio, journeyDurationS, isPreview, weather],
+    [stages, spec, progressRatio, journeyDurationS, isPreview, weather, weatherInUse],
   );
   const uniformLabels = resolveSettlementLabelMode(spec, evaluated.activeStage?.id) === "uniform";
   const needsUniformLabels =
@@ -2249,6 +2251,7 @@ export function TripStageCanvas({
           state={evaluated}
           compact={renderMode === "interactive"}
           layoutPlacement={layout.huds[index] ?? null}
+          mapBearingDeg={projectionCamera?.bearing ?? cameraFrame.bearing}
           onMeasuredUnscaledSize={
             renderMode === "interactive" ? measureHudCallbacks[index] : undefined
           }
