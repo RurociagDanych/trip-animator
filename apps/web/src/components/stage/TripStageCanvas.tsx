@@ -54,6 +54,7 @@ import {
   projectLngLatToScreen,
   solveStageLayout,
   scaleViewportPadding,
+  type Rect,
   type ViewportPadding,
 } from "../../lib/geo/layout";
 import {
@@ -101,6 +102,10 @@ import { MapAttribution } from "./MapAttribution";
 import { StatisticsHud } from "./StatisticsHud";
 
 const BUILDINGS_LAYER_ID = "trip-3d-buildings";
+const EDITOR_CHIP_WIDTH_PX = 146;
+const EDITOR_CHIP_HEIGHT_PX = 24;
+const EDITOR_CHIP_MARGIN_RIGHT_PX = 12;
+const EDITOR_CHIP_MARGIN_BOTTOM_PX = 28;
 const EMPTY_MATCHED_PHOTOS: readonly MatchedPhoto[] = [];
 const EMPTY_CLIMBS: readonly (ClimbHighlightOut | ManifestClimb)[] = [];
 
@@ -740,7 +745,7 @@ async function preloadAndDecodeImages(urls: readonly string[]): Promise<void> {
 interface FrameLayerProps {
   frame: { width: number; height: number };
   scale: number;
-  zClass: string;
+  zClass?: string;
   testId?: string;
   children: ReactNode;
 }
@@ -756,7 +761,7 @@ function FrameLayer({ frame, scale, zClass, testId, children }: FrameLayerProps)
   return (
     <div
       data-testid={testId}
-      className={`pointer-events-none absolute left-0 top-0 ${zClass}`}
+      className={`pointer-events-none absolute left-0 top-0 ${zClass ?? ""}`}
       style={{
         width: `${frame.width}px`,
         height: `${frame.height}px`,
@@ -1216,6 +1221,20 @@ export function TripStageCanvas({
 
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
 
+  const showEditorChip = renderMode === "interactive" && !isPreview && !spec.is_preview;
+  const editorChipRect = useMemo<Rect | null>(
+    () =>
+      showEditorChip
+        ? {
+            x: frameSize.width - (EDITOR_CHIP_MARGIN_RIGHT_PX + EDITOR_CHIP_WIDTH_PX) / overlayScale,
+            y: frameSize.height - (EDITOR_CHIP_MARGIN_BOTTOM_PX + EDITOR_CHIP_HEIGHT_PX) / overlayScale,
+            width: EDITOR_CHIP_WIDTH_PX / overlayScale,
+            height: EDITOR_CHIP_HEIGHT_PX / overlayScale,
+          }
+        : null,
+    [showEditorChip, frameSize.width, frameSize.height, overlayScale],
+  );
+
   const layout = useMemo(
     () =>
       solveStageLayout({
@@ -1224,7 +1243,7 @@ export function TripStageCanvas({
         evaluated,
         viewportW: frameSize.width,
         viewportH: frameSize.height,
-        isPreview: isPreview || spec.is_preview,
+        isPreview: isPreview || spec.is_preview || previewWatermark,
         hasActivePhoto: spec.photo_card_style !== "cinematic_stop" && Boolean(activePhoto?.photo.src),
         hasActiveChapterCard,
         hasActiveFinalePoster,
@@ -1240,6 +1259,7 @@ export function TripStageCanvas({
               }
             : undefined,
         travelDurationS,
+        editorChipRect,
       }),
     [
       stages,
@@ -1249,6 +1269,8 @@ export function TripStageCanvas({
       frameSize.height,
       overlayScale,
       isPreview,
+      previewWatermark,
+      editorChipRect,
       activePhoto,
       hasActiveChapterCard,
       hasActiveFinalePoster,
@@ -2122,7 +2144,7 @@ export function TripStageCanvas({
                 const renderedSlots = layout.climbCallouts.filter((slot) => climbById.has(slot.id));
                 if (renderedSlots.length === 0) return null;
                 return (
-                  <FrameLayer frame={frameSize} scale={overlayScale} zClass="z-10">
+                  <FrameLayer frame={frameSize} scale={overlayScale} testId="climb-overlay-layer">
                     <svg
                       data-testid="climb-callout-leaders"
                       className="pointer-events-none absolute inset-0 h-full w-full"
@@ -2554,18 +2576,24 @@ export function TripStageCanvas({
           ))}
         </div>
       ) : null}
-      {previewWatermark || isPreview || spec.is_preview ? (
+      {layout.watermarkRect ? (
         <FrameLayer frame={frameSize} scale={overlayScale} zClass="z-[60]">
           <div
             data-testid="preview-watermark"
-            className="pointer-events-none absolute right-3 bottom-7 z-[60] rounded border border-amber-accent/40 bg-canvas/75 px-2.5 py-1 text-[11px] font-semibold tracking-wider text-amber-accent backdrop-blur-sm"
+            className="pointer-events-none absolute z-[60] flex items-center justify-center whitespace-nowrap rounded border border-amber-accent/40 bg-canvas/75 text-[11px] font-semibold tracking-wider text-amber-accent backdrop-blur-sm"
+            style={{
+              left: `${layout.watermarkRect.x}px`,
+              top: `${layout.watermarkRect.y}px`,
+              width: `${layout.watermarkRect.width}px`,
+              height: `${layout.watermarkRect.height}px`,
+            }}
           >
             PREVIEW • TRIP ANIMATOR
           </div>
         </FrameLayer>
       ) : null}
 
-      {renderMode === "interactive" && !isPreview && !spec.is_preview ? (
+      {showEditorChip ? (
         <div className="pointer-events-none absolute right-3 bottom-7 z-10 flex items-center gap-1.5 rounded border border-border/80 bg-canvas/80 px-2 py-0.5 text-[10px] text-ink-muted backdrop-blur-sm">
           <span className="tabular-telemetry">{spec.resolution}</span>
           <span>•</span>

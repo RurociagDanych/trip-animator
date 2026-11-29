@@ -1,4 +1,4 @@
-import { act, render, screen, within } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -6,7 +6,13 @@ import {
   createDefaultStatisticsPanelConfig,
   type ClimbHighlightOut,
 } from "../lib/api/types";
-import { rectsIntersect, solveStageLayout, type Rect } from "../lib/geo/layout";
+import {
+  projectLngLatToScreen,
+  rectsIntersect,
+  scaleViewportPadding,
+  solveStageLayout,
+  type Rect,
+} from "../lib/geo/layout";
 import { computeAdaptiveFollowCamera, evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
 import { TripStageCanvas, type TripStageCanvasHandle } from "../components/stage/TripStageCanvas";
 
@@ -20,6 +26,8 @@ interface JumpToCall {
 
 const mockState = vi.hoisted(() => ({
   jumpToCalls: [] as JumpToCall[],
+  cameraForBoundsCalls: [] as { padding?: { top: number; bottom: number; left: number; right: number } }[],
+  solveInputs: [] as { editorChipRect?: unknown }[],
   cameraForBoundsZoom: 10.5,
   cameraForBoundsCenter: [0.55, 0.25] as [number, number],
   zoom: 10.5,
@@ -52,6 +60,17 @@ vi.mock(import("../lib/geo/settlement-labels"), async (importOriginal) => ({
     };
   },
 }));
+
+vi.mock(import("../lib/geo/layout"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    solveStageLayout: (input: Parameters<typeof actual.solveStageLayout>[0]) => {
+      mockState.solveInputs.push(input);
+      return actual.solveStageLayout(input);
+    },
+  };
+});
 
 vi.mock("maplibre-gl", () => {
   class MockMap {
@@ -95,7 +114,8 @@ vi.mock("maplibre-gl", () => {
       return { clientWidth: 1280, clientHeight: 720 };
     }
     setPadding() {}
-    cameraForBounds() {
+    cameraForBounds(_bounds: unknown, options: { padding?: { top: number; bottom: number; left: number; right: number } }) {
+      mockState.cameraForBoundsCalls.push(options);
       return {
         center: mockState.cameraForBoundsCenter,
         zoom: mockState.cameraForBoundsZoom,
@@ -285,6 +305,8 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
 
   beforeEach(() => {
     mockState.jumpToCalls = [];
+    mockState.cameraForBoundsCalls = [];
+    mockState.solveInputs = [];
     mockState.cameraForBoundsZoom = 10.5;
     mockState.cameraForBoundsCenter = [0.55, 0.25];
     mockState.zoom = 10.5;
@@ -1089,17 +1111,34 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       );
     }
 
-    function overlayScale(): number {
-      const layer = screen.queryByTestId("stage-overlay-layer");
-      if (!layer) return 1;
-      return parseFloat(/scale\(([^)]+)\)/.exec(layer.style.transform)?.[1] ?? "NaN");
+    function scaleOf(el: HTMLElement): number {
+      const match = /scale\(([^)]+)\)/.exec(el.style.transform);
+      return match ? parseFloat(match[1]!) : 1;
+    }
+
+    function ancestorScale(el: HTMLElement): number {
+      let product = 1;
+      for (let node = el.parentElement; node; node = node.parentElement) {
+        product *= scaleOf(node);
+      }
+      return product;
     }
 
     function valueFontPercentOfWidth(frameWidth: number): number {
       const hud = screen.getByTestId("statistics-hud");
-      const hudScale = parseFloat(/scale\(([^)]+)\)/.exec(hud.style.transform)?.[1] ?? "NaN");
       const value = hud.querySelector("[data-metric] span:last-child") as HTMLElement;
-      return ((parseFloat(value.style.fontSize) * hudScale * overlayScale()) / frameWidth) * 100;
+      const effective = parseFloat(value.style.fontSize) * scaleOf(hud) * ancestorScale(hud);
+      return (effective / frameWidth) * 100;
+    }
+
+    function layerOf(testId: string): HTMLElement {
+      const layer = screen.getByTestId(testId).closest<HTMLElement>('[data-testid="stage-overlay-layer"]');
+      expect(layer, `${testId} inside the overlay layer`).not.toBeNull();
+      return layer!;
+    }
+
+    function expectScaledToFrame(testId: string, scale = 960 / 1080) {
+      expect(ancestorScale(screen.getByTestId(testId)), testId).toBeCloseTo(scale, 4);
     }
 
     it("lays the preview HUD out at the export resolution and scales the overlay layer", () => {
@@ -1114,12 +1153,178 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       exported.unmount();
 
       renderFrame(spec, "interactive");
-      const layer = screen.getByTestId("stage-overlay-layer");
+      const layer = layerOf("statistics-hud");
       expect(layer.style.width).toBe("1080px");
       expect(layer.style.height).toBe("1920px");
-      expect(overlayScale()).toBeCloseTo(960 / 1080, 4);
+      expect(scaleOf(layer)).toBeCloseTo(960 / 1080, 4);
       const hud = screen.getByTestId("statistics-hud");
       expect({ left: hud.style.left, top: hud.style.top, transform: hud.style.transform }).toEqual(expected);
+    });
+
+
+    function lastSolveInput() {
+      return mockState.solveInputs[mockState.solveInputs.length - 1] as Parameters<typeof solveStageLayout>[0];
+    }
+
+    function expectPaddingClose(
+      actual: { top: number; bottom: number; left: number; right: number } | undefined,
+      expected: { top: number; bottom: number; left: number; right: number },
+    ) {
+      expect(actual).toBeDefined();
+      for (const side of ["top", "bottom", "left", "right"] as const) {
+        expect(actual![side]).toBeCloseTo(expected[side], 0);
+      }
+    }
+
+    function renderPortrait(
+      patch: (spec: ReturnType<typeof frameSpec>) => void,
+      progressRatio: number,
+      props: { climbs?: ClimbHighlightOut[] } = {},
+    ) {
+      const spec = frameSpec("1080x1920", 5);
+      patch(spec);
+      return {
+        spec,
+        ...render(
+          <TripStageCanvas
+            stages={[makeStage()]}
+            spec={spec}
+            progressRatio={progressRatio}
+            durationS={20}
+            travelDurationS={20}
+            climbs={props.climbs}
+            renderMode="interactive"
+          />,
+        ),
+      };
+    }
+
+    it("draws the panel, elevation overlay, legend, watermark and climb callouts inside scaled layers", () => {
+      renderPortrait(
+        (spec) => {
+          spec.is_preview = true;
+          spec.elevation_chart_overlay = true;
+          spec.color_by = "grade";
+          spec.show_climb_callouts = true;
+        },
+        0.95,
+        { climbs: makeClimbs() },
+      );
+      for (const id of [
+        "statistics-hud",
+        "canvas-elevation-overlay",
+        "color-by-legend",
+        "preview-watermark",
+        "climb-callout-climb-1",
+        "climb-callout-leaders",
+      ]) {
+        expectScaledToFrame(id);
+      }
+    });
+
+    it("draws the chapter card and the finale poster inside the scaled layer", () => {
+      const chapter = renderPortrait((spec) => {
+        spec.show_chapter_cards = true;
+      }, 0.01);
+      expectScaledToFrame("chapter-card");
+      chapter.unmount();
+      renderPortrait((spec) => {
+        spec.show_finale_poster = true;
+      }, 1);
+      expectScaledToFrame("finale-poster-card");
+    });
+
+    it("scales the fit-track map padding by the overlay scale", () => {
+      renderPortrait(() => {}, 0.5);
+      const input = lastSolveInput();
+      const framePadding = solveStageLayout(input).fitPadding;
+      const scale = 960 / 1080;
+      const passed = mockState.cameraForBoundsCalls[mockState.cameraForBoundsCalls.length - 1]?.padding;
+      expect(framePadding.bottom).toBeGreaterThan(100);
+      expectPaddingClose(passed, scaleViewportPadding(framePadding, scale));
+    });
+
+    it("scales the follow-marker map padding and zooms the layout camera by the overlay scale", () => {
+      renderPortrait((spec) => {
+        spec.camera_mode = "follow-marker";
+      }, 0.5);
+      const input = lastSolveInput();
+      const scale = 960 / 1080;
+      const followJump = [...mockState.jumpToCalls].reverse().find((call) => call.padding && call.padding.bottom > 0);
+      expect(followJump).toBeDefined();
+      expectPaddingClose(followJump!.padding, scaleViewportPadding(solveStageLayout(input).followPadding, scale));
+
+      const camera = input.followCamera!;
+      expect(camera.zoom).toBeCloseTo(followJump!.zoom! - Math.log2(scale), 6);
+      const target: [number, number] = [camera.center[0] + 0.01, camera.center[1] + 0.006];
+      const inFrame = projectLngLatToScreen(target, camera.center, camera.zoom, 45, camera.bearing, 1080, 1920);
+      const inPreview = projectLngLatToScreen(target, camera.center, followJump!.zoom!, 45, camera.bearing, 960, 1707);
+      expect(inFrame.x).toBeCloseTo(inPreview.x / scale, 0);
+      expect(inFrame.y).toBeCloseTo(inPreview.y / scale, -1);
+    });
+
+    it("anchors climb leader lines at the summit in frame pixels", () => {
+      renderPortrait(
+        (spec) => {
+          spec.show_climb_callouts = true;
+        },
+        0.95,
+        { climbs: makeClimbs() },
+      );
+      const scale = 960 / 1080;
+      const leader = screen.getByTestId("climb-leader-climb-1");
+      const summit = projectLngLatToScreen([0.632, 0.274], [0.55, 0.25], 10.5, 0, 0, 960, 1707);
+      expect(summit.visible).toBe(true);
+      expect(parseFloat(leader.getAttribute("x1")!) * scale).toBeCloseTo(summit.x, 0);
+      expect(parseFloat(leader.getAttribute("y1")!) * scale).toBeCloseTo(summit.y, 0);
+    });
+
+    it("keeps the climb callout layer in the markers stacking order like the export", () => {
+      renderPortrait(
+        (spec) => {
+          spec.show_climb_callouts = true;
+        },
+        0.95,
+        { climbs: makeClimbs() },
+      );
+      expect(screen.getByTestId("climb-overlay-layer").className).not.toMatch(/(^|\s)z-/);
+    });
+
+    it("draws the preview watermark at the solved box, above a panel that covers its default corner", () => {
+      const spec = frameSpec("1080x1920", 5);
+      spec.is_preview = true;
+      const exported = renderFrame(spec, "deterministic");
+      const expected = (() => {
+        const el = screen.getByTestId("preview-watermark");
+        return { left: el.style.left, top: el.style.top, width: el.style.width, height: el.style.height };
+      })();
+      const exportHudTop = parseFloat(screen.getByTestId("statistics-hud").style.top);
+      exported.unmount();
+
+      renderFrame(spec, "interactive");
+      const watermark = screen.getByTestId("preview-watermark");
+      expect({ left: watermark.style.left, top: watermark.style.top, width: watermark.style.width, height: watermark.style.height }).toEqual(expected);
+      expect(parseFloat(watermark.style.top) + parseFloat(watermark.style.height) + 12).toBe(exportHudTop);
+    });
+
+    it("reserves the editor resolution chip box in frame pixels only in the non-preview editor", () => {
+      renderPortrait(() => {}, 0.5);
+      const scale = 960 / 1080;
+      const chip = lastSolveInput().editorChipRect as Rect;
+      expect(chip.width).toBeCloseTo(146 / scale, 6);
+      expect(chip.height).toBeCloseTo(24 / scale, 6);
+      expect(chip.x + chip.width).toBeCloseTo(1080 - 12 / scale, 6);
+      expect(chip.y + chip.height).toBeCloseTo(1920 - 28 / scale, 6);
+      cleanup();
+
+      renderPortrait((spec) => {
+        spec.is_preview = true;
+      }, 0.5);
+      expect(lastSolveInput().editorChipRect ?? null).toBeNull();
+      cleanup();
+
+      renderFrame(frameSpec("1080x1920", 5), "deterministic");
+      expect(lastSolveInput().editorChipRect ?? null).toBeNull();
     });
 
     for (const resolution of FRAMES) {
