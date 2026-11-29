@@ -35,9 +35,11 @@ import {
   hexToRgbaCss,
 } from "../../lib/geo/format";
 import {
+  type HudRowCount,
   type HudSlotId,
   type MeasuredHudSize,
   type Rect,
+  splitMetricsIntoTwoRows,
   weatherCaptionFontPx,
   weatherCaptionMinWidthUnscaledPx,
   weatherCaptionUnit,
@@ -55,6 +57,7 @@ export interface StatisticsHudLayoutPlacement {
   rect: Rect;
   slot: HudSlotId;
   scale: number;
+  rows: HudRowCount;
 }
 
 export interface StatisticsHudProps {
@@ -309,25 +312,7 @@ export function StatisticsHud({
                 : "center right",
       };
 
-  return (
-    <div
-      ref={hostRef}
-      data-testid="statistics-hud"
-      data-hud-position={config.position}
-      data-hud-slot={layoutPlacement?.slot ?? config.position}
-      className={`pointer-events-none absolute z-20 rounded-lg border border-white/15 shadow-xl backdrop-blur-md ${
-        layoutPlacement ? "" : positionClasses[config.position]
-      }`}
-      style={placementStyle}
-    >
-      <div
-        className={
-          isHorizontal
-            ? "flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5"
-            : "flex flex-col gap-2.5 px-3.5 py-3 min-w-[132px]"
-        }
-      >
-        {showActivityChip && activeActivity && state.activeStage ? (
+  const activityChip: ReactNode = showActivityChip && activeActivity && state.activeStage ? (
           <div
             data-testid="hud-activity-chip"
             className="inline-flex items-center gap-1.5 self-start rounded-full border border-white/20 bg-black/25 px-2.5 py-1 leading-none"
@@ -345,28 +330,58 @@ export function StatisticsHud({
               {activeActivity.shortLabel}
             </span>
           </div>
-        ) : null}
+        ) : null;
 
-        {config.metrics.map((metric) => (
-          <div key={metric} data-metric={metric} className="flex flex-col leading-tight">
-            <span
-              className="opacity-70"
-              style={{
-                fontSize: `${labelFontSize}px`,
-              }}
-            >
-              {METRIC_LABELS[metric]}
-            </span>
-            <span
-              className="tabular-telemetry font-semibold tracking-tight whitespace-nowrap"
-              style={{
-                fontSize: `${valueFontSize}px`,
-              }}
-            >
-              {formatMetricValue(metric, state, units, config.time_zone, valueFontSize, mapBearingDeg)}
-            </span>
-          </div>
-        ))}
+  const renderMetric = (metric: StatisticMetric) => (
+    <div key={metric} data-metric={metric} className="flex flex-col leading-tight">
+      <span className="opacity-70" style={{ fontSize: `${labelFontSize}px` }}>
+        {METRIC_LABELS[metric]}
+      </span>
+      <span
+        className="tabular-telemetry font-semibold tracking-tight whitespace-nowrap"
+        style={{ fontSize: `${valueFontSize}px` }}
+      >
+        {formatMetricValue(metric, state, units, config.time_zone, valueFontSize, mapBearingDeg)}
+      </span>
+    </div>
+  );
+
+  const metricRows: StatisticMetric[][] =
+    layoutPlacement?.rows === 2 ? splitMetricsIntoTwoRows(config.metrics) : [config.metrics];
+
+  return (
+    <div
+      ref={hostRef}
+      data-testid="statistics-hud"
+      data-hud-position={config.position}
+      data-hud-slot={layoutPlacement?.slot ?? config.position}
+      className={`pointer-events-none absolute z-20 rounded-lg border border-white/15 shadow-xl backdrop-blur-md ${
+        layoutPlacement ? "" : positionClasses[config.position]
+      }`}
+      style={placementStyle}
+    >
+      <div
+        className={
+          !isHorizontal
+            ? "flex flex-col gap-2.5 px-3.5 py-3 min-w-[132px]"
+            : layoutPlacement
+              ? "flex flex-col gap-y-1.5 px-4 py-2.5"
+              : "flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5"
+        }
+      >
+        {isHorizontal && layoutPlacement ? (
+          metricRows.map((rowMetrics, rowIndex) => (
+            <div key={rowIndex} data-hud-row={rowIndex} className="flex items-center gap-x-5">
+              {rowIndex === 0 ? activityChip : null}
+              {rowMetrics.map(renderMetric)}
+            </div>
+          ))
+        ) : (
+          <>
+            {activityChip}
+            {config.metrics.map(renderMetric)}
+          </>
+        )}
       </div>
       {showWeatherCaption ? (
         <div

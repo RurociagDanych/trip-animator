@@ -56,7 +56,11 @@ export interface HudPlacement {
   rect: Rect;
   slot: HudSlotId;
   scale: number;
+  /** Rows the panel is drawn in; always 1 for side panels. */
+  rows: HudRowCount;
 }
+
+export type HudRowCount = 1 | 2;
 
 export interface StageLayoutSolution {
   /** One entry per `spec.statistics_panels` item, in order; null when that panel is not drawn. */
@@ -266,11 +270,19 @@ export function estimateWeatherMetricWidth(metric: StatisticMetric, valueFontSiz
   }
 }
 
+/** Splits metrics over two rows, the first row taking the extra one when the count is odd. */
+export function splitMetricsIntoTwoRows<T>(metrics: readonly T[]): [T[], T[]] {
+  const firstRowCount = Math.ceil(metrics.length / 2);
+  return [metrics.slice(0, firstRowCount), metrics.slice(firstRowCount)];
+}
+
 /**
  * Deterministic analytical footprint estimator for StatisticsHud,
  * quantized to 4px increments so fitBounds boundsKey does not jitter on digit changes.
  * Clamps effectiveScale so tall vertical rails fit inside shorter canvases without clipping.
  * A panel with a weather metric also reserves room for the provider caption drawn below it.
+ * A horizontal panel whose metrics do not fit in one row at the configured scale is split into
+ * two rows (see `splitMetricsIntoTwoRows`) and shrinks only if two rows still do not fit.
  */
 export function estimateStatisticsHudSize(
   config: StatisticsPanelConfig,
@@ -279,7 +291,7 @@ export function estimateStatisticsHudSize(
   viewportW = 1920,
   measuredUnscaled?: MeasuredHudSize | null,
   viewportH = 1080,
-): { width: number; height: number; scale: number } {
+): { width: number; height: number; scale: number; rows: HudRowCount } {
   const baseScale = compact ? Math.min(config.scale, 0.85) : config.scale;
   const valueFontSize = Math.round(config.text_size * (compact ? 0.62 : 0.78));
   const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
@@ -288,19 +300,28 @@ export function estimateStatisticsHudSize(
 
   let unscaledW: number;
   let unscaledH: number;
+  let rows: HudRowCount = 1;
 
   if (isHorizontal) {
     const metricWidth = Math.max(66, Math.round(valueFontSize * 4.4));
     const chipWidth = hasActivityChip ? 88 : 0;
-    const metricsW = config.metrics.reduce(
-      (sum, metric) => sum + Math.max(metricWidth, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
-      0,
-    );
-    const rawContentW =
-      32 + chipWidth + (hasActivityChip ? 20 : 0) + metricsW + Math.max(0, config.metrics.length - 1) * 20;
+    const rowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number =>
+      32 +
+      (withChip ? chipWidth + 20 : 0) +
+      metrics.reduce(
+        (sum, metric) => sum + Math.max(metricWidth, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
+        0,
+      ) +
+      Math.max(0, metrics.length - 1) * 20;
     const maxUnscaledW = Math.max(220, (viewportW - EDGE_MARGIN * 2) / Math.max(0.4, baseScale));
-    const rows = rawContentW > maxUnscaledW ? Math.ceil(rawContentW / maxUnscaledW) : 1;
-    unscaledW = Math.min(rawContentW, maxUnscaledW);
+    const singleRowW = rowWidth(config.metrics, hasActivityChip);
+    if (singleRowW <= maxUnscaledW || config.metrics.length < 2) {
+      unscaledW = singleRowW;
+    } else {
+      const [firstRow, secondRow] = splitMetricsIntoTwoRows(config.metrics);
+      rows = 2;
+      unscaledW = Math.max(rowWidth(firstRow, hasActivityChip), rowWidth(secondRow, false));
+    }
     const rowH = Math.ceil(labelFontSize * 1.25) + Math.ceil(valueFontSize * 1.25) + 4;
     unscaledH = 22 + rows * rowH + Math.max(0, rows - 1) * 6;
   } else {
@@ -350,6 +371,7 @@ export function estimateStatisticsHudSize(
       ),
     ),
     scale: effectiveScale,
+    rows,
   };
 }
 
@@ -786,7 +808,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       placedHudRects.some((placed) => rectsIntersect(rect, placed, 8));
     const markerBlocks = (rect: Rect): boolean => panel.collision_avoidance && markerHitsRect(rect);
 
-    let resolved: HudPlacement = { rect: nominalRect, slot: nominalSlot, scale: size.scale };
+    let resolved: HudPlacement = { rect: nominalRect, slot: nominalSlot, scale: size.scale, rows: size.rows };
     if (markerBlocks(nominalRect) || hitsPlaced(nominalRect)) {
       const candidateSlots = getSlotOrderForPreferred(nominalSlot);
       const slotDimensions = (slot: HudSlotId) => {
@@ -841,6 +863,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         rect: clampRectToViewport(bestRect, safeW, safeH, EDGE_MARGIN),
         slot: bestSlot,
         scale: bestDim.scale,
+        rows: bestDim.rows,
       };
     }
     huds.push(resolved);

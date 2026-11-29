@@ -184,7 +184,7 @@ describe("StatisticsHud weather metrics", () => {
         config={panel(["weather-conditions"])}
         units="metric"
         state={makeState(RAINY)}
-        layoutPlacement={{ rect: { x: 10, y: 10, width: 600, height: 80 }, slot: "top-center", scale: 1.5 }}
+        layoutPlacement={{ rect: { x: 10, y: 10, width: 600, height: 80 }, slot: "top-center", scale: 1.5, rows: 1 }}
       />,
     );
     expect(screen.getByTestId("statistics-hud").style.minWidth).toBe("400px");
@@ -196,7 +196,7 @@ describe("StatisticsHud weather metrics", () => {
         config={panel(["speed"])}
         units="metric"
         state={makeState(RAINY)}
-        layoutPlacement={{ rect: { x: 10, y: 10, width: 600, height: 80 }, slot: "top-center", scale: 1.5 }}
+        layoutPlacement={{ rect: { x: 10, y: 10, width: 600, height: 80 }, slot: "top-center", scale: 1.5, rows: 1 }}
       />,
     );
     expect(screen.getByTestId("statistics-hud").style.minWidth).toBe("");
