@@ -1,7 +1,8 @@
 """Backfill NULL stage bounding boxes from the linked vault activity.
 
 Stages built from a library activity through the standalone source path were
-stored without a bounding box although their tracks have GPS.
+stored without a bounding box although their tracks have GPS. Only stages with all four
+fields empty are filled, so a partly set box is never mixed with the activity's box.
 """
 
 from collections.abc import Sequence
@@ -20,6 +21,9 @@ UPDATE stages SET
   min_lon = (SELECT v.min_lon FROM vault_activities v WHERE v.id = stages.vault_activity_id),
   max_lon = (SELECT v.max_lon FROM vault_activities v WHERE v.id = stages.vault_activity_id)
 WHERE min_lat IS NULL
+  AND max_lat IS NULL
+  AND min_lon IS NULL
+  AND max_lon IS NULL
   AND vault_activity_id IN (
     SELECT v.id FROM vault_activities v
     WHERE v.min_lat IS NOT NULL

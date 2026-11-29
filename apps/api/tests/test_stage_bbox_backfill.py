@@ -1,25 +1,27 @@
 from __future__ import annotations
 
+import importlib.util
 import uuid
 from datetime import UTC, date, datetime
 from pathlib import Path
 
-from alembic import command
-from alembic.config import Config
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import sessionmaker
-from trip_api.db import Project, Stage, User, VaultActivity, create_db_engine
+from trip_api.db import Base, Project, Stage, User, VaultActivity, create_db_engine
 from trip_api.security import hash_password
 
-_API_DIR = Path(__file__).resolve().parents[1]
+_MIGRATION = (
+    Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0017_backfill_stage_bboxes.py"
+)
 _BOX = {"min_lat": 46.1, "max_lat": 46.9, "min_lon": 7.1, "max_lon": 7.9}
 
 
-def _config(db_url: str) -> Config:
-    cfg = Config(str(_API_DIR / "alembic.ini"))
-    cfg.set_main_option("script_location", str(_API_DIR / "alembic"))
-    cfg.set_main_option("sqlalchemy.url", db_url)
-    return cfg
+def _upgrade_sql() -> str:
+    spec = importlib.util.spec_from_file_location("backfill_stage_bboxes", _MIGRATION)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return str(module._UPGRADE_SQL)
 
 
 def _stage(project_id: uuid.UUID, order: int, vault_id: uuid.UUID | None, **box: float) -> Stage:
@@ -55,12 +57,9 @@ def _activity(user_id: uuid.UUID, **box: float | None) -> VaultActivity:
 
 
 def assert_backfill_fills_only_null_boxes(db_url: str) -> None:
-    cfg = _config(db_url)
-    command.upgrade(cfg, "0016_weather_cache_and_sync_jobs")
-    command.upgrade(cfg, "head")
-    command.downgrade(cfg, "0016_weather_cache_and_sync_jobs")
     engine = create_db_engine(db_url)
     try:
+        Base.metadata.create_all(engine)
         sf = sessionmaker(engine, expire_on_commit=False)
         own_box = {"min_lat": 1.0, "max_lat": 2.0, "min_lon": 3.0, "max_lon": 4.0}
         with sf() as db:
@@ -82,6 +81,8 @@ def assert_backfill_fills_only_null_boxes(db_url: str) -> None:
             stages = {
                 "null": _stage(project.id, 1, boxed.id),
                 "set": _stage(project.id, 2, boxed.id, **own_box),
+                "partial": _stage(project.id, 5, boxed.id, min_lat=1.0),
+                "partial_without_min_lat": _stage(project.id, 6, boxed.id, max_lat=2.0),
                 "vault_without_box": _stage(project.id, 3, unboxed.id),
                 "unlinked": _stage(project.id, 4, None),
             }
@@ -89,7 +90,8 @@ def assert_backfill_fills_only_null_boxes(db_url: str) -> None:
             db.commit()
             ids = {name: stage.id for name, stage in stages.items()}
 
-        command.upgrade(cfg, "head")
+        with engine.begin() as conn:
+            conn.execute(text(_upgrade_sql()))
 
         def box_of(name: str) -> dict[str, float | None]:
             with sf() as db:
@@ -98,6 +100,18 @@ def assert_backfill_fills_only_null_boxes(db_url: str) -> None:
 
         assert box_of("null") == _BOX
         assert box_of("set") == own_box
+        assert box_of("partial") == {
+            "min_lat": 1.0,
+            "max_lat": None,
+            "min_lon": None,
+            "max_lon": None,
+        }
+        assert box_of("partial_without_min_lat") == {
+            "min_lat": None,
+            "max_lat": 2.0,
+            "min_lon": None,
+            "max_lon": None,
+        }
         assert box_of("vault_without_box") == dict.fromkeys(_BOX)
         assert box_of("unlinked") == dict.fromkeys(_BOX)
     finally:
