@@ -193,6 +193,7 @@ A VPS deployment exists.
 - [docs/decisions/0001-own-marked-trail-tiles.md](docs/decisions/0001-own-marked-trail-tiles.md): decision to build Marked Trail tiles and publish them to S3.
 - [docs/decisions/0002-shared-object-store.md](docs/decisions/0002-shared-object-store.md): one shared object store package for the API and the worker.
 - [docs/decisions/0003-on-demand-activity-weather.md](docs/decisions/0003-on-demand-activity-weather.md): on-demand Activity Weather from Visual Crossing with a shared cache.
+- [docs/decisions/0004-summit-names-from-osm.md](docs/decisions/0004-summit-names-from-osm.md): Summit Names from OpenStreetMap shown in films instead of climb categories.
 - [docs/specs/ACTIVITY_LIBRARY_SPEC.md](docs/specs/ACTIVITY_LIBRARY_SPEC.md): Activity Library specification.
 - [docs/specs/ACTIVITY_WEATHER_SPEC.md](docs/specs/ACTIVITY_WEATHER_SPEC.md): Activity Weather, Weather Sync and two Statistics Panels specification.
 - [docs/specs/CINEMATIC_PHOTOS_SPEC.md](docs/specs/CINEMATIC_PHOTOS_SPEC.md): cinematic photo-stop specification.
@@ -200,6 +201,7 @@ A VPS deployment exists.
 - [docs/specs/OBSERVABILITY_SPEC.md](docs/specs/OBSERVABILITY_SPEC.md): self-hosted observability specification.
 - [docs/specs/PUBLIC_LAUNCH_AND_CREDITS_SPEC.md](docs/specs/PUBLIC_LAUNCH_AND_CREDITS_SPEC.md): public launch, Google OIDC, Render Credits and Credit Voucher specification.
 - [docs/specs/REMOTE_RENDER_BACKEND_SPEC.md](docs/specs/REMOTE_RENDER_BACKEND_SPEC.md): pluggable Render Backend and AWS Step Functions + Lambda specification.
+- [docs/specs/SUMMIT_NAMES_SPEC.md](docs/specs/SUMMIT_NAMES_SPEC.md): Summit Names from OpenStreetMap in films and the share page specification.
 - [GLOSSARY.md](GLOSSARY.md): Activity Library, trip playback, render execution and credits terminology.
 - [docs/demo/generate_synthetic_gpx.py](docs/demo/generate_synthetic_gpx.py): generates a synthetic GPX demo track.
 
