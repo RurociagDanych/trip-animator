@@ -91,11 +91,14 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - The timeline evaluator gains the weather state at the current moment, computed from the
   hourly samples of the active stage: temperature, wind speed and precipitation are
   linearly interpolated between the surrounding hours, wind direction is interpolated on
-  the circle, and the condition switches at the hour boundary.
+  the circle, and the condition switches at the hour boundary. After the last sample the
+  values of that sample hold for up to one hour, so the end of a stage that does not fall
+  on a full hour still shows weather.
 - Formatting follows `units`: degrees Celsius, km/h and mm in metric; degrees Fahrenheit,
   mph and inches in imperial.
 - Without a sample for the current moment the metric shows `--` with its unit, the same
-  way missing heart rate does today.
+  way missing heart rate does today. Hours without a cache row, including hours the
+  provider did not return, are left out of the served weather and show `--`.
 - Conditions come from the provider's icon field and map to a fixed icon set: clear,
   partly cloudy, cloudy, rain, snow, fog, wind, with day and night variants where the
   provider sends them. Unknown values show the cloudy icon. The visible label is the fixed
@@ -113,7 +116,8 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - The editor page starts a Weather Sync by itself when all of these hold: an enabled
   Statistics Panel uses a weather metric, the server reports weather as available, no sync
   is queued or running, and at least one stage has no ready weather (never synced or
-  `needs_sync`, for example after adding a stage or changing trims). Stages that are skipped
+  `needs_sync`, for example after adding a stage or changing trims, or when a planned
+  hour that has ended has no cache row). Stages that are skipped
   do not count. This covers ticking the checkbox and later stage changes while a weather
   metric stays selected.
 - The editor starts at most one sync per change of the stages within one visit to the
@@ -145,13 +149,17 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - The sync calls the provider once per missing cell and UTC day, with the cell coordinates,
   and stores the hours of that day that the cache lacks and that have ended as soon as
   the answer arrives, so a failed or interrupted sync keeps its progress. An hour the
-  provider left out gets an empty row, so the day is complete and is not billed again;
-  hours that have not ended are not stored, and a later sync fetches the day again.
+  provider left out gets an empty row once it ended at least 6 hours before the fetch, so
+  the day is complete and is not billed again; a younger missing hour and hours that have
+  not ended are not stored. A day is queued only when it lacks a planned hour that has
+  ended, so a sync never fetches a day that cannot gain a row.
   Rows are inserted with a conflict-ignoring insert, so two workers fetching one day do
   not fail each other. A second stage in the same cell and day, in this or
   another sync, needs no new call. One day fetch is the unit of work for the time budget.
 - The cell size is part of the stage plan fingerprint, so a change of the cell size marks
-  every stored plan as `needs_sync`. Cache rows carry a method tag in the provider
+  every stored plan as `needs_sync`. A stage is also `needs_sync` while a planned hour that
+  has ended has no cache row of the current tag (an empty row counts as present), and its
+  cached rows are still served; hours that have not ended do not count. Cache rows carry a method tag in the provider
   column; rows with another tag are ignored and replaced when their day is fetched.
 - A provider quota or rate-limit error ends the sync as failed with the code
   `quota_exhausted`; other provider errors end it with `provider_error`. Cached results
@@ -166,7 +174,7 @@ comes from Visual Crossing and is credited next to the weather metrics.
   then temperature in degrees Celsius, wind speed in km/h, wind direction in degrees,
   precipitation in mm, the provider condition and icon, the method tag (in the provider
   column) and the fetch time. An empty row (all values null) marks an ended hour that the
-  provider did not return. The table has no user or project columns.
+  provider did not return; it is never served to clients. The table has no user or project columns.
 - Values are stored in metric units; conversion happens only for display.
 
 ### Weather provider
