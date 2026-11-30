@@ -207,7 +207,7 @@ def materialize_gold_marts(
                 timeout_seconds=timeout_seconds,
             )
         except RuntimeError:
-            if not seeded_existing:
+            if not seeded_existing or names.pending:
                 raise
             # Schema drift or WAL mismatch on pre-existing DB: retry clean full refresh
             (tmp_gold_dir / "trip_analytics.duckdb").unlink(missing_ok=True)

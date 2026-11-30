@@ -655,3 +655,46 @@ def test_dbt_gold_task_replaces_the_stored_names_when_a_build_is_loaded(
         monkeypatch, tmp_path, _summit_names_loader(tmp_path)
     )
     assert captured["summit_names_keep_stored"] is False
+
+
+def _materialize_with_failing_incremental(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, summit_names: SummitNamesLoader
+) -> list[dict[str, Any]]:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+    (gold_dir / "trip_analytics.duckdb").write_bytes(b"existing")
+    calls: list[dict[str, Any]] = []
+
+    def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        if not kwargs.get("full_refresh"):
+            raise RuntimeError("incremental failed")
+        duckdb.connect(str(Path(args[1]) / "trip_analytics.duckdb")).close()
+        return {}
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    materialize_gold_marts(fake_store, gold_dir=gold_dir, summit_names=summit_names)
+    return calls
+
+
+def test_dbt_gold_task_reraises_a_failed_incremental_run_while_names_are_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pytest.raises(RuntimeError, match="incremental failed"):
+        _materialize_with_failing_incremental(
+            monkeypatch, tmp_path, _unreachable_summit_names_loader(tmp_path)
+        )
+    assert (tmp_path / "gold" / "trip_analytics.duckdb").read_bytes() == b"existing"
+
+
+def test_dbt_gold_task_still_falls_back_to_a_full_refresh_when_a_build_is_loaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _materialize_with_failing_incremental(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
+    )
+    assert [bool(call.get("full_refresh")) for call in calls] == [False, True]
