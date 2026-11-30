@@ -1,0 +1,9 @@
+n1 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=peak,name=Named%20%Peak,ele=1234%20%m x1.5 y42.5
+n2 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=peak,ele=2000 x1.6 y42.6
+n3 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=saddle,mountain_pass=yes,name=Col x1.7 y42.7
+n4 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tmountain_pass=no,name=NotPass x1.8 y42.8
+n5 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Thighway=path,mountain_pass=yes,name=Road%20%Pass x1.9 y42.9
+n6 v1 dV c1 t2026-01-01T00:00:00Z i1 uX T x1.0 y42.0
+n7 v1 dV c1 t2026-01-01T00:00:00Z i1 uX T x1.1 y42.1
+n8 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=volcano,name=Volc x1.2 y42.2
+w10 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=peak,name=WayPeak Nn6,n7
