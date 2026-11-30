@@ -28,13 +28,24 @@ on most routes.
 - Films and the share page show the Summit Name instead of the climb category. The
   category stays in the data model, the API and the editor, where it rates and colours
   climbs.
-- A Climb without a Summit Name gets no map pin in the film.
+- A Climb without a Summit Name gets no map pin in the film and no climb callout. The
+  camera keyframe at the Climb stays, without a label. The share page still lists it, with
+  the summit elevation only, because the list is used to seek the film.
 - A Summit Name is the name of a mapped peak, mountain pass or saddle at the Climb Summit;
   passes and saddles count because a road climb usually ends on a pass.
+- A feature matches when it is within 300 m of the Climb Summit and, if it has an elevation
+  tag, its elevation is within 100 m of the summit elevation; the nearest match wins. The
+  OSM `name` tag is used as is, in the local language, independent of the interface
+  language.
 - Summit Names come from OpenStreetMap (`natural=peak`, `natural=saddle`,
   `mountain_pass=yes` with a name), extracted by the same country-by-country Geofabrik
-  build that produces the Marked Trail tiles, into a reference file that the Climb model
-  reads. The lookup is part of the data pipeline, so renders never need the network.
+  build that produces the Marked Trail tiles. The build publishes the reference file to the
+  shared object store next to the tiles, and Airflow downloads it before a dbt run when its
+  version changed. The lookup is part of the data pipeline, so renders never need the
+  network.
+- Coverage is the Europe of that build. The built-in list of 70 passes is removed.
+- A new version of the reference file recomputes the Climbs of all stages on the next dbt
+  run, so existing projects get Summit Names without user action.
 
 ## Considered options
 
@@ -49,4 +60,5 @@ on most routes.
 ## Consequences
 
 - Summit Names are only as complete as OpenStreetMap; unnamed features give no name.
+- Climbs outside Europe have no Summit Name, so films there show no climb pins or callouts.
 - The reference file must be rebuilt to pick up new names, like the Marked Trail tiles.
