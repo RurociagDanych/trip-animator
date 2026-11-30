@@ -2,7 +2,7 @@
 
 > Purpose: Explain how to set up, run, integrate and maintain a self-hosted Trip Animator deployment.
 > Audience: operators
-> Last reviewed: 2026-11-29
+> Last reviewed: 2026-11-30
 
 Sections:
 
@@ -81,6 +81,10 @@ make marked-trails-local
 The target builds the builder image (osmium, Planetiler and the `trip-marked-trails` CLI), downloads the Geofabrik extract of `MARKED_TRAILS_REGION` (default `europe/andorra`), verifies its md5, and publishes the PMTiles build and `current.json` into `.tmp/marked-trails/store`. The tools are capped at one CPU and 3 GB of memory. A second build on the same day gets a numeric suffix (`2026-11-27-2`); `current.json` keeps the previous build id. To build a local `.osm.pbf` instead of downloading, run the image with `build-publish --extract <path>`.
 
 `make dev-web` serves the store at `/tiles/marked-trails/`, and `make dev-api` sets `MARKED_TRAILS_BASE_URL` to that path unless the environment sets it; `.env.example` leaves it empty. With `MARKED_TRAILS_BASE_URL` empty, the editor shows no Marked Trails toggle. With it set but no usable build (no `current.json`, a 403 or 404 answer, or an invalid pointer), the toggles are disabled with a "not published yet" message and no trail layers are added; if the request itself fails (network error, timeout after 10 seconds or a 5xx answer, after two retries), the message says the data could not be loaded. Saved trail types stay in the project and apply once a build is published. Publish a build with `make marked-trails-local` or the cloud build below to enable the toggles. `make test-marked-trails-image` runs the Docker test of the builder image on a committed fixture; `make test` skips it.
+
+### Summit Names
+
+Climb labels come from `summit_names.parquet`, published next to the PMTiles file of a Marked Trails build (see [Summit Names](specs/SUMMIT_NAMES_SPEC.md)). The API, the render worker and the Airflow dbt task read it through one loader in the telemetry package, from `MARKED_TRAILS_BASE_URL` (a root-relative base is resolved against `RENDER_BASE_URL`, as for the API's own `current.json` read). The loader downloads the file of a build once into a local cache, `trip-summit-names` in the temp directory unless `TRIP_SUMMIT_NAMES_CACHE_DIR` is set, keeps the current and the previous build, and re-reads `current.json` at most every 10 minutes per process. It checks the size and SHA-256 that the pointer carries. Without a base URL, a published build, summit fields in the pointer or a file in the build, Climbs have no Summit Name and nothing fails; a failed read keeps the last good build. The per-stage events cache records the build id, so the first read after a new build recomputes the stage. A Server Render uses the build pinned in its job (pinned only when the render has trail types selected) and the current build otherwise. The Airflow dbt task passes the cached file to dbt as the `summit_names_path` var.
 
 ### Marked Trails on AWS
 

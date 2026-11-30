@@ -12,7 +12,10 @@
 - Out of Scope
 - Further Notes
 
-Status: Draft. Decisions are recorded in [ADR 0004](../decisions/0004-summit-names-from-osm.md). Nothing is implemented yet.
+Status: Draft. Decisions are recorded in [ADR 0004](../decisions/0004-summit-names-from-osm.md), whose
+matching rule was revised on 2026-11-30. Reading Summit Names, matching a Climb Summit, existing
+projects, the API and manifest field and the dbt models are implemented. The build that
+publishes the file (PR #86) and the films and share page (PR #87) are not merged yet.
 
 ## Problem Statement
 
@@ -96,9 +99,13 @@ elevation, because the list is used to seek the film. The editor keeps showing c
 
 ### Matching a Climb Summit
 
-- A feature matches a Climb when it is within 300 m (great-circle distance) of the Climb
-  Summit and, if the feature has an elevation, it is within 100 m of the summit elevation.
-  The nearest match wins. Ties go to a pass, then a saddle, then a peak.
+- Candidates are the features within 500 m (great-circle distance) of the Climb Summit. The stage
+  track must pass within 150 m of the feature, measured from the feature to the nearest point of
+  the track segments of the Climb, from its start to 1 km after its end, for every kind. A peak
+  that has an elevation also needs `abs(ele_m - summit elevation) <= 30 m`; passes and saddles
+  have no elevation check because they lie on the road. The feature closest to the track wins.
+  Ties go to a pass, then a saddle, then a peak. The owner measured these thresholds on 75 real
+  climbs (see the ADR); they are named constants in one module of the telemetry package.
 - The Climb keeps its current `name` for the editor: the Summit Name when there is one,
   otherwise the generated "Climb 3 (1234m)". A new nullable field `summit_name` carries
   the Summit Name alone; films and the share page read only this field. The full field
@@ -147,18 +154,25 @@ elevation, because the list is used to seek the film. The editor keeps showing c
 Good tests here check behaviour through public entry points with small fixture files, not
 private helpers. The seams below are proposed.
 
-- Climb detection with a fixture Summit Names file: a peak at 250 m matches, one at 350 m
-  does not, an elevation 150 m off does not match, the nearest of two wins, a pass wins a
-  tie, and no file gives no Summit Name with the generated `name`. Prior art: the climb
-  tests in the telemetry package.
+- Climb detection with a fixture Summit Names file: a feature 140 m from the track matches and
+  one 160 m away does not, a feature more than 500 m from the Climb Summit is ignored, a peak
+  40 m higher than the summit does not match, a pass or saddle with a large elevation
+  difference still matches, the feature nearest to the track wins, ties go to pass, then
+  saddle, then peak, a track that returns past the feature after the 1 km tail is ignored, and
+  no file gives no Summit Name with the generated `name`. Prior art: the climb tests in the
+  telemetry package.
 - Marked Trails build with the fake tool runner: the second filter runs once per country,
   duplicates across countries collapse, and validation rejects an empty or 20% smaller
   file and leaves `current.json` unchanged. Prior art: the pipeline and regional tests of
   the Marked Trails package.
-- API highlights: a cached events entry with an older build id is recomputed, one with the
-  current id is reused. Prior art: the project highlight API tests.
-- dbt: the Climb model and the Python detection give the same Summit Names for the same
-  fixture. Prior art: the DuckDB and dbt tests in the telemetry package.
+- API highlights: a cached events entry with an older build id, or none while a build exists,
+  is recomputed, one with the current id is reused, and one is kept when no build is known.
+  Prior art: the project highlight API tests.
+- Server Render: the manifest uses the Summit Names of the build pinned in the render job and
+  the current build without a pin. Prior art: the worker manifest tests.
+- dbt: the Climb model and the Python detection give the same Summit Names, and the same
+  stage geo context `passes`, for the same fixture, and the dbt vars equal the Python
+  thresholds. Prior art: the DuckDB and dbt tests in the telemetry package.
 - Web layout: a property test over every export resolution (landscape, square and
   portrait) with all overlay kinds present and long Summit Names, plus an old-vs-new
   comparison for Climbs with short names. Canvas and director tests for unnamed Climbs (no
@@ -178,4 +192,5 @@ private helpers. The seams below are proposed.
 - OpenStreetMap holds about 1.12 million `natural=peak`, 81 thousand `natural=saddle` and
   40 thousand `mountain_pass=yes` features worldwide, named or not (taginfo, 2026-11-30).
   The size of the Europe file is not measured yet.
-- The 300 m and 100 m thresholds are not measured yet.
+- The 500 m, 150 m and 30 m thresholds come from the owner's measurement on 75 real climbs; the
+  original 300 m and 100 m thresholds are kept in the ADR as the first decision.

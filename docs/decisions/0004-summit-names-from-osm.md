@@ -51,6 +51,20 @@ on most routes.
 - Cached Climbs remember the build they were computed with and are recomputed on their next
   read after a new build, so existing projects get Summit Names without user action.
 
+**Revised 2026-11-30.** The owner replaced the matching rule above after measuring 75 real
+climbs: the true matches were 6 m (pass), 25 m (saddle), 99 m and 142 m (peaks) from the
+track, and the false names 217 to 342 m. The 300 m and 100 m text above is kept as the
+original decision; the rule in force is:
+
+- Candidates are the features within 500 m of the Climb Summit.
+- The stage track must pass within 150 m of the feature (point-to-segment distance over the
+  track segments of the Climb, from its start to 1 km after its end), for every kind.
+- A peak with an elevation tag also needs `abs(ele - summit elevation) <= 30 m`. Passes and
+  saddles have no elevation check, because they lie on the road.
+- The feature closest to the track wins; ties go to a pass, then a saddle, then a peak.
+- The thresholds are named constants in `trip_telemetry.summit_names`; the dbt project carries
+  the same values as vars, and a test keeps both equal.
+
 ## Considered options
 
 - Keep the built-in pass list only: no work, but most Climbs would stay unnamed.
