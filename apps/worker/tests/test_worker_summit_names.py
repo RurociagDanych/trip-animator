@@ -13,7 +13,7 @@ import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 from trip_object_store import LocalObjectStore
 from trip_telemetry import (
-    MARKED_TRAILS_PIN_KEY,
+    SUMMIT_NAMES_PIN_KEY,
     SummitNamesLoader,
     TrackPoint,
     build_silver_dataframe,
@@ -59,6 +59,7 @@ class _TrailStore:
         }
         current = self.files["builds/2026-11-30/summit_names.parquet"]
         self.pointer = {
+            "schema_version": 1,
             "current_build_id": "2026-11-30",
             "pmtiles_key": "builds/2026-11-30/marked-trails.pmtiles",
             "summit_names_key": "builds/2026-11-30/summit_names.parquet",
@@ -146,25 +147,76 @@ def _summit_name(
     return manifest.climbs[0].summit_name
 
 
+def _pin(trails: _TrailStore, build_id: str) -> dict[str, object]:
+    data = trails.files[f"builds/{build_id}/summit_names.parquet"]
+    return {
+        "build_id": build_id,
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size_bytes": len(data),
+    }
+
+
 def test_worker_manifest_uses_the_summit_names_of_the_pinned_build(
     prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
 ) -> None:
     store, stage, trails = prepared
-    pin = {
-        "build_id": "2026-11-23",
-        "pmtiles_key": "builds/2026-11-23/marked-trails.pmtiles",
-        "osm_data_date": None,
-        "base_url": BASE,
-    }
-    assert _summit_name(store, stage, {MARKED_TRAILS_PIN_KEY: pin}) == "Pinned name"
+    pin = _pin(trails, "2026-11-23")
+    assert _summit_name(store, stage, {SUMMIT_NAMES_PIN_KEY: pin}) == "Pinned name"
     assert not any(url.endswith("current.json") for url in trails.requests)
 
 
-def test_worker_manifest_without_a_pin_uses_the_current_build(
+def test_worker_manifest_rejects_a_pinned_file_that_fails_its_checksum(
     prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
 ) -> None:
-    store, stage, _ = prepared
-    assert _summit_name(store, stage, {}) == "Current name"
+    store, stage, trails = prepared
+    pin = {**_pin(trails, "2026-11-23"), "sha256": "0" * 64}
+    assert _summit_name(store, stage, {SUMMIT_NAMES_PIN_KEY: pin}) is None
+
+
+def test_worker_manifest_falls_back_to_the_current_build_when_the_pinned_file_is_gone(
+    prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
+) -> None:
+    store, stage, trails = prepared
+    pin = _pin(trails, "2026-11-23")
+    del trails.files["builds/2026-11-23/summit_names.parquet"]
+    assert _summit_name(store, stage, {SUMMIT_NAMES_PIN_KEY: pin}) == "Current name"
+
+
+def test_worker_manifest_without_a_pin_has_no_summit_name(
+    prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
+) -> None:
+    store, stage, trails = prepared
+    assert _summit_name(store, stage, {}) is None
+    assert trails.requests == []
+
+
+def test_worker_passes_its_settings_to_the_loader(
+    prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, stage, trails = prepared
+    seen: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    inner = SummitNamesLoader("", cache_dir=Path("/nonexistent"), transport=trails.transport())
+
+    def spy(*args: object, **kwargs: object) -> SummitNamesLoader:
+        seen.append((args, kwargs))
+        return inner
+
+    monkeypatch.setattr(runner, "summit_names_loader", spy)
+    runner._load_manifest_and_photo_assets(
+        None,  # type: ignore[arg-type]
+        job_id=uuid.uuid4(),
+        project_id=stage.project_id,
+        spec_json={"resolution": "1280x720", "duration_seconds": 5.0},
+        settings=WorkerSettings(
+            marked_trails_base_url="/tiles/marked-trails", render_base_url="http://web.test"
+        ),
+        store=store,
+        load_assets=False,
+    )
+    assert seen == [
+        (("/tiles/marked-trails",), {"render_origin": "http://web.test", "service": "worker"})
+    ]
 
 
 def test_worker_manifest_without_a_base_url_has_no_summit_name(

@@ -37,7 +37,7 @@ from trip_telemetry.stage_timeline import (
 from trip_telemetry.stage_timeline import (
     query_stage_telemetry_rows,
 )
-from trip_telemetry.summit_names import SummitNames
+from trip_telemetry.summit_names import SummitNames, SummitNamesMissing, SummitNamesPin
 
 logger = logging.getLogger(__name__)
 
@@ -245,8 +245,28 @@ def marked_trails_pin_from_spec_json(
         return None
 
 
+SUMMIT_NAMES_PIN_KEY = "summit_names_pin"
+
+
+def summit_names_pin_from_spec_json(spec_json: dict[str, object]) -> SummitNamesPin | None:
+    """Read the Summit Names pin the API stored next to the render spec, or None.
+
+    A malformed pin is dropped so that missing names never fail a render.
+    """
+    raw = spec_json.get(SUMMIT_NAMES_PIN_KEY)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return SummitNamesPin.model_validate(raw)
+    except ValidationError:
+        logger.warning("Ignoring malformed %s in render spec", SUMMIT_NAMES_PIN_KEY)
+        return None
+
+
 ACTIVITY_WEATHER_PIN_KEY = "activity_weather_pin"
-INTERNAL_SPEC_KEYS = frozenset({MARKED_TRAILS_PIN_KEY, ACTIVITY_WEATHER_PIN_KEY})
+INTERNAL_SPEC_KEYS = frozenset(
+    {MARKED_TRAILS_PIN_KEY, SUMMIT_NAMES_PIN_KEY, ACTIVITY_WEATHER_PIN_KEY}
+)
 WeatherStageState = Literal["ready", "needs_sync", "skipped"]
 WeatherSkipReason = Literal["no_data", "too_long", "unreadable"]
 
@@ -933,22 +953,38 @@ def build_render_bundle(
 
 
 class SummitNamesSource(Protocol):
-    """Where a render gets Summit Names: the current build or one pinned build."""
+    """Where a render gets Summit Names: one pinned build, or the current one as a fallback.
 
-    def current(self) -> SummitNames: ...
+    `warm` waits for the current build, which a render worker can afford.
+    """
 
-    def pinned(self, build_id: str) -> SummitNames: ...
+    def warm(self) -> SummitNames: ...
+
+    def pinned(self, build_id: str, *, sha256: str, size_bytes: int) -> SummitNames: ...
 
 
 def _summit_names_for_render(
     spec_json: dict[str, object], source: SummitNamesSource | None
 ) -> SummitNames | None:
-    """Summit Names of the build pinned in the render job, else the current build."""
-    if source is None:
+    """Summit Names of the build pinned in the render job, or None when there is no pin.
+
+    The worker never reads the pointer: the pin is what the editor was served at enqueue time.
+    When the pinned file is gone from the store the current build is used instead.
+    """
+    pin = summit_names_pin_from_spec_json(spec_json)
+    if source is None or pin is None:
         return None
-    pin = marked_trails_pin_from_spec_json(spec_json, trail_types_enabled=True)
     try:
-        return source.pinned(pin.build_id) if pin is not None else source.current()
+        return source.pinned(pin.build_id, sha256=pin.sha256, size_bytes=pin.size_bytes)
+    except SummitNamesMissing:
+        logger.warning(
+            "Pinned Summit Names build %s is gone, using the current build", pin.build_id
+        )
+    except Exception:
+        logger.warning("Summit Names unavailable for render manifest", exc_info=True)
+        return None
+    try:
+        return source.warm()
     except Exception:
         logger.warning("Summit Names unavailable for render manifest", exc_info=True)
         return None

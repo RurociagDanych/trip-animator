@@ -56,6 +56,7 @@ from trip_api.routers import (
     vault,
     weather,
 )
+from trip_api.summit_names import current_summit_names
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +126,10 @@ def create_app(
                 await asyncio.to_thread(ensure_local_gold_duckdb, store, cfg)
             except Exception as exc:
                 logger.warning("Startup Gold DuckDB sync skipped: %s", type(exc).__name__)
+        try:
+            await asyncio.to_thread(current_summit_names, cfg)
+        except Exception as exc:
+            logger.warning("Startup Summit Names warm-up skipped: %s", type(exc).__name__)
         heartbeat_stop = start_service_heartbeat("api")
         remote_task: asyncio.Task[None] | None = None
         if active_render_backend.is_remote and cfg.render_remote_dispatch_interval_s > 0:
