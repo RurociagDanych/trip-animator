@@ -1,6 +1,8 @@
 import type { ClimbCategory } from "../api/types";
 
-interface ObstacleRect {
+/** A rectangle a pin label must not touch; `ownerId` exempts the pin of that climb. */
+export interface PinLabelObstacle {
+  ownerId?: string;
   x: number;
   y: number;
   width: number;
@@ -88,13 +90,14 @@ export interface ClimbPinLabelCandidate {
  * Pins in `hiddenIds` (callout of the same climb visible) lose their label first. Among the
  * rest, the harder climb by category keeps its label when two overlap; ties go to the earlier
  * entry, so callers pass climbs in summit order. A label whose box touches an obstacle
- * rectangle (same space as the pins) is dropped and its pin keeps only the dot.
+ * rectangle (same space as the pins) is dropped and its pin keeps only the dot; an
+ * obstacle with `ownerId` does not block the label of its own climb.
  */
 export function resolveClimbPinLabels(
   pins: readonly ClimbPinLabelCandidate[],
   hiddenIds: ReadonlySet<string> = new Set(),
   metrics: PinLabelMetrics = SVG_PIN_LABEL_METRICS,
-  obstacles: readonly ObstacleRect[] = [],
+  obstacles: readonly PinLabelObstacle[] = [],
 ): Set<string> {
   const order = pins
     .map((pin, index) => ({ pin, index }))
@@ -120,6 +123,7 @@ export function resolveClimbPinLabels(
     if (overlaps) continue;
     const blocked = obstacles.some(
       (o) =>
+        o.ownerId !== pin.id &&
         box.left < o.x + o.width &&
         box.right > o.x &&
         box.top < o.y + o.height &&

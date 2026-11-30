@@ -15,7 +15,7 @@ import {
 } from "../lib/geo/layout";
 import { computeAdaptiveFollowCamera, evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
 import type { ActivePhotoDisplay, MatchedPhoto } from "../lib/geo/photos";
-import { estimateClimbCalloutWidth } from "../lib/geo/climb-names";
+import { DOM_PIN_LABEL_METRICS, estimateClimbCalloutWidth } from "../lib/geo/climb-names";
 import { TripStageCanvas, type TripStageCanvasHandle } from "../components/stage/TripStageCanvas";
 
 interface JumpToCall {
@@ -992,62 +992,201 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     expect(width).toBeLessThanOrEqual(200);
   });
 
-  it("draws no callout and no pin label for unnamed climbs and keeps the pin label of a named climb only after its callout is gone", () => {
-    const stage = makeStage();
-    const [named, other] = makeClimbs();
-    const climbs = [
-      { ...named!, summit_progress: 0.3, start_progress: 0.25, end_progress: 0.3, summit_lon: 0.51, summit_lat: 0.238 },
-      { ...other!, summit_name: null },
-    ];
-    const spec = createDefaultRenderSpecV2();
-    spec.camera_mode = "follow-marker";
-    spec.show_climb_callouts = true;
-    const { rerender } = render(
+  function namedClimb(
+    id: string,
+    summitName: string | null,
+    category: ClimbHighlightOut["category"],
+    summitProgress: number,
+    lon: number,
+    lat: number,
+  ): ClimbHighlightOut {
+    return {
+      ...makeClimbs()[0]!,
+      id,
+      name: `Generated ${id}`,
+      summit_name: summitName,
+      category,
+      start_progress: summitProgress - 0.03,
+      end_progress: summitProgress,
+      summit_progress: summitProgress,
+      summit_lon: lon,
+      summit_lat: lat,
+    };
+  }
+
+  function renderClimbFrame(
+    climbs: ClimbHighlightOut[],
+    progressRatio: number,
+    overrides: Partial<ReturnType<typeof createDefaultRenderSpecV2>> = {},
+    exact: { width: number; height: number } | null = { width: 1280, height: 720 },
+  ) {
+    const spec = { ...createDefaultRenderSpecV2(), show_climb_callouts: true, ...overrides };
+    return render(
       <TripStageCanvas
-        stages={[stage]}
+        stages={[makeStage()]}
         spec={spec}
-        progressRatio={0.95}
+        progressRatio={progressRatio}
         durationS={20}
         travelDurationS={20}
         climbs={climbs}
-        renderMode="deterministic"
-        exactSize={{ width: 1280, height: 720 }}
+        {...(exact ? { renderMode: "deterministic" as const, exactSize: exact } : {})}
       />,
     );
+  }
+
+  function labelRect(label: HTMLElement): Rect {
+    const width = (label.textContent ?? "").length * DOM_PIN_LABEL_METRICS.charPx;
+    return {
+      x: parseFloat(label.style.left) - width / 2,
+      y: parseFloat(label.style.top),
+      width,
+      height: DOM_PIN_LABEL_METRICS.height,
+    };
+  }
+
+  function labelledIds(): string[] {
+    return screen
+      .queryAllByTestId(/^climb-pin-label-(?!layer$)/)
+      .map((el) => el.getAttribute("data-testid")!.replace("climb-pin-label-", ""))
+      .sort();
+  }
+
+  it("draws no callout, leader or pin label for an unnamed climb", () => {
+    const [named, other] = makeClimbs();
+    renderClimbFrame([named!, { ...other!, summit_name: null }], 0.95, { camera_mode: "follow-marker" });
     expect(screen.queryByTestId("climb-callout-climb-2")).not.toBeInTheDocument();
     expect(screen.queryByTestId("climb-leader-climb-2")).not.toBeInTheDocument();
     expect(screen.queryByTestId("climb-pin-label-climb-2")).not.toBeInTheDocument();
+  });
 
-    rerender(
-      <TripStageCanvas
-        stages={[stage]}
-        spec={spec}
-        progressRatio={0.31}
-        durationS={20}
-        travelDurationS={20}
-        climbs={climbs}
-        renderMode="deterministic"
-        exactSize={{ width: 1280, height: 720 }}
-      />,
-    );
-    expect(screen.getByTestId("climb-callout-climb-1")).toBeInTheDocument();
-    expect(screen.queryByTestId("climb-pin-label-climb-1")).not.toBeInTheDocument();
+  it("shows the pin label again in the same camera mode once summit plus callout duration has passed", () => {
+    const climbs = [namedClimb("A", "Fictional Alpha", "Cat 1", 0.3, 0.51, 0.238)];
+    const spec = { camera_mode: "follow-marker" as const, climb_callout_duration_s: 0.3 };
+    const during = renderClimbFrame(climbs, 0.3 + 0.1 / 20, spec);
+    expect(screen.getByTestId("climb-callout-A")).toBeInTheDocument();
+    expect(screen.queryByTestId("climb-pin-label-A")).not.toBeInTheDocument();
+    during.unmount();
+    renderClimbFrame(climbs, 0.4, spec);
+    expect(screen.queryByTestId("climb-callout-A")).not.toBeInTheDocument();
+    expect(screen.getByTestId("climb-pin-label-A")).toHaveTextContent("Fictional Alpha");
+  });
 
-    rerender(
-      <TripStageCanvas
-        stages={[stage]}
-        spec={{ ...spec, camera_mode: "fit-track" }}
-        progressRatio={0.95}
-        durationS={20}
-        travelDurationS={20}
-        climbs={climbs}
-        renderMode="deterministic"
-        exactSize={{ width: 1280, height: 720 }}
-      />,
-    );
-    expect(screen.queryByTestId("climb-callout-climb-1")).not.toBeInTheDocument();
-    expect(screen.getByTestId("climb-pin-label-climb-1")).toHaveTextContent("Fictional Alpha");
-    expect(screen.queryByTestId("climb-pin-label-climb-2")).not.toBeInTheDocument();
+  it("fades the pin label with the callout: hidden while fading in and holding, 1 - callout opacity while fading out, full after", () => {
+    const climbs = [namedClimb("A", "Fictional Alpha", "Cat 1", 0.3, 0.51, 0.238)];
+    const spec = { camera_mode: "fit-track" as const, climb_callout_duration_s: 4 };
+    for (const progress of [0.305, 0.4]) {
+      const frame = renderClimbFrame(climbs, progress, spec);
+      expect(screen.getByTestId("climb-callout-A")).toBeInTheDocument();
+      expect(screen.queryByTestId("climb-pin-label-A")).not.toBeInTheDocument();
+      frame.unmount();
+    }
+
+    const fading = renderClimbFrame(climbs, 0.515, spec);
+    const calloutOpacity = parseFloat(screen.getByTestId("climb-callout-A").style.opacity);
+    expect(calloutOpacity).toBeGreaterThan(0.05);
+    expect(calloutOpacity).toBeLessThan(0.95);
+    expect(parseFloat(screen.getByTestId("climb-pin-label-A").style.opacity)).toBeCloseTo(1 - calloutOpacity, 2);
+    fading.unmount();
+
+    renderClimbFrame(climbs, 0.53, spec);
+    expect(screen.queryByTestId("climb-callout-A")).not.toBeInTheDocument();
+    expect(parseFloat(screen.getByTestId("climb-pin-label-A").style.opacity)).toBe(1);
+  });
+
+  it("never draws a pin label on top of another climb's visible callout", () => {
+    for (const mode of ["follow-marker", "fit-track"] as const) {
+      for (const [dLon, dLat] of [[0.004, 0.0012], [0.008, 0.0024], [0.012, 0.0036], [0.02, 0.006]] as const) {
+        const climbs = [
+          namedClimb("A", "Passo Fictional Uno", "Cat 2", 0.3, 0.51, 0.238),
+          namedClimb("B", "Passo Fictional Due", "Cat 3", 0.32, 0.51 + dLon, 0.238 + dLat),
+        ];
+        const frame = renderClimbFrame(climbs, 0.325, { camera_mode: mode, climb_callout_duration_s: 0.3 });
+        const callout = screen.queryByTestId("climb-callout-B");
+        const label = screen.queryByTestId("climb-pin-label-A");
+        expect(screen.queryByTestId("climb-callout-A")).not.toBeInTheDocument();
+        if (callout && label) {
+          expect(rectsIntersect(labelRect(label), parsePxRect(callout))).toBe(false);
+        }
+        frame.unmount();
+      }
+    }
+  });
+
+  it("drops the pin label of an earlier climb whose box lands under the later climb's callout and keeps its dot", () => {
+    const climbs = [
+      namedClimb("A", "Passo Fictional Uno", "Cat 2", 0.3, 0.51, 0.238),
+      namedClimb("B", "Passo Fictional Due", "Cat 3", 0.32, 0.514, 0.2392),
+    ];
+    renderClimbFrame(climbs, 0.325, { camera_mode: "fit-track", climb_callout_duration_s: 0.3 });
+    expect(screen.getByTestId("climb-callout-B")).toBeInTheDocument();
+    expect(screen.queryByTestId("climb-pin-label-A")).not.toBeInTheDocument();
+  });
+
+  it("keeps pin labels clear of the statistics panel, elevation chart and colour legend", () => {
+    let labelled = 0;
+    for (let lonStep = 0; lonStep < 9; lonStep++) {
+      for (let latStep = 0; latStep < 9; latStep++) {
+        const climbs = [
+          namedClimb("A", "Passo Fictional", "Cat 2", 0.3, 0.25 + lonStep * 0.075, 0.08 + latStep * 0.04),
+        ];
+        const frame = renderClimbFrame(climbs, 0.95, {
+          camera_mode: "fit-track",
+          climb_callout_duration_s: 0.3,
+          elevation_chart_overlay: true,
+          color_by: "grade",
+        });
+        const label = screen.queryByTestId("climb-pin-label-A");
+        const solved = solveStageLayout(
+          mockState.solveInputs.at(-1) as Parameters<typeof solveStageLayout>[0],
+        );
+        const obstacles = [
+          ...solved.huds.map((hud) => hud?.rect),
+          solved.elevation?.rect,
+          solved.colorLegend?.rect,
+        ].filter((rect): rect is Rect => Boolean(rect));
+        expect(obstacles.length).toBeGreaterThan(1);
+        if (label) {
+          labelled += 1;
+          for (const rect of obstacles) {
+            expect(rectsIntersect(labelRect(label), rect)).toBe(false);
+          }
+        }
+        frame.unmount();
+      }
+    }
+    expect(labelled).toBeGreaterThan(10);
+    expect(labelled).toBeLessThan(81);
+  });
+
+  it("labels the same climbs in the half-scale preview as in the export frame", () => {
+    const resolution = "1920x1080" as const;
+    let differing = 0;
+    for (const dLon of [0.02, 0.03, 0.04, 0.05, 0.06, 0.08, 0.1]) {
+      const climbs = [
+        namedClimb("A", "Passo Uno", "Cat 2", 0.3, 0.51, 0.238),
+        namedClimb("B", "Passo Due", "Cat 3", 0.32, 0.51 + dLon, 0.238),
+      ];
+      const spec = { camera_mode: "fit-track" as const, resolution, climb_callout_duration_s: 0.3 };
+      const exact = renderClimbFrame(climbs, 0.95, spec, { width: 1920, height: 1080 });
+      const exportIds = labelledIds();
+      exact.unmount();
+      mockState.cameraForBoundsZoom = 9.5;
+      const preview = renderClimbFrame(climbs, 0.95, spec, null);
+      const previewIds = labelledIds();
+      preview.unmount();
+      mockState.cameraForBoundsZoom = 10.5;
+      expect(previewIds).toEqual(exportIds);
+      if (exportIds.length === 1) differing += 1;
+    }
+    expect(differing).toBeGreaterThan(0);
+  });
+
+  it("scales the pin label with the frame like the callouts do in the preview", () => {
+    const climbs = [namedClimb("A", "Passo Uno", "Cat 2", 0.3, 0.51, 0.238)];
+    renderClimbFrame(climbs, 0.95, { camera_mode: "fit-track", resolution: "1920x1080" }, null);
+    const layer = screen.getByTestId("climb-pin-label-layer");
+    expect(layer.style.transform).toBe("scale(0.5)");
+    expect(layer).toContainElement(screen.getByTestId("climb-pin-label-A"));
   });
 
   it("fades climb callouts and leader lines in, holds, and removes them after climb_callout_duration_s, while keeping them permanently when duration is 0", () => {

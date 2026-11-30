@@ -64,6 +64,13 @@ describe("climb summit name helpers", () => {
     expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [miss])]).toEqual(["a"]);
   });
 
+  it("lets an obstacle owned by the same climb through", () => {
+    const pins = [{ id: "a", category: "Cat 2" as const, x: 200, y: 100, label: "Passo Fictional" }];
+    const own = { ownerId: "a", x: 190, y: 100 - PIN_LABEL_RISE_PX, width: 40, height: 10 };
+    expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [own])]).toEqual(["a"]);
+    expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [{ ...own, ownerId: "b" }])]).toEqual([]);
+  });
+
   it("measures DOM pin labels at 6.5 px per character and 12 px high", () => {
     expect(DOM_PIN_LABEL_METRICS.charPx).toBe(6.5);
     expect(DOM_PIN_LABEL_METRICS.height).toBe(12);

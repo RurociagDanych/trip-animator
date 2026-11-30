@@ -106,10 +106,18 @@ describe("SVG fallback climb pins show summit names", () => {
     expect(screen.queryByTestId("svg-climb-pin-blank")).not.toBeInTheDocument();
   });
 
-  it("labels a pin with the summit name cut to 18 characters and hides it while its callout is visible", () => {
+  it("labels a pin with the summit name cut to 18 characters", () => {
     renderAt(1, [climb("early", "Passo di Giau e Falzarego", "Cat 2", 0.3, 0.52, 0.24)]);
     const pin = screen.getByTestId("svg-climb-pin-early");
     expect(within(pin).getByText("Passo di Giau e F\u2026")).toBeInTheDocument();
+  });
+
+  it("shows the pin label right after the summit in follow-marker mode because no callout is drawn without WebGL", () => {
+    renderAt(0.31, [climb("early", "Passo di Giau e Falzarego", "Cat 2", 0.3, 0.52, 0.24)]);
+    expect(screen.queryByTestId("climb-callout-early")).not.toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("svg-climb-pin-early")).getByText("Passo di Giau e F\u2026"),
+    ).toBeInTheDocument();
   });
 
   it("keeps the label of the harder climb when two pin labels overlap and leaves only the dot on the other", () => {
