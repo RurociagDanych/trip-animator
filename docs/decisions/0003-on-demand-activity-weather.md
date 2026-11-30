@@ -52,7 +52,7 @@ bills 24 records per cell and day, even when the trip needs a few hours of it, s
 larger cell keeps the number of cell-days of a trip small, and the hours of the day that
 have ended are cached at once. The stored plans of all stages are re-planned once because
 the cell size is part of the plan fingerprint. Hours that have not ended are forecasts and
-are never cached. A stage with a planned hour that has ended and has no cache row is
+are never cached. A stage with a planned hour that has ended and has no cache row of the current tag is
 reported as `needs_sync`, so the editor starts a sync that fetches the day again; hours
 that have not ended do not count. Cache rows carry a method tag (provider name plus
 method version) in the provider column and only rows with the current tag are read.

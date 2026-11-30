@@ -152,7 +152,8 @@ comes from Visual Crossing and is credited next to the weather metrics.
   provider left out gets an empty row once it ended at least 6 hours before the fetch, so
   the day is complete and is not billed again; a younger missing hour and hours that have
   not ended are not stored. A day is queued only when it lacks a planned hour that has
-  ended, so a sync never fetches a day that cannot gain a row.
+  ended, and a sync never fetches a cell-day twice: a day with a current-tag row fetched
+  at or after the creation of the sync is skipped by the later slices of that sync.
   Rows are inserted with a conflict-ignoring insert, so two workers fetching one day do
   not fail each other. A second stage in the same cell and day, in this or
   another sync, needs no new call. One day fetch is the unit of work for the time budget.
@@ -213,7 +214,8 @@ comes from Visual Crossing and is credited next to the weather metrics.
   film. Only an enabled Statistics Panel counts as using a weather metric: a disabled
   panel pins no weather and does not change the content hash. The resolved weather is part
   of the content hash only when a panel uses a weather metric, so other renders keep their
-  hash.
+  hash. The hash covers the pinned samples of each stage and not its sync state, which
+  changes with the clock.
 - Enqueueing a Server Render whose spec uses weather is rejected with 409 while the
   project's Weather Sync is queued or running, because the film would freeze the hours
   delivered so far. The quote stays allowed. The export panel shows the message.
