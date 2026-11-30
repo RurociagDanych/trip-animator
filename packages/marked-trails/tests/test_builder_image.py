@@ -8,7 +8,9 @@ import subprocess
 from collections import defaultdict
 from pathlib import Path
 
+import pyarrow.parquet as pq
 import pytest
+from trip_marked_trails.summit_names import SUMMIT_SCHEMA
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
@@ -16,6 +18,8 @@ FIXTURE_NAME = "andorra-marked-trails.osm.pbf"
 # Counted independently with osmium on the fixture: 22 relations match the route filter and
 # two of them are `type=superroute`, which the profile does not read.
 FIXTURE_ROUTE_RELATIONS = 20
+# Named peak, saddle and mountain pass nodes of the fixture, counted with osmium.
+FIXTURE_SUMMIT_NAMES = 2
 FIXTURE_OSM_DATA_DATE = "2026-11-26T21:21:01Z"
 BUILDER_IMAGE = os.environ.get(
     "MARKED_TRAILS_BUILDER_IMAGE", "trip-animator-marked-trails-builder:local"
@@ -215,7 +219,17 @@ def test_builder_image_publishes_fixture_pmtiles_and_pointer(
     assert pointer["pmtiles_key"] == "builds/2026-11-27/marked-trails.pmtiles"
     assert pointer["osm_data_date"] == FIXTURE_OSM_DATA_DATE
     assert pointer["marked_trail_count"] == FIXTURE_ROUTE_RELATIONS
+    assert pointer["summit_name_count"] == FIXTURE_SUMMIT_NAMES
+    assert pointer["summit_names_key"] == "builds/2026-11-27/summit_names.parquet"
+    summit_names = (store / pointer["summit_names_key"]).read_bytes()
+    assert len(summit_names) == pointer["summit_names_size_bytes"]
+    published = pq.read_table(store / pointer["summit_names_key"])
+    assert published.schema.equals(SUMMIT_SCHEMA)
+    assert published.num_rows == FIXTURE_SUMMIT_NAMES
+    assert set(published["kind"].to_pylist()) == {"pass"}
+    assert all(name.strip() for name in published["name"].to_pylist())
     assert not any(work.rglob("*.pmtiles")), "the work copy must be deleted after publishing"
+    assert not any(work.rglob("*.parquet")), "the Summit Names work copy must be deleted too"
     assert (FIXTURES_DIR / FIXTURE_NAME).is_file()
 
     pmtiles = (store / pointer["pmtiles_key"]).read_bytes()
@@ -382,7 +396,7 @@ def test_builder_image_keeps_the_newest_relation_across_different_sequence_numbe
     assert same["downloads"] == {"europe/one": 1, "europe/two": 1}
     assert same["merged"] == ["w10 v1", "w11 v1", "w12 v1", "r100 v3"]
     assert same["count"] == 1
-    assert same["files"] == ["marked-trails.pmtiles"]
+    assert same["files"] == ["marked-trails.pmtiles", "summit_names.parquet"]
 
     newer = summary["newer_relation"]
     assert newer["ok"], newer
@@ -390,7 +404,7 @@ def test_builder_image_keeps_the_newest_relation_across_different_sequence_numbe
     assert newer["merged"] == ["w10 v1", "w11 v1", "w12 v1", "r100 v4"]
     assert newer["count"] == 1
     assert newer["date"] == "2026-01-01T00:00:00Z"
-    assert newer["files"] == ["marked-trails.pmtiles"]
+    assert newer["files"] == ["marked-trails.pmtiles", "summit_names.parquet"]
 
 
 MANY_CHILDREN_SCRIPT = """
@@ -486,4 +500,92 @@ def test_builder_image_merges_many_children_under_the_memory_cap(
     assert summary["merges"] == merges
     assert summary["time_filters"] == 1
     assert summary["count"] == FIXTURE_ROUTE_RELATIONS
-    assert summary["files"] == ["marked-trails.pmtiles"]
+    assert summary["files"] == ["marked-trails.pmtiles", "summit_names.parquet"]
+
+
+SUMMIT_SEMANTICS_SCRIPT = """
+import json, subprocess
+from pathlib import Path
+from trip_marked_trails.pipeline import BuildTools, SubprocessToolRunner
+from trip_marked_trails.summit_names import extract_summit_names
+import pyarrow.parquet as pq
+
+work = Path("/work")
+extract = work / "in.osm.pbf"
+opl = "/fixtures/summit-names-semantics.osm.opl"
+subprocess.run(["osmium", "cat", "--overwrite", "-o", str(extract), opl], check=True)
+tools = BuildTools()
+count = extract_summit_names(
+    extract, work / "out.parquet", work / "scratch", tools, SubprocessToolRunner(tools)
+)
+print(json.dumps({
+    "count": count,
+    "rows": pq.read_table(work / "out.parquet").to_pylist(),
+    "left_over": sorted(p.name for p in (work / "scratch").iterdir()),
+}))
+"""
+
+
+def test_builder_image_extracts_only_named_peak_saddle_and_pass_nodes(
+    tmp_path: Path, builder_image: str
+) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+
+    result = subprocess.run(
+        [
+            "docker",
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "-v",
+            f"{work}:/work",
+            "-v",
+            f"{FIXTURES_DIR}:/fixtures:ro",
+            "--entrypoint",
+            "python",
+            builder_image,
+            "-c",
+            SUMMIT_SEMANTICS_SCRIPT,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr[-4000:]
+
+    summary = json.loads(result.stdout.strip().splitlines()[-1])
+    assert summary["count"] == 5
+    assert summary["left_over"] == []
+    assert summary["rows"] == [
+        {
+            "osm_id": 1,
+            "name": "Named Peak",
+            "kind": "peak",
+            "lat": 42.5,
+            "lon": 1.5,
+            "ele_m": 1234.0,
+        },
+        {"osm_id": 3, "name": "Col", "kind": "pass", "lat": 42.7, "lon": 1.7, "ele_m": None},
+        {
+            "osm_id": 5,
+            "name": "Road Pass",
+            "kind": "pass",
+            "lat": 42.9,
+            "lon": 1.9,
+            "ele_m": None,
+        },
+        {
+            "osm_id": 11,
+            "name": "Plain Saddle",
+            "kind": "saddle",
+            "lat": 43.1,
+            "lon": 2.1,
+            "ele_m": 2499.5,
+        },
+        {"osm_id": 12, "name": "Peak Pass", "kind": "pass", "lat": 43.2, "lon": 2.2, "ele_m": None},
+    ]

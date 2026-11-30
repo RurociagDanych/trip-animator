@@ -5,6 +5,7 @@ from typing import Any
 import boto3
 import pytest
 from botocore.exceptions import ClientError
+from summit_helpers import write_summit_parquet
 from trip_marked_trails.cli import main
 from trip_marked_trails.pipeline import BuildArtifact
 from trip_marked_trails.trail_store import (
@@ -110,8 +111,12 @@ def fake_build(region: str, work_dir: Path) -> BuildArtifact:
     work_dir.mkdir(parents=True, exist_ok=True)
     pmtiles = work_dir / "fake.pmtiles"
     pmtiles.write_bytes(PAYLOAD)
+    summits = write_summit_parquet(work_dir / "fake-summits.parquet", [1, 2, 3])
     return BuildArtifact(
-        pmtiles_path=pmtiles, osm_data_date="2026-11-26T20:21:03Z", marked_trail_count=3
+        pmtiles_path=pmtiles,
+        osm_data_date="2026-11-26T20:21:03Z",
+        marked_trail_count=3,
+        summit_names_path=summits,
     )
 
 
@@ -142,6 +147,7 @@ def test_s3_publish_writes_builds_and_pointer_under_the_prefix(tmp_path: Path) -
     assert code == 0
     assert sorted(client.objects) == [
         "marked-trails/builds/2026-11-27/marked-trails.pmtiles",
+        "marked-trails/builds/2026-11-27/summit_names.parquet",
         "marked-trails/current.json",
     ]
     pointer = json.loads(client.objects["marked-trails/current.json"])
@@ -156,6 +162,9 @@ def test_s3_publish_sets_content_types_and_cache_control(tmp_path: Path) -> None
     build = client.extra_args["marked-trails/builds/2026-11-27/marked-trails.pmtiles"]
     assert build["ContentType"] == "application/vnd.pmtiles"
     assert build["CacheControl"] == "public, max-age=31536000, immutable"
+    summits = client.extra_args["marked-trails/builds/2026-11-27/summit_names.parquet"]
+    assert summits["ContentType"] == "application/vnd.apache.parquet"
+    assert summits["CacheControl"] == "public, max-age=31536000, immutable"
     pointer = client.extra_args["marked-trails/current.json"]
     assert pointer["ContentType"] == "application/json"
     assert "no-cache" in pointer["CacheControl"]
@@ -245,6 +254,7 @@ def test_build_trail_store_rejects_an_unknown_backend() -> None:
 
 S3_ARGS = ("--store", "s3", "--s3-bucket", BUCKET)
 OLD_PMTILES = "marked-trails/builds/{}/marked-trails.pmtiles"
+OLD_SUMMITS = "marked-trails/builds/{}/summit_names.parquet"
 
 
 def test_s3_publish_prunes_builds_older_than_the_current_one(tmp_path: Path) -> None:
@@ -268,7 +278,9 @@ def test_s3_publish_prunes_builds_older_than_the_current_one(tmp_path: Path) -> 
 
     assert sorted(client.objects) == [
         OLD_PMTILES.format("2026-11-02"),
+        OLD_SUMMITS.format("2026-11-02"),
         OLD_PMTILES.format("2026-11-03"),
+        OLD_SUMMITS.format("2026-11-03"),
         "marked-trails/current.json",
     ]
 
@@ -285,6 +297,7 @@ def test_s3_publish_removes_a_short_upload_and_keeps_the_pointer(tmp_path: Path)
     assert client.objects["marked-trails/current.json"] == pointer_before
     assert sorted(client.objects) == [
         OLD_PMTILES.format("2026-11-27"),
+        OLD_SUMMITS.format("2026-11-27"),
         "marked-trails/current.json",
     ]
 

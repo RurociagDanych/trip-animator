@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 
 import pytest
+from summit_helpers import write_summit_parquet
 from trip_marked_trails import cli
 from trip_marked_trails.pipeline import BuildArtifact, BuildTools
 
@@ -18,7 +19,13 @@ class Calls:
         work_dir.mkdir(parents=True, exist_ok=True)
         pmtiles = work_dir / "marked-trails.pmtiles"
         pmtiles.write_bytes(b"PMTiles-fake")
-        return BuildArtifact(pmtiles_path=pmtiles, osm_data_date=None, marked_trail_count=2)
+        summits = write_summit_parquet(work_dir / "summit_names.parquet", [1, 2])
+        return BuildArtifact(
+            pmtiles_path=pmtiles,
+            osm_data_date=None,
+            marked_trail_count=2,
+            summit_names_path=summits,
+        )
 
     def run_regional_build(self, region: str, work_dir: Path, tools: BuildTools) -> BuildArtifact:
         self.regional.append((region, tools))

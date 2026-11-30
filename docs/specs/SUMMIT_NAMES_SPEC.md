@@ -13,9 +13,7 @@
 - Further Notes
 
 Status: Draft. Decisions are recorded in [ADR 0004](../decisions/0004-summit-names-from-osm.md), whose
-matching rule was revised on 2026-11-30. Reading Summit Names, matching a Climb Summit, existing
-projects, the API and manifest field and the dbt models are implemented. The build that
-publishes the file (PR #86) and the films and share page (PR #87) are not merged yet.
+matching rule was revised on 2026-11-30. Delivered so far: extraction and publication in the Marked Trails build (`summit_names.parquet` per build and four `summit_*` fields in `current.json`, see [Marked Trails spec](MARKED_TRAILS_SPEC.md#publication)), reading Summit Names, matching a Climb Summit, existing projects, the API and manifest field and the dbt models. The films and the share page (PR #87) are not merged yet.
 
 ## Problem Statement
 
