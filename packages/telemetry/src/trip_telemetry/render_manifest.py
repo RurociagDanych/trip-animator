@@ -975,8 +975,9 @@ def _summit_names_for_render(
 
     The worker never reads the pointer: the pin is what the editor was served at enqueue time.
     When the pinned file is gone from the store the current build is used instead. When it
-    cannot be loaded for now, `SummitNamesUnavailable` propagates so the job is retried and no
-    film without names is stored under the hash of the pin.
+    cannot be loaded for now, or the current build is still pending after that fallback,
+    `SummitNamesUnavailable` is raised so the job is retried and no film without names is
+    stored under the hash of the pin.
     """
     pin = summit_names_pin_from_spec_json(spec_json)
     if source is None or pin is None:
@@ -993,10 +994,13 @@ def _summit_names_for_render(
         logger.warning("Summit Names unavailable for render manifest", exc_info=True)
         return None
     try:
-        return source.warm()
+        current = source.warm()
     except Exception:
         logger.warning("Summit Names unavailable for render manifest", exc_info=True)
         return None
+    if current.pending:
+        raise SummitNamesUnavailable(pin.build_id)
+    return current
 
 
 def _detect_stage_climbs_safe(

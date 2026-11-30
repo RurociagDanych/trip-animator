@@ -176,3 +176,13 @@ def test_manifest_skips_summit_names_when_climb_callouts_are_off(
     source = _Source(_names("Colle Esempio", "2026-11-30"), {})
     assert _climbs(stage, store, source, {"show_climb_callouts": False}) == []
     assert source.calls == []
+
+
+def test_manifest_fails_when_the_fallback_to_the_current_build_is_still_pending(
+    stage_and_store: tuple[StageRecord, _Store],
+) -> None:
+    stage, store = stage_and_store
+    source = _Source(SummitNames.empty(pending=True), {})
+    with pytest.raises(SummitNamesUnavailable):
+        _climbs(stage, store, source, {SUMMIT_NAMES_PIN_KEY: _pin("2026-11-23")})
+    assert source.calls == ["pinned:2026-11-23:abab:1234", "warm"]
