@@ -44,6 +44,8 @@ _POINTER_PHASE_TIMEOUT_S = 1.0
 _FILE_DEADLINE_S = 120.0
 _FILE_PHASE_TIMEOUT_S = 10.0
 _POINTER_MAX_BYTES = 64 * 1024
+# CloudFront answers 403, not 404, for a key that does not exist in the bucket.
+_GONE_STATUSES = (403, 404)
 
 
 def summit_names_key(build_id: str) -> str:
@@ -484,7 +486,12 @@ class SummitNamesLoader:
                 self._client(_FILE_PHASE_TIMEOUT_S) as client,
                 client.stream("GET", self._url(summit_names_key(build_id))) as response,
             ):
-                if response.status_code == 404:
+                if response.status_code in _GONE_STATUSES:
+                    logger.warning(
+                        "Summit Names file is gone build=%s status=%s",
+                        build_id,
+                        response.status_code,
+                    )
                     raise _Missing
                 if response.status_code != 200:
                     raise ValueError(f"status {response.status_code}")

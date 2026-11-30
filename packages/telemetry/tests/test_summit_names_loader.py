@@ -808,3 +808,33 @@ def test_the_store_going_down_after_start_does_not_drop_the_local_build(
     store.pointer = None
     assert loader.current().build_id == "2026-11-30"
     assert store.count("summit_names.parquet") == 1
+
+
+def test_a_pinned_file_that_answers_403_is_missing_like_a_404(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    store.fail_status = 403
+    with pytest.raises(SummitNamesMissing):
+        _loader(store, tmp_path, clock).pinned("2026-11-23", **_checks(store, "2026-11-23"))
+
+
+def test_a_403_on_the_pointer_keeps_the_names_pending(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    original = store.transport()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("current.json"):
+            return httpx.Response(403)
+        return original.handle_request(request)
+
+    loader = SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=httpx.MockTransport(handler),
+        clock=clock,
+        spawn=_inline,
+    )
+    assert loader.current().pending
