@@ -1295,8 +1295,8 @@ def test_the_lost_worker_stores_only_ended_hours_and_keeps_existing_rows(
 ) -> None:
     world = World(sync_harness)
     world.add_stage(make_gpx(_START, 3, dlat=0.01))
-    job_id = world.queue_sync()
     _seed(sync_harness, range(0, 3), provider=WEATHER_METHOD_TAG, temperature_c=-7.0)
+    job_id = world.queue_sync()
 
     def another_worker_takes_the_claim(call_number: int) -> None:
         with sync_harness.session_factory() as db:
