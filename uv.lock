@@ -1984,12 +1984,14 @@ version = "0.1.0"
 source = { editable = "packages/marked-trails" }
 dependencies = [
     { name = "httpx" },
+    { name = "pyarrow" },
     { name = "trip-object-store" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.0" },
+    { name = "pyarrow", specifier = ">=18.1.0" },
     { name = "trip-object-store", editable = "packages/object-store" },
 ]
 

@@ -10,11 +10,15 @@ from dataclasses import asdict, dataclass, fields
 from datetime import UTC, date, datetime
 from pathlib import Path
 
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
+from pyarrow import ArrowInvalid
 from trip_object_store import ObjectStore
 
 from trip_marked_trails.pipeline import PMTILES_NAME, BuildArtifact
+from trip_marked_trails.summit_names import SUMMIT_NAMES_NAME, SUMMIT_SCHEMA
 
 PMTILES_CONTENT_TYPE = "application/vnd.pmtiles"
+PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
 POINTER_KEY = "current.json"
 POINTER_SCHEMA_VERSION = 1
 BUILD_CACHE_CONTROL = "public, max-age=31536000, immutable"
@@ -60,11 +64,20 @@ class CurrentPointer:
     built_at: str
     marked_trail_count: int | None = None
     last_build_id: str | None = None
+    summit_name_count: int | None = None
+    summit_names_key: str | None = None
+    summit_names_size_bytes: int | None = None
+    summit_names_sha256: str | None = None
 
 
 def build_pmtiles_key(build_id: str) -> str:
     """Return the store key of the PMTiles file of `build_id`."""
     return f"{BUILDS_PREFIX}{build_id}/{PMTILES_NAME}"
+
+
+def build_summit_names_key(build_id: str) -> str:
+    """Return the store key of the Summit Names file of `build_id`."""
+    return f"{BUILDS_PREFIX}{build_id}/{SUMMIT_NAMES_NAME}"
 
 
 def read_pointer(store: ObjectStore) -> CurrentPointer | None:
@@ -118,7 +131,9 @@ def check_pointer_before_prune(store: ObjectStore, pointer: CurrentPointer) -> N
     """Raise `PointerError` unless the pointer names a build that exists in the store.
 
     Pruning keeps only the build the pointer names, so a typo or a stale key would delete the
-    live build.
+    live build. The Summit Names fields are optional. When any is set, the key, size and checksum
+    must all be set, the key must belong to the current build and the object must exist. The
+    count may be removed by hand to reset the 20% baseline.
     """
     if not BUILD_ID_PATTERN.fullmatch(pointer.current_build_id):
         raise PointerError(f"current_build_id {pointer.current_build_id!r} is not a build id")
@@ -130,6 +145,30 @@ def check_pointer_before_prune(store: ObjectStore, pointer: CurrentPointer) -> N
         )
     if not store.exists(expected):
         raise PointerError(f"The current build object {expected!r} is not in the store")
+    _check_summit_names_fields(store, pointer)
+
+
+def _check_summit_names_fields(store: ObjectStore, pointer: CurrentPointer) -> None:
+    fields_set = [
+        pointer.summit_names_key,
+        pointer.summit_names_size_bytes,
+        pointer.summit_names_sha256,
+    ]
+    if all(value is None for value in fields_set) and pointer.summit_name_count is None:
+        return
+    if any(value is None for value in fields_set):
+        raise PointerError(
+            "summit_names_key, summit_names_size_bytes and summit_names_sha256 must be set "
+            "together, and summit_name_count needs them"
+        )
+    expected = build_summit_names_key(pointer.current_build_id)
+    if pointer.summit_names_key != expected:
+        raise PointerError(
+            f"summit_names_key {pointer.summit_names_key!r} does not match current_build_id "
+            f"{pointer.current_build_id!r} (expected {expected!r})"
+        )
+    if not store.exists(expected):
+        raise PointerError(f"The current Summit Names object {expected!r} is not in the store")
 
 
 def delete_superseded_builds(store: ObjectStore, pointer: CurrentPointer | None) -> list[str]:
@@ -156,10 +195,12 @@ def validate_build(
 ) -> None:
     """Raise `ValidationError` unless the build fits the budget and is close to the current build.
 
-    Size and trail count must be within `MAX_RELATIVE_CHANGE_PERCENT` of the current build.
-    Without a current build only the budget applies, and a current build without a recorded
-    trail count skips the count check. An empty file or a build without trails is always
-    rejected, as is a budget of zero or below.
+    Size, trail count and Summit Name count must be within `MAX_RELATIVE_CHANGE_PERCENT` of
+    the current build. Without a current build only the budget applies, and a current build
+    without a recorded trail or Summit Name count skips that count check, so the first build
+    with Summit Names is checked only for being non-empty. An empty file, a build without
+    trails, a Summit Names file with no rows or one that cannot be read is always rejected,
+    as is a budget of zero or below.
     """
     if size_budget_bytes <= 0:
         raise ValidationError(f"Size budget must be positive, got {size_budget_bytes}")
@@ -170,6 +211,9 @@ def validate_build(
         raise ValidationError(f"Build has {artifact.marked_trail_count} Marked Trail relations")
     if size > size_budget_bytes:
         raise ValidationError(f"Build is {size} bytes, over the budget of {size_budget_bytes}")
+    summit_name_count = _summit_name_rows(artifact.summit_names_path)
+    if summit_name_count <= 0:
+        raise ValidationError("Summit Names file has no rows")
     if current is None:
         return
     _check_within_change_limit("size", size, current.size_bytes)
@@ -177,6 +221,33 @@ def validate_build(
         _check_within_change_limit(
             "Marked Trail count", artifact.marked_trail_count, current.marked_trail_count
         )
+    if current.summit_name_count is not None:
+        _check_within_change_limit(
+            "Summit Name count", summit_name_count, current.summit_name_count
+        )
+
+
+_REQUIRED_SUMMIT_COLUMNS = ("osm_id", "name", "kind", "lat", "lon")
+
+
+def _summit_name_rows(path: Path) -> int:
+    try:
+        schema = pq.read_schema(path)
+        rows = int(pq.read_metadata(path).num_rows)
+    except (OSError, ArrowInvalid) as exc:
+        raise ValidationError(f"Summit Names file {path.name} cannot be read: {exc}") from exc
+    if not schema.equals(SUMMIT_SCHEMA):
+        raise ValidationError(
+            f"Summit Names file {path.name} does not have the expected columns: {schema}"
+        )
+    required = pq.read_table(path, columns=list(_REQUIRED_SUMMIT_COLUMNS))
+    for column in _REQUIRED_SUMMIT_COLUMNS:
+        nulls = required.column(column).null_count
+        if nulls:
+            raise ValidationError(
+                f"Summit Names file {path.name} has {nulls} empty values in column {column}"
+            )
+    return rows
 
 
 def _check_within_change_limit(name: str, new: int, current: int) -> None:
@@ -196,33 +267,33 @@ def publish_build(
     previous: CurrentPointer | None,
     size_budget_bytes: int = DEFAULT_SIZE_BUDGET_BYTES,
 ) -> CurrentPointer:
-    """Validate a built PMTiles file, upload it under a new prefix, then switch `current.json`.
+    """Validate the built files, upload them under a new prefix, then switch `current.json`.
 
-    `previous` is the pointer read once by the caller. Validation runs on the local file before
-    the upload, so a rejected build never reaches the store. A failed or short upload removes
-    its partial object. Once the pointer write starts the new build is never deleted: the
-    write may have reached the store, and a pointer naming a deleted build would break readers.
+    The PMTiles and Summit Names files share the prefix, so one build id covers both.
+    `previous` is the pointer read once by the caller. Validation runs on the local files
+    before the upload, so a rejected build never reaches the store. A failed or short upload
+    removes the objects of this build. Once the pointer write starts the new build is never
+    deleted: the write may have reached the store, and a pointer naming a deleted build would
+    break readers.
     """
     validate_build(artifact, previous, size_budget_bytes)
     size = artifact.pmtiles_path.stat().st_size
     sha256 = _sha256_file(artifact.pmtiles_path)
+    summit_size = artifact.summit_names_path.stat().st_size
+    summit_sha256 = _sha256_file(artifact.summit_names_path)
+    summit_name_count = _summit_name_rows(artifact.summit_names_path)
     build_id = allocate_build_id(store, build_date, previous)
     key = build_pmtiles_key(build_id)
+    summit_key = build_summit_names_key(build_id)
     try:
-        store.put_file(
-            key,
-            artifact.pmtiles_path,
-            content_type=PMTILES_CONTENT_TYPE,
-            cache_control=BUILD_CACHE_CONTROL,
-        )
-        stored_size = store.stat(key).size
-        if stored_size != size:
-            raise ValidationError(f"Uploaded object has {stored_size} bytes, expected {size}")
+        _upload(store, key, artifact.pmtiles_path, size, PMTILES_CONTENT_TYPE)
+        _upload(store, summit_key, artifact.summit_names_path, summit_size, PARQUET_CONTENT_TYPE)
     except BaseException:
-        try:
-            store.delete(key)
-        except Exception:
-            logger.exception("Could not delete the partial upload %s", key)
+        for uploaded in (key, summit_key):
+            try:
+                store.delete(uploaded)
+            except Exception:
+                logger.exception("Could not delete the partial upload %s", uploaded)
         raise
     pointer = CurrentPointer(
         region=region,
@@ -235,6 +306,10 @@ def publish_build(
         built_at=datetime.now(UTC).isoformat(timespec="seconds"),
         marked_trail_count=artifact.marked_trail_count,
         last_build_id=build_id,
+        summit_name_count=summit_name_count,
+        summit_names_key=summit_key,
+        summit_names_size_bytes=summit_size,
+        summit_names_sha256=summit_sha256,
     )
     payload = {"schema_version": POINTER_SCHEMA_VERSION, **asdict(pointer)}
     try:
@@ -247,6 +322,13 @@ def publish_build(
     except Exception as exc:
         raise PointerWriteError(f"Could not write {POINTER_KEY}: {exc}") from exc
     return pointer
+
+
+def _upload(store: ObjectStore, key: str, source: Path, size: int, content_type: str) -> None:
+    store.put_file(key, source, content_type=content_type, cache_control=BUILD_CACHE_CONTROL)
+    stored_size = store.stat(key).size
+    if stored_size != size:
+        raise ValidationError(f"Uploaded object has {stored_size} bytes, expected {size}")
 
 
 def _sha256_file(path: Path) -> str:
