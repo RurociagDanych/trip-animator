@@ -241,7 +241,7 @@ class SummitNamesLoader:
                 if pin is not None and order is not None:
                     candidates.append((order, pin))
         for _, pin in sorted(candidates, key=lambda item: item[0], reverse=True):
-            names = self._load_build(pin.build_id, pin.sha256, pin.size_bytes)
+            names = self._load_local(pin)
             if names is None:
                 continue
             with self._lock:
@@ -250,6 +250,24 @@ class SummitNamesLoader:
                     self._current_pin = pin
                     self._settled = True
             return
+
+    def _load_local(self, pin: SummitNamesPin) -> SummitNames | None:
+        """Names of a build from memory or disk only; never touches the network."""
+        with self._lock:
+            hit = self._loaded.get(pin.build_id)
+            if hit is not None:
+                self._loaded.move_to_end(pin.build_id)
+                return hit
+        path = self._cache_dir / pin.build_id / SUMMIT_NAMES_FILE
+        names = self._read_cached(path, pin.build_id, pin.sha256, pin.size_bytes)
+        if names is None:
+            return None
+        with self._lock:
+            self._loaded[pin.build_id] = names
+            while len(self._loaded) > KEPT_BUILDS:
+                self._loaded.popitem(last=False)
+        self._touch(pin.build_id)
+        return names
 
     @staticmethod
     def _read_verified(entry: Path) -> SummitNamesPin | None:
@@ -463,12 +481,12 @@ class SummitNamesLoader:
                 logger.warning(
                     "Dropping Summit Names cache that fails its checks build=%s", build_id
                 )
-                path.unlink(missing_ok=True)
+                _drop_cached(path)
                 return None
             return SummitNames.from_parquet(path, build_id)
         except Exception:
             logger.warning("Dropping unreadable Summit Names cache build=%s", build_id)
-            path.unlink(missing_ok=True)
+            _drop_cached(path)
             return None
 
     def _touch(self, build_id: str) -> None:
@@ -528,6 +546,9 @@ class SummitNamesLoader:
                 with contextlib.suppress(OSError):
                     if file.is_file():
                         builds.append((file.stat().st_mtime, entry))
+                    elif entry.is_dir() and entry.name not in in_use:
+                        (entry / VERIFIED_FILE).unlink(missing_ok=True)
+                        entry.rmdir()
         builds.sort(key=lambda item: item[0], reverse=True)
         keep = in_use | {entry.name for _, entry in builds[:KEPT_BUILDS]}
         for _, entry in builds:
@@ -577,6 +598,11 @@ def _make_pin(build_id: str, sha256: str, size_bytes: int) -> SummitNamesPin | N
         return SummitNamesPin(build_id=build_id, sha256=sha256, size_bytes=size_bytes)
     except ValueError:
         return None
+
+
+def _drop_cached(path: Path) -> None:
+    path.unlink(missing_ok=True)
+    (path.parent / VERIFIED_FILE).unlink(missing_ok=True)
 
 
 def _sha256_file(path: Path) -> str:

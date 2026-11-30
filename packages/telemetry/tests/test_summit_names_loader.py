@@ -838,3 +838,58 @@ def test_a_403_on_the_pointer_keeps_the_names_pending(
         spawn=_inline,
     )
     assert loader.current().pending
+
+
+def _orphan_record(tmp_path: Path, store: FakeStore, build_id: str) -> Path:
+    store.add_build(build_id, FEATURES, publish=False)
+    folder = tmp_path / "cache" / build_id
+    folder.mkdir(parents=True)
+    (folder / "verified.json").write_text(json.dumps(_checks(store, build_id)))
+    return folder
+
+
+def _idle_loader(store: FakeStore, tmp_path: Path, clock: Clock) -> SummitNamesLoader:
+    return SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=store.transport(),
+        clock=clock,
+        spawn=lambda task: None,
+    )
+
+
+def test_adopting_a_local_build_never_downloads_a_file_that_is_gone(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    _orphan_record(tmp_path, store, "2026-11-30")
+    _orphan_record(tmp_path, store, "2026-11-23")
+    store.on_file = lambda: time.sleep(3)
+    started = time.monotonic()
+    names = _idle_loader(store, tmp_path, clock).current()
+    assert time.monotonic() - started < 1.0
+    assert names.pending
+    assert store.count("summit_names.parquet") == 0
+
+
+def test_a_cached_file_that_fails_its_check_is_deleted_with_its_record(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    _loader(store, tmp_path, clock).current()
+    folder = tmp_path / "cache" / "2026-11-30"
+    write_summit_names(
+        folder / "summit_names.parquet", [Feature(9, "Planted", "pass", 1.0, 0.0, None)]
+    )
+    _idle_loader(store, tmp_path, clock).current()
+    assert not (folder / "summit_names.parquet").exists()
+    assert not (folder / "verified.json").exists()
+
+
+def test_pruning_removes_folders_that_have_no_file(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    orphan = _orphan_record(tmp_path, store, "2026-11-09")
+    store.add_build("2026-11-30", FEATURES)
+    _loader(store, tmp_path, clock).current()
+    assert not orphan.exists()
+    assert _build_dirs(tmp_path) == ["2026-11-30"]
