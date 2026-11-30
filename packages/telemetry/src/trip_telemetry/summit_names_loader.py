@@ -131,9 +131,10 @@ class SummitNamesLoader:
     one background refresh, single-flight per build id. The first call, and every refresh
     that cannot read the pointer while nothing is loaded, use the newest build in the cache
     whose file still matches its `verified.json`, from disk only and never by downloading. The
-    cache directory is private to the service user, which is what makes that record trustworthy. Without such a build,
-    `current()` returns empty names marked `pending` until the first one is verified. A failed
-    download of a build is retried with exponential backoff. Without a base URL, or when the
+    cache directory is private to the service user, which is what makes that record
+    trustworthy. Without such a build, `current()` returns empty names marked `pending` until
+    the first one is verified. A failed download of the current build is retried with
+    exponential backoff. Without a base URL, or when the
     pointer names no usable build, the result is `SummitNames.empty()` and not pending. A
     failed pointer read keeps the last known pointer; a 404 pointer keeps the last good build.
     """
