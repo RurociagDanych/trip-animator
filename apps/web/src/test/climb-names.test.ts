@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   CLIMB_CALLOUT_MAX_W,
+  DOM_PIN_LABEL_METRICS,
+  PIN_LABEL_RISE_PX,
+  normalizeSummitName,
+  truncateToGraphemes,
   CLIMB_CALLOUT_MIN_W,
   estimateClimbCalloutWidth,
   resolveClimbPinLabels,
@@ -49,5 +53,56 @@ describe("climb summit name helpers", () => {
       { id: "easy", category: "Cat 4" as const, x: 110, y: 100, label: "Passo Fictional" },
     ];
     expect([...resolveClimbPinLabels(pins, new Set(["hard"]))]).toEqual(["easy"]);
+  });
+
+  it("drops a pin label that touches an obstacle rectangle and keeps the dot only", () => {
+    const pins = [{ id: "a", category: "Cat 2" as const, x: 200, y: 100, label: "Passo Fictional" }];
+    const top = 100 - PIN_LABEL_RISE_PX;
+    const hit = { x: 190, y: top, width: 40, height: 10 };
+    const miss = { x: 190, y: top - 60, width: 40, height: 10 };
+    expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [hit])]).toEqual([]);
+    expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [miss])]).toEqual(["a"]);
+  });
+
+  it("measures DOM pin labels at 6.5 px per character and 12 px high", () => {
+    expect(DOM_PIN_LABEL_METRICS.charPx).toBe(6.5);
+    expect(DOM_PIN_LABEL_METRICS.height).toBe(12);
+  });
+});
+
+describe("summit names that are not NFC", () => {
+  const nfd = (s: string) => s.normalize("NFD");
+  const cases = [
+    ["Polish", "Przełęcz pod Śnieżnikiem"],
+    ["Czech", "Sněžka a Sněžné jámy hřeben"],
+    ["Hungarian", "Kékes-tető és Galyatető hegygerinc"],
+  ] as const;
+
+  for (const [language, name] of cases) {
+    it(`cuts ${language} NFD names to 18 visible characters without losing accents`, () => {
+      const cut = truncatePinLabel(normalizeSummitName(nfd(name))!);
+      expect(cut).toBe(truncatePinLabel(name));
+      expect(cut.endsWith("\u2026")).toBe(true);
+      expect([...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(cut)]).toHaveLength(18);
+      expect(cut.normalize("NFC")).toBe(cut);
+    });
+  }
+
+  it("never leaves a space before the ellipsis", () => {
+    expect(truncatePinLabel("Abcdefghijklmnop qrstuvwxyz")).toBe("Abcdefghijklmnop\u2026");
+  });
+
+  it("normalises to NFC, trims, and returns null for blank or missing names", () => {
+    expect(normalizeSummitName(nfd("Śnieżnik  "))).toBe("Śnieżnik");
+    expect(normalizeSummitName("   ")).toBeNull();
+    expect(normalizeSummitName(null)).toBeNull();
+    expect(normalizeSummitName(undefined)).toBeNull();
+  });
+
+  it("truncates by grapheme without splitting a surrogate pair or a combining sequence", () => {
+    const emoji = "\u{1F3D4}".repeat(5);
+    expect(truncateToGraphemes(emoji, 3)).toBe("\u{1F3D4}".repeat(3));
+    expect(truncateToGraphemes(nfd("ęęęę"), 2)).toBe(nfd("ęę"));
+    expect(truncateToGraphemes("short", 64)).toBe("short");
   });
 });

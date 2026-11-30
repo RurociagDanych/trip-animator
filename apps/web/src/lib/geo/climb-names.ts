@@ -1,5 +1,12 @@
 import type { ClimbCategory } from "../api/types";
 
+interface ObstacleRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export const CLIMB_CALLOUT_MIN_W = 136;
 export const CLIMB_CALLOUT_MAX_W = 200;
 export const CLIMB_PIN_LABEL_MAX_CHARS = 18;
@@ -28,11 +35,32 @@ export function estimateClimbCalloutWidth(name: string, elevLabel: string): numb
   return Math.min(CLIMB_CALLOUT_MAX_W, Math.max(CLIMB_CALLOUT_MIN_W, stepped));
 }
 
-/** Cuts a summit name to the pin label length, ending in an ellipsis when it was longer. */
+function splitGraphemes(text: string): string[] {
+  const segmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+  return Array.from(segmenter.segment(text), (part) => part.segment);
+}
+
+/** Cuts text to at most `max` user-perceived characters without splitting a grapheme. */
+export function truncateToGraphemes(text: string, max: number): string {
+  const graphemes = splitGraphemes(text);
+  return graphemes.length <= max ? text : graphemes.slice(0, max).join("");
+}
+
+/**
+ * Returns the summit name in NFC with surrounding whitespace removed, or null when missing or blank.
+ *
+ * OSM names are not guaranteed NFC; normalising once at the entry keeps widths and cuts consistent.
+ */
+export function normalizeSummitName(raw: string | null | undefined): string | null {
+  const name = raw?.normalize("NFC").trim();
+  return name ? name : null;
+}
+
+/** Cuts a summit name to the pin label length by grapheme, ending in an ellipsis when it was longer. */
 export function truncatePinLabel(name: string): string {
-  const chars = Array.from(name);
-  if (chars.length <= CLIMB_PIN_LABEL_MAX_CHARS) return name;
-  return `${chars.slice(0, CLIMB_PIN_LABEL_MAX_CHARS - 1).join("")}\u2026`;
+  const graphemes = splitGraphemes(name);
+  if (graphemes.length <= CLIMB_PIN_LABEL_MAX_CHARS) return name;
+  return `${graphemes.slice(0, CLIMB_PIN_LABEL_MAX_CHARS - 1).join("").trimEnd()}\u2026`;
 }
 
 export interface PinLabelMetrics {
@@ -43,7 +71,7 @@ export interface PinLabelMetrics {
 }
 
 export const SVG_PIN_LABEL_METRICS: PinLabelMetrics = { charPx: 4.4, height: 8, rise: 8 };
-export const DOM_PIN_LABEL_METRICS: PinLabelMetrics = { charPx: 6, height: 12, rise: 12 };
+export const DOM_PIN_LABEL_METRICS: PinLabelMetrics = { charPx: 6.5, height: 12, rise: 12 };
 export const PIN_LABEL_RISE_PX = DOM_PIN_LABEL_METRICS.rise + DOM_PIN_LABEL_METRICS.height;
 
 export interface ClimbPinLabelCandidate {
@@ -59,12 +87,14 @@ export interface ClimbPinLabelCandidate {
  *
  * Pins in `hiddenIds` (callout of the same climb visible) lose their label first. Among the
  * rest, the harder climb by category keeps its label when two overlap; ties go to the earlier
- * entry, so callers pass climbs in summit order.
+ * entry, so callers pass climbs in summit order. A label whose box touches an obstacle
+ * rectangle (same space as the pins) is dropped and its pin keeps only the dot.
  */
 export function resolveClimbPinLabels(
   pins: readonly ClimbPinLabelCandidate[],
   hiddenIds: ReadonlySet<string> = new Set(),
   metrics: PinLabelMetrics = SVG_PIN_LABEL_METRICS,
+  obstacles: readonly ObstacleRect[] = [],
 ): Set<string> {
   const order = pins
     .map((pin, index) => ({ pin, index }))
@@ -88,6 +118,14 @@ export function resolveClimbPinLabels(
         box.left < k.right && box.right > k.left && box.top < k.bottom && box.bottom > k.top,
     );
     if (overlaps) continue;
+    const blocked = obstacles.some(
+      (o) =>
+        box.left < o.x + o.width &&
+        box.right > o.x &&
+        box.top < o.y + o.height &&
+        box.bottom > o.y,
+    );
+    if (blocked) continue;
     kept.push(box);
     shown.add(pin.id);
   }

@@ -18,6 +18,7 @@ import type {
   TelemetryTimelinePoint,
   TransitionIcon,
 } from "../api/types";
+import { normalizeSummitName } from "./climb-names";
 import { circularMeanBearingDeg, computeBearingDeg } from "./camera";
 import { hexToRgbTuple } from "./format";
 import { type EvaluatedWeather, evaluateActivityWeather } from "./weather";
@@ -1124,7 +1125,7 @@ export function mapClimbsToTimelineProgress(
           id: climb.id,
           stageId: climb.stage_id,
           name: climb.name,
-          summitName: climb.summit_name?.trim() || null,
+          summitName: normalizeSummitName(climb.summit_name),
           category: climb.category,
           startDistM: climb.start_dist_m,
           endDistM: climb.end_dist_m,
@@ -1157,7 +1158,7 @@ export function mapClimbsToTimelineProgress(
         id: climb.id,
         stageId: climb.stage_id,
         name: climb.name,
-        summitName: climb.summit_name?.trim() || null,
+        summitName: normalizeSummitName(climb.summit_name),
         category: climb.category,
         startDistM: sb.startDist + climb.start_dist_m,
         endDistM: sb.startDist + climb.end_dist_m,

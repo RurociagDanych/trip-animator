@@ -898,7 +898,7 @@ describe("Route tests: DashboardPage, LoginPage, ForgotPasswordPage, ResetPasswo
                 id: "c-1",
                 stage_id: "s-1",
                 name: "Fictional Meridian Climb",
-                summit_name: "Fictional Meridian Pass",
+                summit_name: "Fictional Meridia\u0301n Pass",
                 category: "HC",
                 start_dist_m: 1000,
                 end_dist_m: 20_000,
@@ -1003,14 +1003,14 @@ describe("Route tests: DashboardPage, LoginPage, ForgotPasswordPage, ResetPasswo
 
       renderAtRoute("/share/embed-slug");
       expect(await screen.findByTestId("share-hero-kpis")).toHaveTextContent("25.0 km");
-      expect(await screen.findByText("Fictional Meridian Pass")).toBeInTheDocument();
+      expect(await screen.findByText("Fictional Meridi\u00e1n Pass")).toBeInTheDocument();
       expect(screen.queryByText("Fictional Meridian Climb")).not.toBeInTheDocument();
       expect(screen.queryByText("HC")).not.toBeInTheDocument();
       expect(screen.queryByText("Cat 3")).not.toBeInTheDocument();
       expect(screen.queryByText("Generated Unnamed Climb")).not.toBeInTheDocument();
       expect(screen.getByText("2758 m summit")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: /1234 m summit/ })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: /Fictional Meridian Pass/ })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Fictional Meridi\u00e1n Pass/ })).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("button", { name: /Copy embed/i }));
       expect(await screen.findByText(/Copied embed/i)).toBeInTheDocument();

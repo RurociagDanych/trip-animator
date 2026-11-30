@@ -1,3 +1,4 @@
+import { normalizeSummitName } from "../lib/geo/climb-names";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import {
@@ -553,7 +554,7 @@ export function ShareViewPage() {
               </div>
               <ul className="space-y-1.5">
                 {climbs.map((climb) => {
-                  const summitName = climb.summit_name?.trim();
+                  const summitName = normalizeSummitName(climb.summit_name);
                   const summitElev = formatElevation(climb.summit_elev_m, spec.units);
                   return (
                     <li key={climb.id}>
