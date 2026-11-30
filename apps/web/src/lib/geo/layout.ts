@@ -637,8 +637,6 @@ export interface SolveStageLayoutInput {
     bearing: number;
   };
   travelDurationS?: number;
-  /** Box in frame px that editor chrome covers; other overlays keep clear of it. */
-  editorChipRect?: Rect | null;
 }
 
 /**
@@ -655,7 +653,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     isPreview,
     hasActivePhoto,
     followCamera,
-    editorChipRect,
   } = input;
 
   const safeW = Math.max(240, Math.round(viewportW));
@@ -676,7 +673,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         0,
       )
     : null;
-  const cornerReserve = defaultWatermarkRect ?? editorChipRect ?? null;
+  const cornerReserve = defaultWatermarkRect;
 
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
   const hasActivityChip = evaluated.activeStage !== null;
@@ -877,7 +874,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
 
   const watermarkRect = placeWatermark(defaultWatermarkRect, placedHudRects);
-  const overlayCorner = watermarkRect ?? editorChipRect ?? null;
+  const overlayCorner = watermarkRect;
 
   let resolvedElevation: StageLayoutSolution["elevation"] = null;
   if (elevSize) {

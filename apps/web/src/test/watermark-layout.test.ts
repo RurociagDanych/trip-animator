@@ -73,7 +73,7 @@ function solve(
   h: number,
   position: PanelPosition,
   metricCount: number,
-  options: { isPreview?: boolean; elevation?: boolean; photo?: boolean; editorChipRect?: Rect | null } = {},
+  options: { isPreview?: boolean; elevation?: boolean; photo?: boolean } = {},
 ) {
   const spec = createDefaultRenderSpecV2();
   spec.camera_mode = "fit-track";
@@ -89,7 +89,6 @@ function solve(
     viewportH: h,
     isPreview: options.isPreview ?? true,
     hasActivePhoto: options.photo ?? false,
-    editorChipRect: options.editorChipRect,
   });
 }
 
@@ -164,43 +163,5 @@ describe("preview watermark placement", () => {
 
   it("returns no watermark box outside preview", () => {
     expect(solve(1080, 1920, "bottom", 5, { isPreview: false }).watermarkRect).toBeNull();
-  });
-});
-
-describe("editor resolution chip reservation", () => {
-  const chip = (w: number, h: number): Rect => ({ x: w - 12 - 146, y: h - 28 - 24, width: 146, height: 24 });
-
-  it("keeps the elevation overlay, photo card and legend off the reserved chip box", () => {
-    fc.assert(
-      fc.property(
-        fc.constantFrom(...SIZES),
-        fc.constantFrom(...POSITIONS),
-        fc.integer({ min: 1, max: 8 }),
-        ([w, h], position, count) => {
-          const editorChipRect = chip(w, h);
-          const layout = solve(w, h, position, count, {
-            isPreview: false,
-            elevation: true,
-            photo: true,
-            editorChipRect,
-          });
-          for (const box of [layout.elevation?.rect, layout.photoCard?.rect, layout.colorLegend?.rect]) {
-            if (box) expect(rectsIntersect(box, editorChipRect)).toBe(false);
-          }
-        },
-      ),
-      { numRuns: 300 },
-    );
-  });
-
-  it("changes nothing when no chip is reserved", () => {
-    const without = solve(1080, 1920, "bottom", 5, { isPreview: false, elevation: true, photo: true });
-    const withNull = solve(1080, 1920, "bottom", 5, {
-      isPreview: false,
-      elevation: true,
-      photo: true,
-      editorChipRect: null,
-    });
-    expect(withNull).toEqual(without);
   });
 });

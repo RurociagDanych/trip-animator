@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -14,6 +14,7 @@ import {
   type Rect,
 } from "../lib/geo/layout";
 import { computeAdaptiveFollowCamera, evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
+import type { ActivePhotoDisplay, MatchedPhoto } from "../lib/geo/photos";
 import { TripStageCanvas, type TripStageCanvasHandle } from "../components/stage/TripStageCanvas";
 
 interface JumpToCall {
@@ -27,7 +28,7 @@ interface JumpToCall {
 const mockState = vi.hoisted(() => ({
   jumpToCalls: [] as JumpToCall[],
   cameraForBoundsCalls: [] as { padding?: { top: number; bottom: number; left: number; right: number } }[],
-  solveInputs: [] as { editorChipRect?: unknown }[],
+  solveInputs: [] as unknown[],
   cameraForBoundsZoom: 10.5,
   cameraForBoundsCenter: [0.55, 0.25] as [number, number],
   zoom: 10.5,
@@ -1096,13 +1097,13 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       return spec;
     }
 
-    function renderFrame(spec: ReturnType<typeof frameSpec>, mode: "interactive" | "deterministic") {
+    function renderFrame(spec: ReturnType<typeof frameSpec>, mode: "interactive" | "deterministic", progressRatio = 0.5) {
       const [w, h] = spec.resolution.split("x").map(Number) as [number, number];
       return render(
         <TripStageCanvas
           stages={[makeStage()]}
           spec={spec}
-          progressRatio={0.5}
+          progressRatio={progressRatio}
           durationS={20}
           travelDurationS={20}
           renderMode={mode}
@@ -1179,7 +1180,11 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     function renderPortrait(
       patch: (spec: ReturnType<typeof frameSpec>) => void,
       progressRatio: number,
-      props: { climbs?: ClimbHighlightOut[] } = {},
+      props: {
+        climbs?: ClimbHighlightOut[];
+        matchedPhotos?: MatchedPhoto[];
+        activePhoto?: ActivePhotoDisplay;
+      } = {},
     ) {
       const spec = frameSpec("1080x1920", 5);
       patch(spec);
@@ -1193,6 +1198,8 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
             durationS={20}
             travelDurationS={20}
             climbs={props.climbs}
+            matchedPhotos={props.matchedPhotos}
+            activePhoto={props.activePhoto}
             renderMode="interactive"
           />,
         ),
@@ -1307,24 +1314,86 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       expect(parseFloat(watermark.style.top) + parseFloat(watermark.style.height) + 12).toBe(exportHudTop);
     });
 
-    it("reserves the editor resolution chip box in frame pixels only in the non-preview editor", () => {
+    it("lays the editor out like the export when the resolution chip is shown", () => {
+      const configure = (spec: ReturnType<typeof frameSpec>) => {
+        spec.show_chapter_cards = true;
+        spec.statistics_panels[0]!.position = "bottom";
+      };
+      const spec = frameSpec("1080x1920", 5);
+      configure(spec);
+      const exported = renderFrame(spec, "deterministic", 0.01);
+      const card = screen.getByTestId("chapter-card");
+      const expected = { left: card.style.left, top: card.style.top };
+      exported.unmount();
+
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(private readonly callback: () => void) {}
+          observe() {
+            this.callback();
+          }
+          disconnect() {}
+          unobserve() {}
+        },
+      );
+      const width = vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(303);
+      const height = vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(540);
+      try {
+        renderPortrait(configure, 0.01);
+        expect(scaleOf(layerOf("chapter-card"))).toBeLessThan(0.35);
+        const editorCard = screen.getByTestId("chapter-card");
+        expect({ left: editorCard.style.left, top: editorCard.style.top }).toEqual(expected);
+        expect(screen.getByTestId("editor-resolution-chip")).toBeInTheDocument();
+      } finally {
+        width.mockRestore();
+        height.mockRestore();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("stacks the resolution chip above the overlay layer", () => {
       renderPortrait(() => {}, 0.5);
+      const chip = screen.getByTestId("editor-resolution-chip");
+      expect(chip.className).toMatch(/(^|\s)z-30(\s|$)/);
+      expect(layerOf("statistics-hud").className).toMatch(/(^|\s)z-20(\s|$)/);
+    });
+
+    it("draws the photo card and its polaroid leader inside the scaled layer at the pin", () => {
+      const photo: MatchedPhoto = {
+        id: "photo-1",
+        caption: null,
+        width: 400,
+        height: 300,
+        takenAtUtc: null,
+        takenAtMs: null,
+        lat: 0.274,
+        lon: 0.632,
+        matchedPosition: [0.632, 0.274],
+        pinPosition: [0.632, 0.274],
+        matchedProgress: 0.1,
+        matchMethod: "gps",
+        src: "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+      };
+      renderPortrait(
+        (spec) => {
+          spec.show_photos = true;
+          spec.photo_card_style = "polaroid";
+        },
+        0.5,
+        {
+          matchedPhotos: [photo],
+          activePhoto: { photo, opacity: 1, scale: 1, kenBurnsScale: 1, elapsedInDisplayS: 1, displayDurationS: 3 },
+        },
+      );
       const scale = 960 / 1080;
-      const chip = lastSolveInput().editorChipRect as Rect;
-      expect(chip.width).toBeCloseTo(146 / scale, 6);
-      expect(chip.height).toBeCloseTo(24 / scale, 6);
-      expect(chip.x + chip.width).toBeCloseTo(1080 - 12 / scale, 6);
-      expect(chip.y + chip.height).toBeCloseTo(1920 - 28 / scale, 6);
-      cleanup();
-
-      renderPortrait((spec) => {
-        spec.is_preview = true;
-      }, 0.5);
-      expect(lastSolveInput().editorChipRect ?? null).toBeNull();
-      cleanup();
-
-      renderFrame(frameSpec("1080x1920", 5), "deterministic");
-      expect(lastSolveInput().editorChipRect ?? null).toBeNull();
+      expectScaledToFrame("photo-stop-card");
+      expectScaledToFrame("photo-leader");
+      const leader = screen.getByTestId("photo-leader");
+      const pin = projectLngLatToScreen([0.632, 0.274], [0.55, 0.25], 10.5, 0, 0, 960, 1707);
+      expect(pin.visible).toBe(true);
+      expect(parseFloat(leader.getAttribute("x1")!) * scale).toBeCloseTo(pin.x, 0);
+      expect(parseFloat(leader.getAttribute("y1")!) * scale).toBeCloseTo(pin.y, 0);
     });
 
     for (const resolution of FRAMES) {
