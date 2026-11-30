@@ -56,7 +56,11 @@ export interface HudPlacement {
   rect: Rect;
   slot: HudSlotId;
   scale: number;
+  /** Rows the panel is drawn in; always 1 for side panels. */
+  rows: HudRowCount;
 }
+
+export type HudRowCount = 1 | 2;
 
 export interface StageLayoutSolution {
   /** One entry per `spec.statistics_panels` item, in order; null when that panel is not drawn. */
@@ -86,6 +90,9 @@ export interface StageLayoutSolution {
 }
 
 const EDGE_MARGIN = 12;
+const WATERMARK_MARGIN_RIGHT = 12;
+const WATERMARK_MARGIN_BOTTOM = 28;
+const WATERMARK_PANEL_GAP = 12;
 const DEG2RAD = Math.PI / 180;
 // MapLibre standard vertical FOV ~36.87 deg -> cameraToCenterDistance = 1.5 * H
 const CAMERA_DISTANCE_FACTOR = 1.5;
@@ -198,12 +205,6 @@ export function projectLngLatToScreen(
   };
 }
 
-export interface MeasuredHudSize {
-  width: number;
-  height: number;
-  orientation?: "horizontal" | "vertical";
-}
-
 /** Unscaled height reserved below a panel for the provider caption, at panel scale 1. */
 export const WEATHER_CAPTION_HEIGHT_PX = 18;
 /** Minimum unscaled width of a panel with a weather metric, so the provider caption fits. */
@@ -266,41 +267,74 @@ export function estimateWeatherMetricWidth(metric: StatisticMetric, valueFontSiz
   }
 }
 
+/** Portrait and square frames draw the panel this much larger than landscape frames. */
+export const NARROW_FRAME_HUD_SCALE = 1.6;
+
+/** Panel size multiplier for a frame: 1.6 when the frame is not wider than tall, else 1. */
+export function hudFrameScaleFactor(frameW: number, frameH: number): number {
+  return frameH >= frameW ? NARROW_FRAME_HUD_SCALE : 1;
+}
+
+/** Padding in displayed px for a layout solved in frame px that is shown at `scale`. */
+export function scaleViewportPadding(padding: ViewportPadding, scale: number): ViewportPadding {
+  if (scale === 1) return padding;
+  return {
+    top: padding.top * scale,
+    bottom: padding.bottom * scale,
+    left: padding.left * scale,
+    right: padding.right * scale,
+  };
+}
+
+/** Splits metrics over two rows, the first row taking the extra one when the count is odd. */
+export function splitMetricsIntoTwoRows<T>(metrics: readonly T[]): [T[], T[]] {
+  const firstRowCount = Math.ceil(metrics.length / 2);
+  return [metrics.slice(0, firstRowCount), metrics.slice(firstRowCount)];
+}
+
 /**
  * Deterministic analytical footprint estimator for StatisticsHud,
  * quantized to 4px increments so fitBounds boundsKey does not jitter on digit changes.
  * Clamps effectiveScale so tall vertical rails fit inside shorter canvases without clipping.
  * A panel with a weather metric also reserves room for the provider caption drawn below it.
+ * A horizontal panel whose metrics do not fit in one row at the configured scale is split into
+ * two rows (see `splitMetricsIntoTwoRows`) and shrinks only if two rows still do not fit.
  */
 export function estimateStatisticsHudSize(
   config: StatisticsPanelConfig,
-  compact: boolean,
   hasActivityChip: boolean,
   viewportW = 1920,
-  measuredUnscaled?: MeasuredHudSize | null,
   viewportH = 1080,
-): { width: number; height: number; scale: number } {
-  const baseScale = compact ? Math.min(config.scale, 0.85) : config.scale;
-  const valueFontSize = Math.round(config.text_size * (compact ? 0.62 : 0.78));
+): { width: number; height: number; scale: number; rows: HudRowCount } {
+  const baseScale = config.scale * hudFrameScaleFactor(viewportW, viewportH);
+  const valueFontSize = Math.round(config.text_size * 0.78);
   const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
   const isHorizontal = config.position === "top" || config.position === "bottom";
-  const orientation: "horizontal" | "vertical" = isHorizontal ? "horizontal" : "vertical";
 
   let unscaledW: number;
   let unscaledH: number;
+  let rows: HudRowCount = 1;
 
   if (isHorizontal) {
     const metricWidth = Math.max(66, Math.round(valueFontSize * 4.4));
     const chipWidth = hasActivityChip ? 88 : 0;
-    const metricsW = config.metrics.reduce(
-      (sum, metric) => sum + Math.max(metricWidth, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
-      0,
-    );
-    const rawContentW =
-      32 + chipWidth + (hasActivityChip ? 20 : 0) + metricsW + Math.max(0, config.metrics.length - 1) * 20;
+    const rowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number =>
+      32 +
+      (withChip ? chipWidth + 20 : 0) +
+      metrics.reduce(
+        (sum, metric) => sum + Math.max(metricWidth, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
+        0,
+      ) +
+      Math.max(0, metrics.length - 1) * 20;
     const maxUnscaledW = Math.max(220, (viewportW - EDGE_MARGIN * 2) / Math.max(0.4, baseScale));
-    const rows = rawContentW > maxUnscaledW ? Math.ceil(rawContentW / maxUnscaledW) : 1;
-    unscaledW = Math.min(rawContentW, maxUnscaledW);
+    const singleRowW = rowWidth(config.metrics, hasActivityChip);
+    if (singleRowW <= maxUnscaledW || config.metrics.length < 2) {
+      unscaledW = singleRowW;
+    } else {
+      const [firstRow, secondRow] = splitMetricsIntoTwoRows(config.metrics);
+      rows = 2;
+      unscaledW = Math.max(rowWidth(firstRow, hasActivityChip), rowWidth(secondRow, false));
+    }
     const rowH = Math.ceil(labelFontSize * 1.25) + Math.ceil(valueFontSize * 1.25) + 4;
     unscaledH = 22 + rows * rowH + Math.max(0, rows - 1) * 6;
   } else {
@@ -312,16 +346,6 @@ export function estimateStatisticsHudSize(
     const chipH = hasActivityChip ? 26 : 0;
     const rowH = Math.ceil(labelFontSize * 1.25) + Math.ceil(valueFontSize * 1.25);
     unscaledH = 26 + chipH + (hasActivityChip ? 10 : 0) + config.metrics.length * rowH + Math.max(0, config.metrics.length - 1) * 10;
-  }
-
-  if (
-    measuredUnscaled &&
-    measuredUnscaled.width > 0 &&
-    measuredUnscaled.height > 0 &&
-    (!measuredUnscaled.orientation || measuredUnscaled.orientation === orientation)
-  ) {
-    unscaledW = Math.max(unscaledW, measuredUnscaled.width);
-    unscaledH = Math.max(unscaledH, measuredUnscaled.height);
   }
 
   const hasWeather = panelUsesWeatherMetric(config);
@@ -350,6 +374,7 @@ export function estimateStatisticsHudSize(
       ),
     ),
     scale: effectiveScale,
+    rows,
   };
 }
 
@@ -372,18 +397,12 @@ export function estimateColorLegendSize(
   };
 }
 
-export function estimateElevationOverlaySize(compact: boolean): { width: number; height: number } {
-  return compact ? { width: 234, height: 82 } : { width: 236, height: 84 };
+export function estimateElevationOverlaySize(): { width: number; height: number } {
+  return { width: 236, height: 84 };
 }
 
-export function estimateWatermarkSize(isPreview: boolean, compact: boolean): { width: number; height: number } | null {
-  if (isPreview) {
-    return { width: 192, height: 28 };
-  }
-  if (compact) {
-    return { width: 146, height: 24 };
-  }
-  return null;
+export function estimateWatermarkSize(isPreview: boolean): { width: number; height: number } | null {
+  return isPreview ? { width: 192, height: 28 } : null;
 }
 
 export function estimatePhotoCardSize(
@@ -405,24 +424,19 @@ export function estimatePhotoCardSize(
   return { width, height };
 }
 
-export function estimateChapterCardSize(
-  viewportW: number,
-  compact: boolean,
-): { width: number; height: number } {
+export function estimateChapterCardSize(viewportW: number): { width: number; height: number } {
   const width = Math.round(Math.min(340, Math.max(200, viewportW * 0.28)));
-  const height = compact ? 64 : 76;
-  return { width, height };
+  return { width, height: 76 };
 }
 
 export function estimateFinalePosterSize(
   viewportW: number,
   viewportH: number,
-  compact: boolean,
 ): { width: number; height: number } {
   const maxW = Math.max(200, viewportW - EDGE_MARGIN * 2);
   const maxH = Math.max(140, viewportH - EDGE_MARGIN * 2);
-  const width = Math.round(Math.min(maxW, compact ? 360 : 460));
-  const height = Math.round(Math.min(maxH, compact ? 200 : 250));
+  const width = Math.round(Math.min(maxW, 460));
+  const height = Math.round(Math.min(maxH, 250));
   return { width, height };
 }
 
@@ -587,13 +601,29 @@ function pointToRectMinDistSq(px: number, py: number, r: Rect): number {
   return dx * dx + dy * dy;
 }
 
+function placeWatermark(
+  defaultRect: Rect | null,
+  hudRects: readonly Rect[],
+): Rect | null {
+  if (!defaultRect) return null;
+  const covering = hudRects.filter((hud) => rectsIntersect(defaultRect, hud));
+  if (covering.length === 0) return defaultRect;
+  const isFree = (rect: Rect): boolean => !hudRects.some((hud) => rectsIntersect(rect, hud));
+  const topmost = Math.min(...covering.map((hud) => hud.y));
+  const candidates: Rect[] = [
+    { ...defaultRect, y: topmost - WATERMARK_PANEL_GAP - defaultRect.height },
+    { ...defaultRect, y: EDGE_MARGIN },
+    { ...defaultRect, x: EDGE_MARGIN, y: EDGE_MARGIN },
+  ];
+  return candidates.find((rect) => rect.y >= EDGE_MARGIN && isFree(rect)) ?? defaultRect;
+}
+
 export interface SolveStageLayoutInput {
   stages: readonly TimelineStage[];
   spec: RenderSpecV2;
   evaluated: EvaluatedTimelineState;
   viewportW: number;
   viewportH: number;
-  compact: boolean;
   isPreview: boolean;
   hasActivePhoto: boolean;
   hasActiveChapterCard?: boolean;
@@ -607,7 +637,6 @@ export interface SolveStageLayoutInput {
     bearing: number;
   };
   travelDurationS?: number;
-  measuredHudsUnscaled?: readonly (MeasuredHudSize | null | undefined)[] | null;
 }
 
 /**
@@ -621,30 +650,30 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     evaluated,
     viewportW,
     viewportH,
-    compact,
     isPreview,
     hasActivePhoto,
     followCamera,
-    measuredHudsUnscaled,
   } = input;
 
   const safeW = Math.max(240, Math.round(viewportW));
   const safeH = Math.max(240, Math.round(viewportH));
-  const gutter = compact ? 16 : 20;
+  const gutter = 20;
 
-  const wmSize = estimateWatermarkSize(isPreview || spec.is_preview, compact);
-  const watermarkRect: Rect | null = wmSize
+  const wmSize = estimateWatermarkSize(isPreview || spec.is_preview);
+  const defaultWatermarkRect: Rect | null = wmSize
     ? clampRectToViewport(
         {
-          x: safeW - EDGE_MARGIN - wmSize.width,
-          y: safeH - EDGE_MARGIN - wmSize.height,
+          x: safeW - WATERMARK_MARGIN_RIGHT - wmSize.width,
+          y: safeH - WATERMARK_MARGIN_BOTTOM - wmSize.height,
           width: wmSize.width,
           height: wmSize.height,
         },
         safeW,
         safeH,
+        0,
       )
     : null;
+  const cornerReserve = defaultWatermarkRect;
 
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
   const hasActivityChip = evaluated.activeStage !== null;
@@ -652,18 +681,16 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (!panel.enabled || panel.metrics.length === 0) return null;
     const size = estimateStatisticsHudSize(
       panel,
-      compact,
       hasActivityChip && index === chipPanelIndex,
       safeW,
-      measuredHudsUnscaled?.[index] ?? null,
       safeH,
     );
     const slot = positionToNominalSlot(panel.position);
     return { panel, size, slot, rect: slotToRect(slot, size.width, size.height, safeW, safeH) };
   });
 
-  const basePad = compact ? 32 : 48;
-  const elevSize = spec.elevation_chart_overlay ? estimateElevationOverlaySize(compact) : null;
+  const basePad = 48;
+  const elevSize = spec.elevation_chart_overlay ? estimateElevationOverlaySize() : null;
 
   const rawSafePad: ViewportPadding = {
     top: basePad,
@@ -786,7 +813,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       placedHudRects.some((placed) => rectsIntersect(rect, placed, 8));
     const markerBlocks = (rect: Rect): boolean => panel.collision_avoidance && markerHitsRect(rect);
 
-    let resolved: HudPlacement = { rect: nominalRect, slot: nominalSlot, scale: size.scale };
+    let resolved: HudPlacement = { rect: nominalRect, slot: nominalSlot, scale: size.scale, rows: size.rows };
     if (markerBlocks(nominalRect) || hitsPlaced(nominalRect)) {
       const candidateSlots = getSlotOrderForPreferred(nominalSlot);
       const slotDimensions = (slot: HudSlotId) => {
@@ -796,10 +823,8 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         }
         return estimateStatisticsHudSize(
           { ...panel, position: panelPos },
-          compact,
           hasActivityChip && planIndex === chipPanelIndex,
           safeW,
-          null,
           safeH,
         );
       };
@@ -821,7 +846,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         if (laterNominalRects.some((later) => rectsIntersect(rect, later, 8))) {
           score += 300;
         }
-        if (watermarkRect && rectsIntersect(rect, watermarkRect, 8)) {
+        if (cornerReserve && rectsIntersect(rect, cornerReserve, 8)) {
           score += 800;
         }
         if (slot !== nominalSlot) {
@@ -841,11 +866,15 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         rect: clampRectToViewport(bestRect, safeW, safeH, EDGE_MARGIN),
         slot: bestSlot,
         scale: bestDim.scale,
+        rows: bestDim.rows,
       };
     }
     huds.push(resolved);
     placedHudRects.push(resolved.rect);
   }
+
+  const watermarkRect = placeWatermark(defaultWatermarkRect, placedHudRects);
+  const overlayCorner = watermarkRect;
 
   let resolvedElevation: StageLayoutSolution["elevation"] = null;
   if (elevSize) {
@@ -874,7 +903,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       } else {
         // Flip to right side above watermark if left/bottom-left is blocked by HUD
         anchorLeft = false;
-        const wmTop = watermarkRect ? watermarkRect.y - 12 : safeH - EDGE_MARGIN;
+        const wmTop = overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN;
         elevRect = {
           x: safeW - EDGE_MARGIN - elevSize.width,
           y: Math.max(EDGE_MARGIN, wmTop - elevSize.height),
@@ -900,7 +929,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
-    if (watermarkRect) obstacles.push(watermarkRect);
+    if (overlayCorner) obstacles.push(overlayCorner);
 
     const lgW = legendSize.width;
     const lgH = legendSize.height;
@@ -930,7 +959,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       ]),
       {
         x: safeW - EDGE_MARGIN - lgW,
-        y: (watermarkRect ? watermarkRect.y - 10 : safeH - EDGE_MARGIN) - lgH,
+        y: (overlayCorner ? overlayCorner.y - 10 : safeH - EDGE_MARGIN) - lgH,
         width: lgW,
         height: lgH,
       },
@@ -990,7 +1019,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
-    if (watermarkRect) obstacles.push(watermarkRect);
+    if (overlayCorner) obstacles.push(overlayCorner);
 
     let markerScreen: { x: number; y: number } | null = null;
     if (followCamera) {
@@ -1027,7 +1056,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         corner: "bottom-right",
         rect: {
           x: safeW - EDGE_MARGIN - card.width,
-          y: (watermarkRect ? watermarkRect.y - 12 : safeH - EDGE_MARGIN) - card.height,
+          y: (overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN) - card.height,
           width: card.width,
           height: card.height,
         },
@@ -1122,13 +1151,13 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
   let resolvedChapterCard: StageLayoutSolution["chapterCard"] = null;
   if (activeChapter) {
-    const chSize = estimateChapterCardSize(safeW, compact);
+    const chSize = estimateChapterCardSize(safeW);
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
-    if (watermarkRect) obstacles.push(watermarkRect);
+    if (overlayCorner) obstacles.push(overlayCorner);
 
     const chapterCandidates: Rect[] = [
       {
@@ -1154,7 +1183,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       },
       {
         x: safeW - EDGE_MARGIN - chSize.width,
-        y: (watermarkRect ? watermarkRect.y - 12 : safeH - EDGE_MARGIN) - chSize.height,
+        y: (overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN) - chSize.height,
         width: chSize.width,
         height: chSize.height,
       },
@@ -1211,14 +1240,14 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     input.hasActiveFinalePoster ?? (spec.show_finale_poster && evaluated.progressRatio >= 0.999);
   let resolvedFinalePoster: StageLayoutSolution["finalePoster"] = null;
   if (activeFinale) {
-    const fpSize = estimateFinalePosterSize(safeW, safeH, compact);
+    const fpSize = estimateFinalePosterSize(safeW, safeH);
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
     if (resolvedChapterCard) obstacles.push(resolvedChapterCard.rect);
-    if (watermarkRect) obstacles.push(watermarkRect);
+    if (overlayCorner) obstacles.push(overlayCorner);
 
     const cx = Math.round((safeW - fpSize.width) / 2);
     const cy = Math.round((safeH - fpSize.height) / 2);
@@ -1300,8 +1329,8 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
 
   if (calloutTargets.length > 0) {
-    const pillW = compact ? 116 : 136;
-    const pillH = compact ? 28 : 32;
+    const pillW = 136;
+    const pillH = 32;
     const staticObstacles: Rect[] = [];
     staticObstacles.push(...placedHudRects);
     if (resolvedElevation) staticObstacles.push(resolvedElevation.rect);
@@ -1309,7 +1338,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (resolvedPhotoCard) staticObstacles.push(resolvedPhotoCard.rect);
     if (resolvedChapterCard) staticObstacles.push(resolvedChapterCard.rect);
     if (resolvedFinalePoster) staticObstacles.push(resolvedFinalePoster.rect);
-    if (watermarkRect) staticObstacles.push(watermarkRect);
+    if (overlayCorner) staticObstacles.push(overlayCorner);
 
     for (const target of calloutTargets) {
       const offsets: [number, number][] = [

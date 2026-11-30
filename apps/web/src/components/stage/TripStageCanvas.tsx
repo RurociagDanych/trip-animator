@@ -16,13 +16,13 @@ import {
 import maplibregl, { type Map as MapLibreMap } from "maplibre-gl";
 import { Protocol } from "pmtiles";
 import {
-  useCallback,
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  type ReactNode,
   type RefObject,
 } from "react";
 import {
@@ -53,7 +53,7 @@ import {
   firstDrawnStatisticsPanelIndex,
   projectLngLatToScreen,
   solveStageLayout,
-  type MeasuredHudSize,
+  scaleViewportPadding,
   type ViewportPadding,
 } from "../../lib/geo/layout";
 import {
@@ -737,6 +737,38 @@ async function preloadAndDecodeImages(urls: readonly string[]): Promise<void> {
   );
 }
 
+interface FrameLayerProps {
+  frame: { width: number; height: number };
+  scale: number;
+  zClass?: string;
+  testId?: string;
+  children: ReactNode;
+}
+
+/**
+ * Lays its children out in export-frame pixels and scales them to the displayed frame, so the
+ * editor preview draws overlays exactly like the export. At scale 1 it adds no element.
+ */
+function FrameLayer({ frame, scale, zClass, testId, children }: FrameLayerProps) {
+  if (scale === 1) {
+    return <>{children}</>;
+  }
+  return (
+    <div
+      data-testid={testId}
+      className={`pointer-events-none absolute left-0 top-0 ${zClass ?? ""}`}
+      style={{
+        width: `${frame.width}px`,
+        height: `${frame.height}px`,
+        transform: `scale(${scale})`,
+        transformOrigin: "top left",
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
 export function TripStageCanvas({
   stages,
   spec,
@@ -778,33 +810,6 @@ export function TripStageCanvas({
   const [webglAvailable] = useState<boolean>(() => isWebGlSupported());
   const [fitCamera, setFitCamera] = useState<FitCameraSnapshot | null>(null);
   const [manualCamera, setManualCamera] = useState<ManualCameraState | null>(null);
-  const [measuredHudSizes, setMeasuredHudSizes] = useState<(MeasuredHudSize | null)[]>([]);
-  const setMeasuredHudSizeAt = useCallback((index: number, size: MeasuredHudSize) => {
-    setMeasuredHudSizes((prev) => {
-      const current = prev[index];
-      if (
-        current &&
-        current.width === size.width &&
-        current.height === size.height &&
-        current.orientation === size.orientation
-      ) {
-        return prev;
-      }
-      const next = [...prev];
-      while (next.length <= index) next.push(null);
-      next[index] = size;
-      return next;
-    });
-  }, []);
-  const measureFirstHud = useCallback(
-    (size: MeasuredHudSize) => setMeasuredHudSizeAt(0, size),
-    [setMeasuredHudSizeAt],
-  );
-  const measureSecondHud = useCallback(
-    (size: MeasuredHudSize) => setMeasuredHudSizeAt(1, size),
-    [setMeasuredHudSizeAt],
-  );
-  const measureHudCallbacks = [measureFirstHud, measureSecondHud];
   const [observedSize, setObservedSize] = useState<{ width: number; height: number } | null>(null);
   const [containerFit, setContainerFit] = useState<{ width: number; height: number } | null>(null);
 
@@ -821,6 +826,12 @@ export function TripStageCanvas({
     const height = Math.round(width / aspect);
     return { width, height };
   }, [renderMode, exactSize, observedSize, fallbackResolution]);
+
+  const frameSize = useMemo(
+    () => (renderMode === "deterministic" && exactSize ? exactSize : fallbackResolution),
+    [renderMode, exactSize, fallbackResolution],
+  );
+  const overlayScale = viewportSize.width / Math.max(1, frameSize.width);
 
   useLayoutEffect(() => {
     if (renderMode === "deterministic" && exactSize) {
@@ -1189,7 +1200,7 @@ export function TripStageCanvas({
         viewportSize.height,
       );
       if (scr.visible) {
-        targets.push({ id: climb.id, screenX: scr.x, screenY: scr.y });
+        targets.push({ id: climb.id, screenX: scr.x / overlayScale, screenY: scr.y / overlayScale });
       }
     }
     return targets.length > 0 ? targets : undefined;
@@ -1200,20 +1211,21 @@ export function TripStageCanvas({
     activeClimbs,
     viewportSize.width,
     viewportSize.height,
+    overlayScale,
   ]);
 
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
 
+  const showEditorChip = renderMode === "interactive" && !isPreview && !spec.is_preview;
   const layout = useMemo(
     () =>
       solveStageLayout({
         stages,
         spec,
         evaluated,
-        viewportW: viewportSize.width,
-        viewportH: viewportSize.height,
-        compact: renderMode === "interactive",
-        isPreview: isPreview || spec.is_preview,
+        viewportW: frameSize.width,
+        viewportH: frameSize.height,
+        isPreview: isPreview || spec.is_preview || previewWatermark,
         hasActivePhoto: spec.photo_card_style !== "cinematic_stop" && Boolean(activePhoto?.photo.src),
         hasActiveChapterCard,
         hasActiveFinalePoster,
@@ -1223,22 +1235,22 @@ export function TripStageCanvas({
           spec.camera_mode === "follow-marker" && adaptiveFollow
             ? {
                 center: effectiveFollowCenter,
-                zoom: effectiveFollowZoom ?? adaptiveFollow.zoom,
+                zoom: (effectiveFollowZoom ?? adaptiveFollow.zoom) - Math.log2(overlayScale),
                 pitch: cameraFrame.pitch,
                 bearing: cameraFrame.bearing,
               }
             : undefined,
         travelDurationS,
-        measuredHudsUnscaled: renderMode === "interactive" ? measuredHudSizes : null,
       }),
     [
       stages,
       spec,
       evaluated,
-      viewportSize.width,
-      viewportSize.height,
-      renderMode,
+      frameSize.width,
+      frameSize.height,
+      overlayScale,
       isPreview,
+      previewWatermark,
       activePhoto,
       hasActiveChapterCard,
       hasActiveFinalePoster,
@@ -1250,8 +1262,12 @@ export function TripStageCanvas({
       cameraFrame.pitch,
       cameraFrame.bearing,
       travelDurationS,
-      measuredHudSizes,
     ],
+  );
+  const fitPadding = useMemo(() => scaleViewportPadding(layout.fitPadding, overlayScale), [layout.fitPadding, overlayScale]);
+  const followPadding = useMemo(
+    () => scaleViewportPadding(layout.followPadding, overlayScale),
+    [layout.followPadding, overlayScale],
   );
 
   const reachedPhotos = useMemo(() => {
@@ -1264,7 +1280,7 @@ export function TripStageCanvas({
     );
   }, [spec.show_photos, spec.visibility_mode, matchedPhotos, evaluated.progressRatio]);
 
-  const padKey = `${layout.fitPadding.top},${layout.fitPadding.bottom},${layout.fitPadding.left},${layout.fitPadding.right}`;
+  const padKey = `${fitPadding.top},${fitPadding.bottom},${fitPadding.left},${fitPadding.right}`;
   const boundsKey = `${evaluated.bounds.join(",")}|${spec.camera_mode}|${spec.camera_preset}|${cameraFrame.pitch.toFixed(2)}|${cameraFrame.bearing.toFixed(2)}|${keyframeZoomOffset.toFixed(2)}|${viewportSize.width}x${viewportSize.height}|${padKey}`;
 
   const fullCurtainData = useMemo(
@@ -1323,7 +1339,7 @@ export function TripStageCanvas({
       zoom,
       pitch: cameraFrame.pitch,
       bearing: cameraFrame.bearing,
-      padding: layout.followPadding,
+      padding: followPadding,
     };
   }, [
     spec.camera_mode,
@@ -1331,7 +1347,7 @@ export function TripStageCanvas({
     effectiveFollowZoom,
     cameraFrame.pitch,
     cameraFrame.bearing,
-    layout.followPadding,
+    followPadding,
   ]);
 
   const projectionCamera = activeManualCamera ?? activeFollowCamera ?? activeFitCamera;
@@ -1670,7 +1686,7 @@ export function TripStageCanvas({
           const mapEl = typeof map.getContainer === "function" ? map.getContainer() : null;
           const canvasW = Math.max(120, mapEl?.clientWidth || viewportSize.width);
           const canvasH = Math.max(120, mapEl?.clientHeight || viewportSize.height);
-          const clampedFitPad = clampFitTrackPadding(layout.fitPadding, canvasW, canvasH);
+          const clampedFitPad = clampFitTrackPadding(fitPadding, canvasW, canvasH);
 
           // Clear any persistent follow-marker padding & pitch before cameraForBounds,
           // because MapLibre adds map.getPadding() + options.padding when fitting bounds.
@@ -1811,7 +1827,7 @@ export function TripStageCanvas({
             zoom: followZoom,
             pitch: cameraFrame.pitch,
             bearing: cameraFrame.bearing,
-            padding: layout.followPadding,
+            padding: followPadding,
           });
         }
       }
@@ -1833,8 +1849,8 @@ export function TripStageCanvas({
     stageFocus.focusWeight,
     stageFocus.targetZoom,
     keyframeZoomOffset,
-    layout.fitPadding,
-    layout.followPadding,
+    fitPadding,
+    followPadding,
     spec.camera_mode,
     spec.track_width_px,
     spec.marker_color,
@@ -2108,7 +2124,7 @@ export function TripStageCanvas({
                 const renderedSlots = layout.climbCallouts.filter((slot) => climbById.has(slot.id));
                 if (renderedSlots.length === 0) return null;
                 return (
-                  <>
+                  <FrameLayer frame={frameSize} scale={overlayScale} testId="climb-overlay-layer">
                     <svg
                       data-testid="climb-callout-leaders"
                       className="pointer-events-none absolute inset-0 h-full w-full"
@@ -2169,7 +2185,7 @@ export function TripStageCanvas({
                         </div>
                       );
                     })}
-                  </>
+                  </FrameLayer>
                 );
               })()
             : null}
@@ -2242,6 +2258,7 @@ export function TripStageCanvas({
         </div>
       ) : null}
 
+      <FrameLayer frame={frameSize} scale={overlayScale} testId="stage-overlay-layer" zClass="z-20">
       {spec.statistics_panels.map((panel, index) => (
         <StatisticsHud
           key={index}
@@ -2249,12 +2266,8 @@ export function TripStageCanvas({
           showActivityChip={index === chipPanelIndex}
           units={spec.units}
           state={evaluated}
-          compact={renderMode === "interactive"}
           layoutPlacement={layout.huds[index] ?? null}
           mapBearingDeg={projectionCamera?.bearing ?? cameraFrame.bearing}
-          onMeasuredUnscaledSize={
-            renderMode === "interactive" ? measureHudCallbacks[index] : undefined
-          }
         />
       ))}
 
@@ -2373,8 +2386,9 @@ export function TripStageCanvas({
                 aria-hidden="true"
               >
                 <line
-                  x1={activePinProj.x}
-                  y1={activePinProj.y}
+                  data-testid="photo-leader"
+                  x1={activePinProj.x / overlayScale}
+                  y1={activePinProj.y / overlayScale}
                   x2={cardCenterX}
                   y2={cardCenterY}
                   stroke="rgba(248, 250, 252, 0.85)"
@@ -2529,6 +2543,7 @@ export function TripStageCanvas({
         );
       })() : null}
 
+      </FrameLayer>
       </div>
       {spec.photo_card_style === "cinematic_stop" && activePhoto && (activePhoto.opacity > 0 || activePhoto.outgoingPhoto) ? (
         <div data-testid="cinematic-photo-stop" className="pointer-events-none absolute inset-0 z-50 overflow-hidden">
@@ -2542,17 +2557,25 @@ export function TripStageCanvas({
           ))}
         </div>
       ) : null}
-      {previewWatermark || isPreview || spec.is_preview ? (
-        <div
-          data-testid="preview-watermark"
-          className="pointer-events-none absolute right-3 bottom-7 z-[60] rounded border border-amber-accent/40 bg-canvas/75 px-2.5 py-1 text-[11px] font-semibold tracking-wider text-amber-accent backdrop-blur-sm"
-        >
-          PREVIEW • TRIP ANIMATOR
-        </div>
+      {layout.watermarkRect ? (
+        <FrameLayer frame={frameSize} scale={overlayScale} zClass="z-[60]">
+          <div
+            data-testid="preview-watermark"
+            className="pointer-events-none absolute z-[60] flex items-center justify-center whitespace-nowrap rounded border border-amber-accent/40 bg-canvas/75 text-[11px] font-semibold tracking-wider text-amber-accent backdrop-blur-sm"
+            style={{
+              left: `${layout.watermarkRect.x}px`,
+              top: `${layout.watermarkRect.y}px`,
+              width: `${layout.watermarkRect.width}px`,
+              height: `${layout.watermarkRect.height}px`,
+            }}
+          >
+            PREVIEW • TRIP ANIMATOR
+          </div>
+        </FrameLayer>
       ) : null}
 
-      {renderMode === "interactive" && !isPreview && !spec.is_preview ? (
-        <div className="pointer-events-none absolute right-3 bottom-7 z-10 flex items-center gap-1.5 rounded border border-border/80 bg-canvas/80 px-2 py-0.5 text-[10px] text-ink-muted backdrop-blur-sm">
+      {showEditorChip ? (
+        <div data-testid="editor-resolution-chip" className="pointer-events-none absolute right-3 bottom-7 z-30 flex items-center gap-1.5 rounded border border-border/80 bg-canvas/80 px-2 py-0.5 text-[10px] text-ink-muted backdrop-blur-sm">
           <span className="tabular-telemetry">{spec.resolution}</span>
           <span>•</span>
           <span>{spec.map_style}</span>

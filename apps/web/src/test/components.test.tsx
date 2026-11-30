@@ -770,7 +770,6 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
           }}
           units="imperial"
           state={state}
-          compact
         />,
       );
       expect(screen.getByTestId("statistics-hud")).toHaveAttribute("data-hud-position", "right");

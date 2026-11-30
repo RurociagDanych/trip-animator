@@ -11,7 +11,7 @@ import {
   Wind,
   type LucideIcon,
 } from "lucide-react";
-import { type ReactNode, useEffect, useRef } from "react";
+import type { ReactNode } from "react";
 import {
   type StatisticMetric,
   type StatisticsPanelConfig,
@@ -35,9 +35,10 @@ import {
   hexToRgbaCss,
 } from "../../lib/geo/format";
 import {
+  type HudRowCount,
   type HudSlotId,
-  type MeasuredHudSize,
   type Rect,
+  splitMetricsIntoTwoRows,
   weatherCaptionFontPx,
   weatherCaptionMinWidthUnscaledPx,
   weatherCaptionUnit,
@@ -55,18 +56,17 @@ export interface StatisticsHudLayoutPlacement {
   rect: Rect;
   slot: HudSlotId;
   scale: number;
+  rows: HudRowCount;
 }
 
 export interface StatisticsHudProps {
   config: StatisticsPanelConfig;
   units: UnitsMode;
   state: EvaluatedTimelineState;
-  compact?: boolean;
   showActivityChip?: boolean;
   layoutPlacement?: StatisticsHudLayoutPlacement | null;
   /** Map bearing in degrees; the wind arrow is rotated against it. Defaults to north up. */
   mapBearingDeg?: number;
-  onMeasuredUnscaledSize?: (size: MeasuredHudSize) => void;
 }
 
 const METRIC_LABELS: Record<StatisticMetric, string> = {
@@ -211,14 +211,10 @@ export function StatisticsHud({
   config,
   units,
   state,
-  compact = false,
   showActivityChip = true,
   layoutPlacement = null,
   mapBearingDeg = 0,
-  onMeasuredUnscaledSize,
 }: StatisticsHudProps) {
-  const hostRef = useRef<HTMLDivElement | null>(null);
-
   const effectivePosition = layoutPlacement
     ? layoutPlacement.slot.startsWith("left")
       ? "left"
@@ -229,23 +225,6 @@ export function StatisticsHud({
           : "top"
     : config.position;
   const isHorizontal = effectivePosition === "top" || effectivePosition === "bottom";
-
-  useEffect(() => {
-    const el = hostRef.current;
-    if (!el || !onMeasuredUnscaledSize || typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const orientation: "horizontal" | "vertical" = isHorizontal ? "horizontal" : "vertical";
-    const observer = new ResizeObserver(() => {
-      const w = Math.ceil(el.offsetWidth / 8) * 8;
-      const h = Math.ceil(el.offsetHeight / 8) * 8;
-      if (w > 0 && h > 0) {
-        onMeasuredUnscaledSize({ width: w, height: h, orientation });
-      }
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [onMeasuredUnscaledSize, config.enabled, isHorizontal, config.metrics.length, config.text_size, compact]);
 
   if (!config.enabled || config.metrics.length === 0) {
     return null;
@@ -258,12 +237,8 @@ export function StatisticsHud({
     right: "right-3 top-1/2 -translate-y-1/2",
   };
 
-  const baseScale = layoutPlacement
-    ? layoutPlacement.scale
-    : compact
-      ? Math.min(config.scale, 0.85)
-      : config.scale;
-  const valueFontSize = Math.round(config.text_size * (compact ? 0.62 : 0.78));
+  const baseScale = layoutPlacement ? layoutPlacement.scale : config.scale;
+  const valueFontSize = Math.round(config.text_size * 0.78);
   const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
   const showWeatherCaption = panelUsesWeatherMetric(config);
   const captionUnit = weatherCaptionUnit(baseScale);
@@ -309,25 +284,7 @@ export function StatisticsHud({
                 : "center right",
       };
 
-  return (
-    <div
-      ref={hostRef}
-      data-testid="statistics-hud"
-      data-hud-position={config.position}
-      data-hud-slot={layoutPlacement?.slot ?? config.position}
-      className={`pointer-events-none absolute z-20 rounded-lg border border-white/15 shadow-xl backdrop-blur-md ${
-        layoutPlacement ? "" : positionClasses[config.position]
-      }`}
-      style={placementStyle}
-    >
-      <div
-        className={
-          isHorizontal
-            ? "flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5"
-            : "flex flex-col gap-2.5 px-3.5 py-3 min-w-[132px]"
-        }
-      >
-        {showActivityChip && activeActivity && state.activeStage ? (
+  const activityChip: ReactNode = showActivityChip && activeActivity && state.activeStage ? (
           <div
             data-testid="hud-activity-chip"
             className="inline-flex items-center gap-1.5 self-start rounded-full border border-white/20 bg-black/25 px-2.5 py-1 leading-none"
@@ -345,28 +302,57 @@ export function StatisticsHud({
               {activeActivity.shortLabel}
             </span>
           </div>
-        ) : null}
+        ) : null;
 
-        {config.metrics.map((metric) => (
-          <div key={metric} data-metric={metric} className="flex flex-col leading-tight">
-            <span
-              className="opacity-70"
-              style={{
-                fontSize: `${labelFontSize}px`,
-              }}
-            >
-              {METRIC_LABELS[metric]}
-            </span>
-            <span
-              className="tabular-telemetry font-semibold tracking-tight whitespace-nowrap"
-              style={{
-                fontSize: `${valueFontSize}px`,
-              }}
-            >
-              {formatMetricValue(metric, state, units, config.time_zone, valueFontSize, mapBearingDeg)}
-            </span>
-          </div>
-        ))}
+  const renderMetric = (metric: StatisticMetric) => (
+    <div key={metric} data-metric={metric} className="flex flex-col leading-tight">
+      <span className="opacity-70" style={{ fontSize: `${labelFontSize}px` }}>
+        {METRIC_LABELS[metric]}
+      </span>
+      <span
+        className="tabular-telemetry font-semibold tracking-tight whitespace-nowrap"
+        style={{ fontSize: `${valueFontSize}px` }}
+      >
+        {formatMetricValue(metric, state, units, config.time_zone, valueFontSize, mapBearingDeg)}
+      </span>
+    </div>
+  );
+
+  const metricRows: StatisticMetric[][] =
+    layoutPlacement?.rows === 2 ? splitMetricsIntoTwoRows(config.metrics) : [config.metrics];
+
+  return (
+    <div
+      data-testid="statistics-hud"
+      data-hud-position={config.position}
+      data-hud-slot={layoutPlacement?.slot ?? config.position}
+      className={`pointer-events-none absolute z-20 rounded-lg border border-white/15 shadow-xl backdrop-blur-md ${
+        layoutPlacement ? "" : positionClasses[config.position]
+      }`}
+      style={placementStyle}
+    >
+      <div
+        className={
+          !isHorizontal
+            ? "flex flex-col gap-2.5 px-3.5 py-3 min-w-[132px]"
+            : layoutPlacement
+              ? "flex flex-col gap-y-1.5 px-4 py-2.5"
+              : "flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5"
+        }
+      >
+        {isHorizontal && layoutPlacement ? (
+          metricRows.map((rowMetrics, rowIndex) => (
+            <div key={rowIndex} data-hud-row={rowIndex} className="flex items-center gap-x-5">
+              {rowIndex === 0 ? activityChip : null}
+              {rowMetrics.map(renderMetric)}
+            </div>
+          ))
+        ) : (
+          <>
+            {activityChip}
+            {config.metrics.map(renderMetric)}
+          </>
+        )}
       </div>
       {showWeatherCaption ? (
         <div
