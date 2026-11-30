@@ -999,20 +999,42 @@ def test_a_sliced_sync_fetches_each_day_once_although_one_day_has_future_hours(
     assert world.job(job_id).status == "succeeded"
 
 
-def test_a_provider_whose_tag_is_not_the_one_readers_use_fails_the_sync(
+def test_a_sliced_sync_does_not_fetch_a_day_again_for_an_hour_the_provider_left_out(
     sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.add_stage(make_gpx(datetime(2026, 6, 10, 8, 20, tzinfo=UTC), 3, lat0=48.0, dlat=0.01))
+    job_id = world.queue_sync()
+    clock = FakeClock()
+    provider = clock.ticking(PartialProvider({9}), seconds=2.0)
+    now = datetime(2026, 6, 19, 10, 30, tzinfo=UTC)
+
+    for _ in range(8):
+        world.run(provider, now=now, budget_s=1.5, clock=clock)
+        clock.now += 10
+
+    assert sorted(day for _, _, day in provider.calls) == [date(2026, 6, 10), _DAY]
+    assert world.job(job_id).status == "succeeded"
+
+
+def test_a_provider_whose_tag_is_not_the_one_readers_use_fails_the_sync(
+    sync_harness: AppHarness, caplog: pytest.LogCaptureFixture
 ) -> None:
     world = World(sync_harness)
     world.add_stage(make_gpx(_START, 3, dlat=0.01))
     job_id = world.queue_sync()
     provider = FakeProvider(cache_tag="otherprovider-hourly-v1")
 
-    world.run(provider)
+    with caplog.at_level("ERROR", logger="trip_api.weather_sync"):
+        world.run(provider)
 
     job = world.job(job_id)
     assert (job.status, job.error_code) == ("failed", "provider_error")
     assert provider.calls == []
     assert world.cache_count() == 0
+    (message,) = [r.getMessage() for r in caplog.records if "cache tag" in r.getMessage()]
+    assert "otherprovider-hourly-v1" in message and WEATHER_METHOD_TAG in message
 
 
 def test_rows_with_another_method_tag_are_not_read_as_cached(sync_harness: AppHarness) -> None:

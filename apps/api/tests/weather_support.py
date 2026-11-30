@@ -92,6 +92,7 @@ class World:
         return uuid.UUID(response.json()["id"])
 
     def queue_sync(self, **overrides: Any) -> uuid.UUID:
+        overrides.setdefault("created_at", datetime.now(UTC))
         with self.harness.session_factory() as db:
             job = WeatherSyncJob(
                 project_id=self.project_id, owner_user_id=self.user.id, **overrides

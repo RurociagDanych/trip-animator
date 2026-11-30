@@ -207,7 +207,14 @@ def _run_job(
     project_id = job.project_id
     created_at = ensure_utc(job.created_at)
     db.rollback()
-    if provider is None or provider.cache_tag != WEATHER_METHOD_TAG:
+    if provider is None:
+        return _fail(db, claim, "provider_error")
+    if provider.cache_tag != WEATHER_METHOD_TAG:
+        logger.error(
+            "Weather provider cache tag %s does not match the tag %s that readers use",
+            provider.cache_tag,
+            WEATHER_METHOD_TAG,
+        )
         return _fail(db, claim, "provider_error")
 
     stages = get_project_stages(db, project_id)
@@ -238,6 +245,7 @@ def _run_job(
         stage_id: {_key(s) for s in samples if _ended(s.hour, now)} - cached
         for stage_id, samples in plans.items()
     }
+    fetched_days = _days_fetched_since(db, created_at)
     owners: dict[_CacheKey, list[uuid.UUID]] = {}
     queue: list[_DayKey] = []
     queued: set[_DayKey] = set()
@@ -246,7 +254,12 @@ def _run_job(
             key = _key(sample)
             owners.setdefault(key, []).append(stage_id)
             day_key = _day_key(key)
-            if key not in cached and _ended(sample.hour, now) and day_key not in queued:
+            if (
+                key not in cached
+                and _ended(sample.hour, now)
+                and day_key not in queued
+                and day_key not in fetched_days
+            ):
                 queued.add(day_key)
                 queue.append(day_key)
 
@@ -296,6 +309,21 @@ def _run_job(
     job.claim_token = None
     db.commit()
     return "succeeded"
+
+
+def _days_fetched_since(db: Session, since: datetime) -> set[_DayKey]:
+    """Return the cell-days with a current-tag row fetched at or after `since`.
+
+    A job never fetches such a day again: an hour the provider left out stays without a
+    row for 6 hours, so the queue rebuilt by each resumed slice would bill the day again.
+    """
+    rows = db.execute(
+        select(WeatherCache.lat_cell, WeatherCache.lon_cell, WeatherCache.hour_utc).where(
+            WeatherCache.provider == WEATHER_METHOD_TAG, WeatherCache.fetched_at >= since
+        )
+    ).all()
+    db.commit()
+    return {_day_key((lat, lon, ensure_utc(hour))) for lat, lon, hour in rows}
 
 
 def _plan_is_current(plan: WeatherStagePlan | None, stage: Stage, job_created_at: datetime) -> bool:
