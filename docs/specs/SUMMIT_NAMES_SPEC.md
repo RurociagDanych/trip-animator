@@ -12,7 +12,7 @@
 - Out of Scope
 - Further Notes
 
-Status: Draft. Decisions are recorded in [ADR 0004](../decisions/0004-summit-names-from-osm.md). Nothing is implemented yet.
+Status: Draft. Decisions are recorded in [ADR 0004](../decisions/0004-summit-names-from-osm.md). Delivered so far: extraction and publication in the Marked Trails build (`summit_names.parquet` per build and four `summit_*` fields in `current.json`, see [Marked Trails spec](MARKED_TRAILS_SPEC.md#publication)). The loader, the matching and the API and render changes are not implemented.
 
 ## Problem Statement
 
