@@ -43,6 +43,10 @@ class SummitNamesMissing(LookupError):
     """The file of a pinned build no longer exists in the trail store."""
 
 
+class SummitNamesUnavailable(RuntimeError):
+    """The file of a pinned build could not be loaded for now; trying again later may work."""
+
+
 def build_order(build_id: str | None) -> tuple[int, int, int, int] | None:
     """Sort key of a Marked Trails build id (`YYYY-MM-DD` plus an optional same-day suffix).
 

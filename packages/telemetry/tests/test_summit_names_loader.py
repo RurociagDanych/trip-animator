@@ -15,6 +15,7 @@ from trip_telemetry import (
     SummitNames,
     SummitNamesLoader,
     SummitNamesMissing,
+    SummitNamesUnavailable,
     summit_names_loader,
 )
 
@@ -231,7 +232,20 @@ def test_a_failing_pointer_read_keeps_the_last_good_build(
     assert loader.current().build_id == "2026-11-30"
 
 
-def test_only_current_and_previous_files_stay_on_disk(
+def _build_dirs(tmp_path: Path) -> list[str]:
+    return sorted(p.parent.name for p in (tmp_path / "cache").rglob("summit_names.parquet"))
+
+
+def test_only_three_files_stay_on_disk(store: FakeStore, tmp_path: Path, clock: Clock) -> None:
+    loader = _loader(store, tmp_path, clock)
+    for build_id in ("2026-11-02", "2026-11-09", "2026-11-16", "2026-11-23"):
+        store.add_build(build_id, FEATURES)
+        loader.current()
+        clock.now += 601.0
+    assert _build_dirs(tmp_path) == ["2026-11-09", "2026-11-16", "2026-11-23"]
+
+
+def test_the_least_recently_used_file_is_evicted_not_the_oldest_build(
     store: FakeStore, tmp_path: Path, clock: Clock
 ) -> None:
     loader = _loader(store, tmp_path, clock)
@@ -239,8 +253,21 @@ def test_only_current_and_previous_files_stay_on_disk(
         store.add_build(build_id, FEATURES)
         loader.current()
         clock.now += 601.0
-    kept = sorted(p.parent.name for p in (tmp_path / "cache").rglob("summit_names.parquet"))
-    assert kept == ["2026-11-09", "2026-11-16"]
+    loader.pinned("2026-11-02", **_checks(store, "2026-11-02"))
+    store.add_build("2026-11-23", FEATURES)
+    loader.current()
+    assert _build_dirs(tmp_path) == ["2026-11-02", "2026-11-16", "2026-11-23"]
+
+
+def test_a_render_worker_that_only_pins_builds_keeps_three_files(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    loader = _loader(store, tmp_path, clock)
+    build_ids = ("2026-11-02", "2026-11-09", "2026-11-16", "2026-11-23", "2026-11-30")
+    for build_id in build_ids:
+        store.add_build(build_id, FEATURES, publish=False)
+        assert len(loader.pinned(build_id, **_checks(store, build_id))) == 1
+    assert _build_dirs(tmp_path) == list(build_ids[-3:])
 
 
 def test_file_is_cached_on_disk_across_loaders_keyed_by_build_id(
@@ -423,10 +450,10 @@ def test_pinned_file_with_another_checksum_is_refused(
     store.files["builds/2026-11-23/summit_names.parquet"] = tampered
     original = _checks(store, "2026-11-23")
     good = write_summit_names(tmp_path / "good.parquet", FEATURES).read_bytes()
-    names = _loader(store, tmp_path, clock).pinned(
-        "2026-11-23", sha256=hashlib.sha256(good).hexdigest(), size_bytes=len(good)
-    )
-    assert len(names) == 0
+    with pytest.raises(SummitNamesUnavailable):
+        _loader(store, tmp_path, clock).pinned(
+            "2026-11-23", sha256=hashlib.sha256(good).hexdigest(), size_bytes=len(good)
+        )
     assert original["sha256"] != hashlib.sha256(good).hexdigest()
     assert not list((tmp_path / "cache").rglob("summit_names.parquet"))
 
@@ -436,10 +463,12 @@ def test_pinned_file_with_another_size_is_refused(
 ) -> None:
     store.add_build("2026-11-23", FEATURES, publish=False)
     checks = _checks(store, "2026-11-23")
-    names = _loader(store, tmp_path, clock).pinned(
-        "2026-11-23", sha256=str(checks["sha256"]), size_bytes=int(str(checks["size_bytes"])) - 1
-    )
-    assert len(names) == 0
+    with pytest.raises(SummitNamesUnavailable):
+        _loader(store, tmp_path, clock).pinned(
+            "2026-11-23",
+            sha256=str(checks["sha256"]),
+            size_bytes=int(str(checks["size_bytes"])) - 1,
+        )
 
 
 def test_pointer_size_never_lifts_the_one_gib_cap(
@@ -525,17 +554,22 @@ def test_failed_downloads_back_off_exponentially_per_build(
     store.fail_status = 500
     loader = _loader(store, tmp_path, clock)
     checks = _checks(store, "2026-11-23")
+
+    def attempt() -> None:
+        with pytest.raises(SummitNamesUnavailable):
+            loader.pinned("2026-11-23", **checks)
+
     for _ in range(5):
-        assert len(loader.pinned("2026-11-23", **checks)) == 0
+        attempt()
     assert store.count("summit_names.parquet") == 1
     clock.now += 61.0
-    loader.pinned("2026-11-23", **checks)
+    attempt()
     assert store.count("summit_names.parquet") == 2
     clock.now += 61.0
-    loader.pinned("2026-11-23", **checks)
+    attempt()
     assert store.count("summit_names.parquet") == 2
     clock.now += 60.0
-    loader.pinned("2026-11-23", **checks)
+    attempt()
     assert store.count("summit_names.parquet") == 3
     store.fail_status = None
     clock.now += 601.0
@@ -684,3 +718,93 @@ def test_planted_cache_file_of_the_same_size_is_not_served(
     names = _loader(store, tmp_path, clock).current()
     assert [f.name for f in names.near(46.0, 10.0, 5000.0)] == ["Colle Esempio"]
     assert store.count("2026-11-30/summit_names.parquet") == 1
+
+
+def test_a_pointer_with_a_build_id_the_render_pin_rejects_is_ignored(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("latest", FEATURES)
+    loader = _loader(store, tmp_path, clock)
+    names = loader.current()
+    assert len(names) == 0
+    assert not names.pending
+    assert loader.current_pin() is None
+    assert store.count("summit_names.parquet") == 0
+
+
+def test_a_pinned_file_that_fails_with_a_server_error_is_unavailable_not_empty(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    store.fail_status = 500
+    with pytest.raises(SummitNamesUnavailable):
+        _loader(store, tmp_path, clock).pinned("2026-11-23", **_checks(store, "2026-11-23"))
+
+
+def _down(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("down", request=request)
+
+
+def _offline_loader(tmp_path: Path, clock: Clock) -> SummitNamesLoader:
+    return SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=httpx.MockTransport(_down),
+        clock=clock,
+        spawn=_inline,
+    )
+
+
+def test_a_verified_local_build_serves_while_the_store_is_down(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    _loader(store, tmp_path, clock).current()
+    loader = _offline_loader(tmp_path, clock)
+    names = loader.current()
+    assert names.build_id == "2026-11-30"
+    assert not names.pending
+    assert len(names) == 1
+    pin = loader.current_pin()
+    assert pin is not None
+    assert {"sha256": pin.sha256, "size_bytes": pin.size_bytes} == _checks(store, "2026-11-30")
+
+
+def test_the_newest_verified_local_build_is_the_one_served(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    loader = _loader(store, tmp_path, clock)
+    for build_id in ("2026-11-23", "2026-11-30", "2026-11-30-2"):
+        store.add_build(build_id, FEATURES)
+        loader.current()
+        clock.now += 601.0
+    store.add_build("2026-11-09", FEATURES, publish=False)
+    loader.pinned("2026-11-09", **_checks(store, "2026-11-09"))
+    assert _offline_loader(tmp_path, clock).current().build_id == "2026-11-30-2"
+
+
+def test_a_local_file_that_fails_its_recorded_checks_is_not_served_offline(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    _loader(store, tmp_path, clock).current()
+    target = tmp_path / "cache" / "2026-11-30" / "summit_names.parquet"
+    write_summit_names(target, [Feature(9, "Planted", "pass", 100.0, 0.0, None)])
+    assert _offline_loader(tmp_path, clock).current().pending
+
+
+def test_the_store_going_down_after_start_does_not_drop_the_local_build(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    _loader(store, tmp_path, clock).current()
+    loader = SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=store.transport(),
+        clock=clock,
+        spawn=_inline,
+    )
+    store.pointer = None
+    assert loader.current().build_id == "2026-11-30"
+    assert store.count("summit_names.parquet") == 1

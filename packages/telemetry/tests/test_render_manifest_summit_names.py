@@ -11,6 +11,7 @@ from trip_telemetry import (
     SummitFeature,
     SummitNames,
     SummitNamesMissing,
+    SummitNamesUnavailable,
     build_render_bundle,
 )
 
@@ -30,6 +31,7 @@ class _Source:
         self._current = current
         self._pinned = pinned
         self.calls: list[str] = []
+        self.unavailable: set[str] = set()
 
     def warm(self) -> SummitNames:
         self.calls.append("warm")
@@ -37,6 +39,8 @@ class _Source:
 
     def pinned(self, build_id: str, *, sha256: str, size_bytes: int) -> SummitNames:
         self.calls.append(f"pinned:{build_id}:{sha256[:4]}:{size_bytes}")
+        if build_id in self.unavailable:
+            raise SummitNamesUnavailable(build_id)
         if build_id not in self._pinned:
             raise SummitNamesMissing(build_id)
         return self._pinned[build_id]
@@ -131,6 +135,17 @@ def test_manifest_falls_back_to_the_current_build_when_the_pinned_file_is_gone(
     assert climb.summit_name == "Newer name"
     assert source.calls == ["pinned:2026-11-23:abab:1234", "warm"]
     assert "2026-11-23" in caplog.text
+
+
+def test_manifest_fails_when_the_pinned_file_is_temporarily_unavailable(
+    stage_and_store: tuple[StageRecord, _Store],
+) -> None:
+    stage, store = stage_and_store
+    source = _Source(_names("Newer name", "2026-11-30"), {"2026-11-23": _names("x", "2026-11-23")})
+    source.unavailable.add("2026-11-23")
+    with pytest.raises(SummitNamesUnavailable):
+        _climbs(stage, store, source, {SUMMIT_NAMES_PIN_KEY: _pin("2026-11-23")})
+    assert source.calls == ["pinned:2026-11-23:abab:1234"]
 
 
 def test_manifest_without_a_pin_has_no_summit_names(

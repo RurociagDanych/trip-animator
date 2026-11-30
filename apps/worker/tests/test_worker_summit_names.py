@@ -15,6 +15,7 @@ from trip_object_store import LocalObjectStore
 from trip_telemetry import (
     SUMMIT_NAMES_PIN_KEY,
     SummitNamesLoader,
+    SummitNamesUnavailable,
     TrackPoint,
     build_silver_dataframe,
     write_silver_parquet,
@@ -67,6 +68,7 @@ class _TrailStore:
             "summit_names_sha256": hashlib.sha256(current).hexdigest(),
         }
         self.requests: list[str] = []
+        self.pinned_file_status: int | None = None
 
     def transport(self) -> httpx.MockTransport:
         def handler(request: httpx.Request) -> httpx.Response:
@@ -74,6 +76,8 @@ class _TrailStore:
             key = str(request.url).removeprefix(BASE + "/")
             if key == "current.json":
                 return httpx.Response(200, content=json.dumps(self.pointer).encode())
+            if self.pinned_file_status is not None and key.startswith("builds/2026-11-23/"):
+                return httpx.Response(self.pinned_file_status)
             if key in self.files:
                 return httpx.Response(200, content=self.files[key])
             return httpx.Response(404)
@@ -165,12 +169,25 @@ def test_worker_manifest_uses_the_summit_names_of_the_pinned_build(
     assert not any(url.endswith("current.json") for url in trails.requests)
 
 
-def test_worker_manifest_rejects_a_pinned_file_that_fails_its_checksum(
+def test_worker_manifest_fails_retryably_when_the_pinned_file_fails_its_checksum(
     prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
 ) -> None:
     store, stage, trails = prepared
     pin = {**_pin(trails, "2026-11-23"), "sha256": "0" * 64}
-    assert _summit_name(store, stage, {SUMMIT_NAMES_PIN_KEY: pin}) is None
+    with pytest.raises(SummitNamesUnavailable) as caught:
+        _summit_name(store, stage, {SUMMIT_NAMES_PIN_KEY: pin})
+    assert not isinstance(caught.value, ValueError)
+
+
+def test_worker_manifest_fails_retryably_on_a_server_error_for_the_pinned_file(
+    prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
+) -> None:
+    store, stage, trails = prepared
+    pin = _pin(trails, "2026-11-23")
+    trails.pinned_file_status = 500
+    with pytest.raises(SummitNamesUnavailable):
+        _summit_name(store, stage, {SUMMIT_NAMES_PIN_KEY: pin})
+    assert not any(url.endswith("2026-11-30/summit_names.parquet") for url in trails.requests)
 
 
 def test_worker_manifest_falls_back_to_the_current_build_when_the_pinned_file_is_gone(

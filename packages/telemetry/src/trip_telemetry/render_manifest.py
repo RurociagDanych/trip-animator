@@ -37,7 +37,12 @@ from trip_telemetry.stage_timeline import (
 from trip_telemetry.stage_timeline import (
     query_stage_telemetry_rows,
 )
-from trip_telemetry.summit_names import SummitNames, SummitNamesMissing, SummitNamesPin
+from trip_telemetry.summit_names import (
+    SummitNames,
+    SummitNamesMissing,
+    SummitNamesPin,
+    SummitNamesUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -969,7 +974,9 @@ def _summit_names_for_render(
     """Summit Names of the build pinned in the render job, or None when there is no pin.
 
     The worker never reads the pointer: the pin is what the editor was served at enqueue time.
-    When the pinned file is gone from the store the current build is used instead.
+    When the pinned file is gone from the store the current build is used instead. When it
+    cannot be loaded for now, `SummitNamesUnavailable` propagates so the job is retried and no
+    film without names is stored under the hash of the pin.
     """
     pin = summit_names_pin_from_spec_json(spec_json)
     if source is None or pin is None:
@@ -980,6 +987,8 @@ def _summit_names_for_render(
         logger.warning(
             "Pinned Summit Names build %s is gone, using the current build", pin.build_id
         )
+    except SummitNamesUnavailable:
+        raise
     except Exception:
         logger.warning("Summit Names unavailable for render manifest", exc_info=True)
         return None

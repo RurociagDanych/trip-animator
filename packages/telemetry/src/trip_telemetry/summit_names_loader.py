@@ -8,7 +8,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import threading
 import time
 import uuid
@@ -21,10 +20,11 @@ from urllib.parse import urlsplit
 import httpx
 
 from trip_telemetry.summit_names import (
-    SUMMIT_NAMES_MAX_BYTES,
     SummitNames,
     SummitNamesMissing,
     SummitNamesPin,
+    SummitNamesUnavailable,
+    build_order,
 )
 
 logger = logging.getLogger(__name__)
@@ -32,19 +32,18 @@ logger = logging.getLogger(__name__)
 SUMMIT_NAMES_FILE = "summit_names.parquet"
 SUMMIT_NAMES_CACHE_DIR_ENV = "TRIP_SUMMIT_NAMES_CACHE_DIR"
 POINTER_KEY = "current.json"
+VERIFIED_FILE = "verified.json"
 POINTER_SCHEMA_VERSION = 1
 POINTER_RELOAD_INTERVAL_S = 600.0
 BACKOFF_START_S = 60.0
 BACKOFF_CAP_S = 600.0
-KEPT_BUILDS = 2
+KEPT_BUILDS = 3
 
 _POINTER_DEADLINE_S = 3.0
 _POINTER_PHASE_TIMEOUT_S = 1.0
 _FILE_DEADLINE_S = 120.0
 _FILE_PHASE_TIMEOUT_S = 10.0
 _POINTER_MAX_BYTES = 64 * 1024
-_BUILD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
-_SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
 
 
 def summit_names_key(build_id: str) -> str:
@@ -101,13 +100,6 @@ class _Missing(Exception):
     """The store answered that the object does not exist."""
 
 
-@dataclasses.dataclass(frozen=True, slots=True)
-class _Pointer:
-    build_id: str
-    sha256: str
-    size_bytes: int
-
-
 @dataclasses.dataclass(slots=True)
 class _Failure:
     attempts: int
@@ -119,17 +111,22 @@ class SummitNamesLoader:
     """Returns the Summit Names of the current or of a pinned Marked Trails build.
 
     The file of a build is downloaded once into `cache_dir/<build id>/` and parsed once per
-    process. At most the current and the previous build stay on disk and in memory. The size
-    and SHA-256 that `current.json` (or a render pin) carries are checked on every download
-    and on every cached file that is loaded.
+    process, next to a `verified.json` that records the size and SHA-256 it was checked
+    against. At most `KEPT_BUILDS` builds stay on disk and in memory; the least recently used
+    one goes first and a build in use never does. The size and SHA-256 that `current.json`
+    (or a render pin) carries are checked on every download and on every cached file that is
+    loaded.
 
     No network call happens while the state lock is held, and `current()` never waits for one:
     `current.json` is read (at most every `reload_interval_s`) and new files are downloaded by
-    one background refresh, single-flight per build id. Until a first build is verified,
-    `current()` returns empty names marked `pending`. A failed download of a build is retried
-    with exponential backoff. Without a base URL, a published build or a file in the build the
-    result is `SummitNames.empty()`, not an error. A failed pointer read keeps the last known
-    pointer; a 404 pointer keeps the last good build.
+    one background refresh, single-flight per build id. The first call, and every refresh
+    that cannot read the pointer while nothing is loaded, use the newest build in the cache
+    whose file still matches its `verified.json`; the cache directory is private to the
+    service user, which is what makes that record trustworthy. Without such a build,
+    `current()` returns empty names marked `pending` until the first one is verified. A failed
+    download of a build is retried with exponential backoff. Without a base URL, or when the
+    pointer names no usable build, the result is `SummitNames.empty()` and not pending. A
+    failed pointer read keeps the last known pointer; a 404 pointer keeps the last good build.
     """
 
     def __init__(
@@ -151,7 +148,8 @@ class SummitNamesLoader:
         self._lock = threading.Lock()
         self._current = SummitNames.empty()
         self._current_pin: SummitNamesPin | None = None
-        self._pointer: _Pointer | None = None
+        self._pointer: SummitNamesPin | None = None
+        self._local_checked = False
         self._checked_at: float | None = None
         self._settled = False
         self._refresh_done: threading.Event | None = None
@@ -167,6 +165,7 @@ class SummitNamesLoader:
         """
         if not self._base:
             return self._current
+        self._ensure_local()
         self._refresh_in_background()
         return self._snapshot()
 
@@ -174,6 +173,7 @@ class SummitNamesLoader:
         """Pin of the build `current()` serves, or None when there is none yet."""
         if not self._base:
             return None
+        self._ensure_local()
         self._refresh_in_background()
         with self._lock:
             return self._current_pin
@@ -186,6 +186,7 @@ class SummitNamesLoader:
         """
         if not self._base:
             return self._current
+        self._ensure_local()
         event, mine = self._claim_refresh(force=True)
         if mine:
             self._run_refresh()
@@ -198,23 +199,66 @@ class SummitNamesLoader:
 
         Does not read the pointer. Waits for the file when it is not local yet, so it is for
         render workers and background loops, not for request threads. Raises
-        `SummitNamesMissing` when the store has no such file; any other failure gives no
+        `SummitNamesMissing` when the store has no such file and `SummitNamesUnavailable` for
+        any other failure (server error, timeout, checksum mismatch, backoff window), so the
+        caller can retry later instead of using empty names. A pin that is not valid gives no
         features.
         """
-        if not self._base or not _BUILD_ID_RE.fullmatch(build_id) or ".." in build_id:
+        if not self._base:
             return SummitNames.empty()
-        try:
-            pin = SummitNamesPin(build_id=build_id, sha256=sha256, size_bytes=size_bytes)
-        except ValueError:
+        pin = _make_pin(build_id, sha256, size_bytes)
+        if pin is None:
             return SummitNames.empty()
         loaded = self._load_build(build_id, pin.sha256, pin.size_bytes)
         if loaded is not None:
+            self._prune(protect=build_id)
             return loaded
         with self._lock:
             failure = self._failures.get(build_id)
         if failure is not None and failure.missing:
             raise SummitNamesMissing(build_id)
-        return SummitNames.empty()
+        raise SummitNamesUnavailable(build_id)
+
+    def _ensure_local(self) -> None:
+        with self._lock:
+            if self._local_checked:
+                return
+            self._local_checked = True
+        self._adopt_local()
+
+    def _adopt_local(self) -> None:
+        """Serve the newest verified build in the cache when no build is loaded yet."""
+        with self._lock:
+            if self._current.build_id is not None or not self._cache_dir.is_dir():
+                return
+        candidates: list[tuple[tuple[int, int, int, int], SummitNamesPin]] = []
+        with contextlib.suppress(OSError):
+            for entry in self._cache_dir.iterdir():
+                pin = self._read_verified(entry)
+                order = build_order(entry.name)
+                if pin is not None and order is not None:
+                    candidates.append((order, pin))
+        for _, pin in sorted(candidates, key=lambda item: item[0], reverse=True):
+            names = self._load_build(pin.build_id, pin.sha256, pin.size_bytes)
+            if names is None:
+                continue
+            with self._lock:
+                if self._current.build_id is None:
+                    self._current = names
+                    self._current_pin = pin
+                    self._settled = True
+            return
+
+    @staticmethod
+    def _read_verified(entry: Path) -> SummitNamesPin | None:
+        try:
+            raw = json.loads((entry / VERIFIED_FILE).read_text())
+            sha, size = raw["sha256"], raw["size_bytes"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(sha, str) or not isinstance(size, int) or isinstance(size, bool):
+            return None
+        return _make_pin(entry.name, sha, size)
 
     def _snapshot(self) -> SummitNames:
         with self._lock:
@@ -264,12 +308,14 @@ class SummitNamesLoader:
             raw = self._get_json(POINTER_KEY)
         except _Missing:
             logger.warning("Summit Names pointer not found, keeping the last good build")
+            self._adopt_local()
             with self._lock:
                 if self._current.build_id is None:
                     self._settled = True
             return
         except (httpx.HTTPError, OSError, ValueError, RecursionError) as exc:
             logger.warning("Summit Names pointer unavailable error_type=%s", type(exc).__name__)
+            self._adopt_local()
             raw = None
         else:
             pointer = self._parse_pointer(raw)
@@ -285,19 +331,16 @@ class SummitNamesLoader:
             return
         names = self._load_build(pointer.build_id, pointer.sha256, pointer.size_bytes)
         if names is None:
+            self._adopt_local()
             return
         with self._lock:
             self._current = names
-            self._current_pin = SummitNamesPin(
-                build_id=pointer.build_id,
-                sha256=pointer.sha256,
-                size_bytes=pointer.size_bytes,
-            )
+            self._current_pin = pointer
             self._settled = True
         self._prune(protect=pointer.build_id)
 
     @staticmethod
-    def _parse_pointer(raw: Any) -> _Pointer | None:
+    def _parse_pointer(raw: Any) -> SummitNamesPin | None:
         """The build a `current.json` payload names, or None when it names no usable build."""
         if not isinstance(raw, dict):
             logger.warning("Summit Names pointer is not an object")
@@ -311,25 +354,17 @@ class SummitNamesLoader:
         build_id = raw.get("current_build_id")
         sha = raw.get("summit_names_sha256")
         size = raw.get("summit_names_size_bytes")
-        if (
-            not isinstance(build_id, str)
-            or not _BUILD_ID_RE.fullmatch(build_id)
-            or ".." in build_id
-            or raw.get("summit_names_key") != summit_names_key(build_id)
+        if not isinstance(build_id, str) or raw.get("summit_names_key") != summit_names_key(
+            build_id
         ):
             return None
-        if (
-            not isinstance(sha, str)
-            or not _SHA256_RE.fullmatch(sha)
-            or not isinstance(size, int)
-            or isinstance(size, bool)
-        ):
+        if not isinstance(sha, str) or not isinstance(size, int) or isinstance(size, bool):
             logger.warning("Summit Names pointer lacks a valid size or checksum build=%s", build_id)
             return None
-        if not 0 < size <= SUMMIT_NAMES_MAX_BYTES:
-            logger.warning("Summit Names pointer declares an unusable size build=%s", build_id)
-            return None
-        return _Pointer(build_id, sha.lower(), size)
+        pin = _make_pin(build_id, sha, size)
+        if pin is None:
+            logger.warning("Summit Names pointer has an unusable build id, size or checksum")
+        return pin
 
     def _load_build(self, build_id: str, sha256: str, size: int) -> SummitNames | None:
         """Names of a build, from memory, disk or the store. None means it is not available.
@@ -393,9 +428,22 @@ class SummitNamesLoader:
         self._ensure_cache_dir()
         path = self._cache_dir / build_id / SUMMIT_NAMES_FILE
         cached = self._read_cached(path, build_id, sha256, size)
-        if cached is not None:
-            return cached
-        return self._download(build_id, path, sha256, size)
+        names = cached if cached is not None else self._download(build_id, path, sha256, size)
+        self._write_verified(path.parent, sha256, size)
+        return names
+
+    @staticmethod
+    def _write_verified(directory: Path, sha256: str, size: int) -> None:
+        tmp = directory / f".{uuid.uuid4().hex}.json.tmp"
+        try:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as handle:
+                json.dump({"sha256": sha256, "size_bytes": size}, handle)
+            os.replace(tmp, directory / VERIFIED_FILE)
+        except OSError:
+            logger.warning("Could not record the verified Summit Names build in %s", directory.name)
+        finally:
+            tmp.unlink(missing_ok=True)
 
     def _ensure_cache_dir(self) -> None:
         self._cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -461,20 +509,25 @@ class SummitNamesLoader:
             tmp_path.unlink(missing_ok=True)
 
     def _prune(self, *, protect: str) -> None:
+        """Delete the least recently used builds beyond `KEPT_BUILDS`, never one in use."""
         if not self._cache_dir.is_dir():
             return
+        with self._lock:
+            in_use = {protect, *self._loaded, *self._inflight}
         builds: list[tuple[float, Path]] = []
-        for entry in self._cache_dir.iterdir():
-            file = entry / SUMMIT_NAMES_FILE
-            with contextlib.suppress(OSError):
-                if file.is_file():
-                    builds.append((file.stat().st_mtime, entry))
+        with contextlib.suppress(OSError):
+            for entry in self._cache_dir.iterdir():
+                file = entry / SUMMIT_NAMES_FILE
+                with contextlib.suppress(OSError):
+                    if file.is_file():
+                        builds.append((file.stat().st_mtime, entry))
         builds.sort(key=lambda item: item[0], reverse=True)
-        keep = {protect} | {entry.name for _, entry in builds[:KEPT_BUILDS]}
+        keep = in_use | {entry.name for _, entry in builds[:KEPT_BUILDS]}
         for _, entry in builds:
             if entry.name not in keep:
                 with contextlib.suppress(OSError):
                     (entry / SUMMIT_NAMES_FILE).unlink()
+                    (entry / VERIFIED_FILE).unlink(missing_ok=True)
                     entry.rmdir()
 
     def _url(self, key: str) -> str:
@@ -509,6 +562,14 @@ class SummitNamesLoader:
                 if self._clock() > deadline:
                     raise TimeoutError("pointer read passed its deadline")
         return json.loads(bytes(body))
+
+
+def _make_pin(build_id: str, sha256: str, size_bytes: int) -> SummitNamesPin | None:
+    """The one validation of a build id, SHA-256 and size, shared with the render pin."""
+    try:
+        return SummitNamesPin(build_id=build_id, sha256=sha256, size_bytes=size_bytes)
+    except ValueError:
+        return None
 
 
 def _sha256_file(path: Path) -> str:
