@@ -4,11 +4,16 @@ import {
   RESOLUTION_PRESETS,
   createDefaultRenderSpecV2,
   createDefaultStatisticsPanelConfig,
+  type ClimbCategory,
   type PanelPosition,
   type RenderSpecV2,
 } from "../lib/api/types";
-import { CLIMB_CALLOUT_MAX_W, CLIMB_CALLOUT_MIN_W } from "../lib/geo/climb-names";
-import { parseResolutionPreset } from "../lib/geo/format";
+import {
+  DOM_PIN_LABEL_METRICS,
+  resolveClimbPinLabels,
+  truncatePinLabel,
+} from "../lib/geo/climb-names";
+import { formatElevation, parseResolutionPreset } from "../lib/geo/format";
 import {
   projectLngLatToScreen,
   estimateStatisticsHudSize,
@@ -17,6 +22,7 @@ import {
 } from "../lib/geo/layout";
 import {
   evaluateTimeline,
+  type ClimbProgressMarker,
   type TimelinePoint,
   type TimelineStage,
 } from "../lib/geo/timeline";
@@ -565,67 +571,260 @@ describe("Climb callout width and placement with summit names", () => {
     return spec;
   }
 
-  it("keeps callouts apart from every other overlay with widths in range for long summit names at every export resolution", () => {
-    const longName = fc
-      .string({ minLength: 25, maxLength: 90 })
-      .filter((name) => name.trim().length >= 25);
+  interface Variant {
+    name: string;
+    isPreview: boolean;
+    follow: boolean;
+    configure: (spec: RenderSpecV2) => void;
+  }
+
+  const variants: Variant[] = [
+    { name: "single panel", isPreview: false, follow: false, configure: () => {} },
+    { name: "preview with watermark", isPreview: true, follow: false, configure: () => {} },
+    {
+      name: "two panels",
+      isPreview: false,
+      follow: false,
+      configure: (spec) => {
+        spec.statistics_panels = [
+          { ...createDefaultStatisticsPanelConfig(), position: "top" },
+          { ...createDefaultStatisticsPanelConfig(), position: "bottom" },
+        ];
+      },
+    },
+    {
+      name: "two panels with weather rows and watermark",
+      isPreview: true,
+      follow: false,
+      configure: (spec) => {
+        spec.statistics_panels = [
+          {
+            ...createDefaultStatisticsPanelConfig(),
+            position: "top",
+            metrics: ["trip-day", "weather-temperature", "weather-conditions", "weather-wind"],
+          },
+          { ...createDefaultStatisticsPanelConfig(), position: "bottom" },
+        ];
+      },
+    },
+    {
+      name: "follow camera with climb markers",
+      isPreview: false,
+      follow: true,
+      configure: (spec) => {
+        spec.camera_mode = "follow-marker";
+      },
+    },
+  ];
+
+  const FOLLOW_ZOOM = 12;
+  const FOLLOW_PX_PER_DEG = (512 * 2 ** FOLLOW_ZOOM) / 360;
+
+  function climbMarker(
+    id: string,
+    summitName: string,
+    summitElevM: number,
+    position: [number, number],
+    category: ClimbCategory,
+  ): ClimbProgressMarker {
+    return {
+      id,
+      stageId: stage.id,
+      name: "Generated",
+      summitName,
+      category,
+      startDistM: 0,
+      endDistM: 1,
+      startProgress: 0,
+      endProgress: 1,
+      summitProgress: 0.5,
+      summitPosition: position,
+      summitElevM,
+      distanceM: 1,
+      elevationGainM: 1,
+      avgGradePct: 1,
+      maxGradePct: 1,
+      fietsScore: 1,
+      reached: true,
+      active: true,
+    };
+  }
+
+  const MIN_PLACED: Record<(typeof RESOLUTION_PRESETS)[number], number> = {
+    "1280x720": 150,
+    "1920x1080": 200,
+    "1080x1080": 150,
+    "1080x1350": 150,
+    "1080x1920": 200,
+    "720x1280": 100,
+    "720x900": 50,
+    "720x720": 10,
+  };
+  const CATEGORIES: ClimbCategory[] = ["HC", "Cat 1", "Cat 2", "Cat 3", "Cat 4"];
+
+  it("keeps callouts and pin labels apart from every other overlay with widths in range for names of 1 to 40 characters", () => {
+    const summitName = fc
+      .integer({ min: 1, max: 40 })
+      .chain((length) => fc.string({ minLength: length, maxLength: length }))
+      .filter((name) => name.trim().length >= 1);
     const target = fc.record({
       fx: fc.double({ min: 0.05, max: 0.95, noNaN: true }),
       fy: fc.double({ min: 0.05, max: 0.95, noNaN: true }),
-      name: longName,
+      name: summitName,
+      elevM: fc.integer({ min: 0, max: 8848 }),
+      category: fc.constantFrom(...CATEGORIES),
     });
+    const placedByPreset = new Map<string, number>();
+    const widths = new Set<number>();
+
     for (const preset of RESOLUTION_PRESETS) {
       const { width: w, height: h } = parseResolutionPreset(preset);
-      const spec = allOverlaySpec(preset);
-      const evaluated = evaluateTimeline([stage], spec, 0.5);
-      fc.assert(
-        fc.property(fc.array(target, { minLength: 1, maxLength: 4 }), (targets) => {
-          const layout = solveStageLayout({
-            stages: [stage],
-            spec,
-            evaluated,
-            viewportW: w,
-            viewportH: h,
-            isPreview: false,
-            hasActivePhoto: true,
-            hasActiveChapterCard: true,
-            hasActiveFinalePoster: true,
-            climbCalloutTargets: targets.map((t, i) => ({
-              id: `c${i}`,
-              screenX: t.fx * w,
-              screenY: t.fy * h,
-              summitName: t.name,
-              elevLabel: "2,758 m",
-            })),
-          });
-          const others = [
-            ...layout.huds.map((hud) => hud?.rect),
-            layout.elevation?.rect,
-            layout.colorLegend?.rect,
-            layout.photoCard?.rect,
-            layout.chapterCard?.rect,
-            layout.finalePoster?.rect,
-            layout.watermarkRect,
-          ].filter((r): r is NonNullable<typeof r> => Boolean(r));
-          const callouts = layout.climbCallouts.map((c) => c.rect);
-          for (const rect of callouts) {
-            expect(rect.width).toBeGreaterThanOrEqual(CLIMB_CALLOUT_MIN_W);
-            expect(rect.width).toBeLessThanOrEqual(CLIMB_CALLOUT_MAX_W);
-            expect(rect.x).toBeGreaterThanOrEqual(0);
-            expect(rect.x + rect.width).toBeLessThanOrEqual(w);
-            expect(rect.y).toBeGreaterThanOrEqual(0);
-            expect(rect.y + rect.height).toBeLessThanOrEqual(h);
-            for (const other of others) expect(rectsIntersect(rect, other)).toBe(false);
-          }
-          for (let i = 0; i < callouts.length; i++) {
-            for (let j = i + 1; j < callouts.length; j++) {
-              expect(rectsIntersect(callouts[i]!, callouts[j]!)).toBe(false);
+      for (const variant of variants) {
+        const spec = allOverlaySpec(preset);
+        variant.configure(spec);
+        const evaluated = evaluateTimeline([stage], spec, 0.5);
+        fc.assert(
+          fc.property(fc.array(target, { minLength: 1, maxLength: 4 }), (targets) => {
+            const follow = variant.follow
+              ? {
+                  center: evaluated.markerPosition,
+                  zoom: FOLLOW_ZOOM,
+                  pitch: 0,
+                  bearing: 0,
+                }
+              : undefined;
+            const markers = targets.map((t, i) =>
+              climbMarker(
+                `c${i}`,
+                t.name,
+                t.elevM,
+                [
+                  evaluated.markerPosition[0] + ((t.fx - 0.5) * w) / FOLLOW_PX_PER_DEG,
+                  evaluated.markerPosition[1] - ((t.fy - 0.5) * h) / FOLLOW_PX_PER_DEG,
+                ],
+                t.category,
+              ),
+            );
+            const layout = solveStageLayout({
+              stages: [stage],
+              spec,
+              evaluated,
+              viewportW: w,
+              viewportH: h,
+              isPreview: variant.isPreview,
+              hasActivePhoto: true,
+              hasActiveChapterCard: true,
+              hasActiveFinalePoster: true,
+              ...(follow
+                ? { climbMarkers: markers, followCamera: follow }
+                : {
+                    climbCalloutTargets: targets.map((t, i) => ({
+                      id: `c${i}`,
+                      screenX: t.fx * w,
+                      screenY: t.fy * h,
+                      summitName: t.name,
+                      elevLabel: formatElevation(t.elevM, spec.units),
+                    })),
+                  }),
+            });
+            const others = [
+              ...layout.huds.map((hud) => hud?.rect),
+              layout.elevation?.rect,
+              layout.colorLegend?.rect,
+              layout.photoCard?.rect,
+              layout.chapterCard?.rect,
+              layout.finalePoster?.rect,
+              layout.watermarkRect,
+            ].filter((r): r is NonNullable<typeof r> => Boolean(r));
+            const callouts = layout.climbCallouts.map((c) => c.rect);
+            placedByPreset.set(preset, (placedByPreset.get(preset) ?? 0) + callouts.length);
+            for (const rect of callouts) {
+              widths.add(rect.width);
+              expect(rect.width).toBeGreaterThanOrEqual(136);
+              expect(rect.width).toBeLessThanOrEqual(200);
+              expect(rect.x).toBeGreaterThanOrEqual(0);
+              expect(rect.x + rect.width).toBeLessThanOrEqual(w);
+              expect(rect.y).toBeGreaterThanOrEqual(0);
+              expect(rect.y + rect.height).toBeLessThanOrEqual(h);
+              for (const other of others) expect(rectsIntersect(rect, other)).toBe(false);
             }
-          }
-        }),
-        { numRuns: 40, seed: 20260101 },
-      );
+            for (let i = 0; i < callouts.length; i++) {
+              for (let j = i + 1; j < callouts.length; j++) {
+                expect(rectsIntersect(callouts[i]!, callouts[j]!)).toBe(false);
+              }
+            }
+
+            const pinCenters = follow
+              ? markers.map((m) => ({
+                  marker: m,
+                  ...projectLngLatToScreen(
+                    m.summitPosition,
+                    follow.center,
+                    follow.zoom,
+                    follow.pitch,
+                    follow.bearing,
+                    w,
+                    h,
+                    layout.followPadding,
+                  ),
+                }))
+              : markers.map((m, i) => ({
+                  marker: m,
+                  x: targets[i]!.fx * w,
+                  y: targets[i]!.fy * h,
+                  visible: true,
+                }));
+            const pins = pinCenters
+              .filter((pin) => pin.visible)
+              .map(({ marker, x, y }) => ({
+                id: marker.id,
+                category: marker.category,
+                x,
+                y,
+                label: truncatePinLabel(marker.summitName!),
+              }));
+            const obstacles = [
+              ...others,
+              ...layout.climbCallouts.map((slot) => ({ ...slot.rect, ownerId: slot.id })),
+            ];
+            const shown = resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, obstacles);
+            const boxes = pins
+              .filter((pin) => shown.has(pin.id))
+              .map((pin) => {
+                const width = pin.label.length * DOM_PIN_LABEL_METRICS.charPx;
+                return {
+                  id: pin.id,
+                  rect: {
+                    x: pin.x - width / 2,
+                    y: pin.y - DOM_PIN_LABEL_METRICS.rise - DOM_PIN_LABEL_METRICS.height,
+                    width,
+                    height: DOM_PIN_LABEL_METRICS.height,
+                  },
+                };
+              });
+            for (const box of boxes) {
+              for (const other of others) expect(rectsIntersect(box.rect, other)).toBe(false);
+              for (const slot of layout.climbCallouts) {
+                if (slot.id !== box.id) expect(rectsIntersect(box.rect, slot.rect)).toBe(false);
+              }
+            }
+            for (let i = 0; i < boxes.length; i++) {
+              for (let j = i + 1; j < boxes.length; j++) {
+                expect(rectsIntersect(boxes[i]!.rect, boxes[j]!.rect)).toBe(false);
+              }
+            }
+          }),
+          { numRuns: 40, seed: 20260101 },
+        );
+      }
     }
+
+    for (const preset of RESOLUTION_PRESETS) {
+      expect(placedByPreset.get(preset) ?? 0).toBeGreaterThanOrEqual(MIN_PLACED[preset]);
+    }
+    expect(widths.size).toBeGreaterThanOrEqual(5);
+    expect(Math.min(...widths)).toBe(136);
+    expect(Math.max(...widths)).toBeLessThanOrEqual(200);
   });
 
   it("places callouts with short summit names exactly where unnamed-width callouts were placed before", () => {
