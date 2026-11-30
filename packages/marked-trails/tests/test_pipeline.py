@@ -19,7 +19,7 @@ EXTRACT_BYTES = b"fake-osm-pbf-extract"
 
 
 def write_tool(path: Path, body: str) -> str:
-    path.write_text(f"#!{sys.executable}\nimport sys, time\nargs = sys.argv[1:]\n{body}")
+    path.write_text(f"#!{sys.executable}\nimport json, sys, time\nargs = sys.argv[1:]\n{body}")
     path.chmod(0o755)
     return str(path)
 
@@ -35,8 +35,18 @@ if args[0] == "fileinfo":
     print({OSM_DATA_DATE!r})
 elif args[0] == "tags-filter":
     out = args[args.index("-o") + 1]
-    with open(args[-2], "rb") as src, open(out, "wb") as dst:
+    with open(args[args.index("-o") + 2], "rb") as src, open(out, "wb") as dst:
         dst.write(src.read())
+elif args[0] == "export":
+    out = args[args.index("-o") + 1]
+    feature = {{
+        "type": "Feature",
+        "id": "n7",
+        "geometry": {{"type": "Point", "coordinates": [1.5, 42.5]}},
+        "properties": {{"natural": "peak", "name": "Fake"}},
+    }}
+    with open(out, "w") as dst:
+        dst.write("\\x1e" + json.dumps(feature) + "\\n")
 """,
     )
     java = write_tool(tmp_path / "java", java_body)

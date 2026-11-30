@@ -1,23 +1,37 @@
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
+from summit_helpers import write_summit_parquet
 from trip_marked_trails import cli
 from trip_marked_trails.cli import BuildStep, main
 from trip_marked_trails.pipeline import BuildArtifact
+from trip_marked_trails.publish import read_pointer
 from trip_object_store import LocalObjectStore
 
 
-def build_of(size: int, trail_count: int = 100) -> BuildStep:
+def build_of(
+    size: int,
+    trail_count: int = 100,
+    summit_count: int = 100,
+    summit_file: bytes | None = None,
+) -> BuildStep:
     def step(region: str, work_dir: Path) -> BuildArtifact:
         work_dir.mkdir(parents=True, exist_ok=True)
         pmtiles = work_dir / "fake.pmtiles"
         with pmtiles.open("wb") as fh:
             fh.truncate(size)
+        summits = work_dir / "fake-summits.parquet"
+        if summit_file is None:
+            write_summit_parquet(summits, list(range(summit_count)))
+        else:
+            summits.write_bytes(summit_file)
         return BuildArtifact(
             pmtiles_path=pmtiles,
             osm_data_date="2026-11-26T20:21:03Z",
             marked_trail_count=trail_count,
+            summit_names_path=summits,
         )
 
     return step
@@ -112,6 +126,151 @@ def test_builds_at_twenty_percent_from_the_current_build_are_accepted(tmp_path: 
     assert publish(tmp_path, "2026-11-02", build_of(800, trail_count=120)) == 0
 
     assert pointer_of(tmp_path)["current_build_id"] == "2026-11-02"
+
+
+def test_pointer_records_the_summit_names_file_of_the_build(tmp_path: Path) -> None:
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_count=7)) == 0
+
+    pointer = pointer_of(tmp_path)
+    stored = (tmp_path / "store" / "builds/2026-11-01/summit_names.parquet").read_bytes()
+    assert pointer["summit_names_key"] == "builds/2026-11-01/summit_names.parquet"
+    assert pointer["summit_name_count"] == 7
+    assert pointer["summit_names_size_bytes"] == len(stored)
+    assert pointer["summit_names_sha256"] == hashlib.sha256(stored).hexdigest()
+    assert pointer["pmtiles_key"] == "builds/2026-11-01/marked-trails.pmtiles"
+
+
+def test_summit_names_file_is_deleted_from_the_work_directory_after_publishing(
+    tmp_path: Path,
+) -> None:
+    assert publish(tmp_path, "2026-11-01", build_of(1000)) == 0
+
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_first_build_with_summit_names_but_no_rows_is_rejected(tmp_path: Path) -> None:
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_count=0)) == 1
+
+    assert not (tmp_path / "store" / "current.json").exists()
+    assert build_ids(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "summit_file", [b"", b"not a parquet file"], ids=["zero-bytes", "not-parquet"]
+)
+def test_unreadable_summit_names_file_is_rejected(tmp_path: Path, summit_file: bytes) -> None:
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_file=summit_file)) == 1
+
+    assert not (tmp_path / "store" / "current.json").exists()
+    assert build_ids(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    "summit_count", [79, 121, 0], ids=["twenty-one-percent-smaller", "larger", "empty"]
+)
+def test_summit_names_outside_twenty_percent_keep_the_pointer(
+    tmp_path: Path, summit_count: int
+) -> None:
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_count=100)) == 0
+    pointer_before = (tmp_path / "store" / "current.json").read_bytes()
+
+    assert publish(tmp_path, "2026-11-02", build_of(1000, summit_count=summit_count)) == 1
+
+    assert (tmp_path / "store" / "current.json").read_bytes() == pointer_before
+    assert build_ids(tmp_path) == ["2026-11-01"]
+
+
+@pytest.mark.parametrize("summit_count", [80, 120], ids=["exactly-minus-20", "exactly-plus-20"])
+def test_summit_names_at_twenty_percent_are_accepted(tmp_path: Path, summit_count: int) -> None:
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_count=100)) == 0
+
+    assert publish(tmp_path, "2026-11-02", build_of(1000, summit_count=summit_count)) == 0
+
+    assert pointer_of(tmp_path)["summit_name_count"] == summit_count
+
+
+def test_current_build_without_summit_names_is_checked_only_for_non_empty(
+    tmp_path: Path,
+) -> None:
+    seed_published(tmp_path)
+
+    assert publish(tmp_path, "2026-11-03", build_of(1000, summit_count=3)) == 0
+
+    assert pointer_of(tmp_path)["summit_name_count"] == 3
+
+
+def test_current_build_without_summit_names_still_rejects_an_empty_file(tmp_path: Path) -> None:
+    pointer_before = seed_published(tmp_path)
+
+    assert publish(tmp_path, "2026-11-03", build_of(1000, summit_count=0)) == 1
+
+    assert (tmp_path / "store" / "current.json").read_bytes() == pointer_before
+    assert build_ids(tmp_path) == ["2026-11-02"]
+
+
+def test_pointer_without_summit_fields_parses_with_empty_defaults(tmp_path: Path) -> None:
+    seed_published(tmp_path)
+
+    pointer = read_pointer(LocalObjectStore(tmp_path / "store"))
+
+    assert pointer is not None
+    assert pointer.current_build_id == "2026-11-02"
+    assert pointer.summit_name_count is None
+    assert pointer.summit_names_key is None
+    assert pointer.summit_names_size_bytes is None
+    assert pointer.summit_names_sha256 is None
+
+
+def test_pointer_with_summit_fields_and_unknown_keys_parses(tmp_path: Path) -> None:
+    seed_published(
+        tmp_path,
+        summit_name_count=12,
+        summit_names_key="builds/2026-11-02/summit_names.parquet",
+        summit_names_size_bytes=345,
+        summit_names_sha256="ab",
+        added_by_a_newer_version="x",
+    )
+
+    pointer = read_pointer(LocalObjectStore(tmp_path / "store"))
+
+    assert pointer is not None
+    assert (pointer.summit_name_count, pointer.summit_names_size_bytes) == (12, 345)
+
+
+def test_summit_names_that_fail_validation_upload_nothing_even_when_tiles_are_fine(
+    tmp_path: Path,
+) -> None:
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_count=100)) == 0
+    keys_before = sorted(i.key for i in LocalObjectStore(tmp_path / "store").iter_objects(""))
+
+    assert publish(tmp_path, "2026-11-02", build_of(1000, summit_count=10)) == 1
+
+    assert (
+        sorted(i.key for i in LocalObjectStore(tmp_path / "store").iter_objects("")) == keys_before
+    )
+
+
+class FailingSummitUploadStore(LocalObjectStore):
+    def put_file(self, key: str, source: Path, **kwargs: object) -> None:
+        if key.endswith("summit_names.parquet"):
+            raise OSError("summit upload failed")
+        super().put_file(key, source, **kwargs)  # type: ignore[arg-type]
+
+
+def test_failed_summit_names_upload_removes_the_tiles_and_keeps_the_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pointer_before = seed_published(tmp_path)
+    monkeypatch.setattr(
+        cli,
+        "build_trail_store",
+        lambda settings, **_: FailingSummitUploadStore(tmp_path / "store"),
+    )
+
+    assert publish(tmp_path, "2026-11-03", build_of(1000)) == 1
+
+    assert (tmp_path / "store" / "current.json").read_bytes() == pointer_before
+    assert build_ids(tmp_path) == ["2026-11-02"]
 
 
 def test_build_failure_keeps_the_pointer_and_exits_non_zero(tmp_path: Path) -> None:

@@ -233,7 +233,7 @@ def main(
     """Run a command and return the process exit code.
 
     Order: check the pointer and delete the builds older than the current one, run the build,
-    validate the local file, upload it under its own prefix, then overwrite `current.json`.
+    validate the local files, upload them under their own prefix, then overwrite `current.json`.
     Any failure returns 1. Before the pointer write `current.json` is left as it was; if the
     pointer write itself fails it may or may not have changed, and the log says so. An invalid
     pointer deletes nothing. A parent region such as `europe` is built one Geofabrik child extract
@@ -312,12 +312,15 @@ def main(
         )
         return 1
     artifact.pmtiles_path.unlink(missing_ok=True)
+    artifact.summit_names_path.unlink(missing_ok=True)
     logger.info(
-        "Published build %s for %s (%d bytes, %s Marked Trail relations, sha256 %s)",
+        "Published build %s for %s (%d bytes, %s Marked Trail relations, %s Summit Names, "
+        "sha256 %s)",
         published.current_build_id,
         published.region,
         published.size_bytes,
         published.marked_trail_count,
+        published.summit_name_count,
         published.sha256,
     )
     return 0

@@ -16,6 +16,8 @@ FIXTURE_NAME = "andorra-marked-trails.osm.pbf"
 # Counted independently with osmium on the fixture: 22 relations match the route filter and
 # two of them are `type=superroute`, which the profile does not read.
 FIXTURE_ROUTE_RELATIONS = 20
+# Named peak, saddle and mountain pass nodes of the fixture, counted with osmium.
+FIXTURE_SUMMIT_NAMES = 2
 FIXTURE_OSM_DATA_DATE = "2026-11-26T21:21:01Z"
 BUILDER_IMAGE = os.environ.get(
     "MARKED_TRAILS_BUILDER_IMAGE", "trip-animator-marked-trails-builder:local"
@@ -215,7 +217,12 @@ def test_builder_image_publishes_fixture_pmtiles_and_pointer(
     assert pointer["pmtiles_key"] == "builds/2026-11-27/marked-trails.pmtiles"
     assert pointer["osm_data_date"] == FIXTURE_OSM_DATA_DATE
     assert pointer["marked_trail_count"] == FIXTURE_ROUTE_RELATIONS
+    assert pointer["summit_name_count"] == FIXTURE_SUMMIT_NAMES
+    assert pointer["summit_names_key"] == "builds/2026-11-27/summit_names.parquet"
+    summit_names = (store / pointer["summit_names_key"]).read_bytes()
+    assert len(summit_names) == pointer["summit_names_size_bytes"]
     assert not any(work.rglob("*.pmtiles")), "the work copy must be deleted after publishing"
+    assert not any(work.rglob("*.parquet")), "the Summit Names work copy must be deleted too"
     assert (FIXTURES_DIR / FIXTURE_NAME).is_file()
 
     pmtiles = (store / pointer["pmtiles_key"]).read_bytes()
@@ -382,7 +389,7 @@ def test_builder_image_keeps_the_newest_relation_across_different_sequence_numbe
     assert same["downloads"] == {"europe/one": 1, "europe/two": 1}
     assert same["merged"] == ["w10 v1", "w11 v1", "w12 v1", "r100 v3"]
     assert same["count"] == 1
-    assert same["files"] == ["marked-trails.pmtiles"]
+    assert same["files"] == ["marked-trails.pmtiles", "summit_names.parquet"]
 
     newer = summary["newer_relation"]
     assert newer["ok"], newer
@@ -390,7 +397,7 @@ def test_builder_image_keeps_the_newest_relation_across_different_sequence_numbe
     assert newer["merged"] == ["w10 v1", "w11 v1", "w12 v1", "r100 v4"]
     assert newer["count"] == 1
     assert newer["date"] == "2026-01-01T00:00:00Z"
-    assert newer["files"] == ["marked-trails.pmtiles"]
+    assert newer["files"] == ["marked-trails.pmtiles", "summit_names.parquet"]
 
 
 MANY_CHILDREN_SCRIPT = """
@@ -486,4 +493,4 @@ def test_builder_image_merges_many_children_under_the_memory_cap(
     assert summary["merges"] == merges
     assert summary["time_filters"] == 1
     assert summary["count"] == FIXTURE_ROUTE_RELATIONS
-    assert summary["files"] == ["marked-trails.pmtiles"]
+    assert summary["files"] == ["marked-trails.pmtiles", "summit_names.parquet"]
