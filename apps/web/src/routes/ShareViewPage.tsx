@@ -1,4 +1,3 @@
-import { normalizeSummitName } from "../lib/geo/climb-names";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import {
@@ -33,6 +32,7 @@ import {
   type TelemetryTimelineOut,
   usesWeatherMetric,
 } from "../lib/api/types";
+import { normalizeSummitName } from "../lib/geo/climb-names";
 import { formatDistance, formatElapsedTime, formatElevation } from "../lib/geo/format";
 import { useMarkedTrailsBuild } from "../lib/geo/marked-trails";
 import {

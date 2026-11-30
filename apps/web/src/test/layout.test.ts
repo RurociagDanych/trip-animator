@@ -787,7 +787,7 @@ describe("Climb callout width and placement with summit names", () => {
               ...others,
               ...layout.climbCallouts.map((slot) => ({ ...slot.rect, ownerId: slot.id })),
             ];
-            const shown = resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, obstacles);
+            const shown = resolveClimbPinLabels(pins, DOM_PIN_LABEL_METRICS, obstacles);
             const boxes = pins
               .filter((pin) => shown.has(pin.id))
               .map((pin) => {

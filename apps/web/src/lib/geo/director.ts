@@ -5,7 +5,7 @@ import type {
   ManifestClimb,
   RenderSpecV2,
 } from "../api/types";
-import { truncateToGraphemes } from "./climb-names";
+import { truncateToCodePoints } from "./climb-names";
 import type { MatchedPhoto } from "./photos";
 import {
   clamp01,
@@ -37,7 +37,7 @@ function sanitizeKeyframes(keyframes: readonly CameraKeyframe[]): CameraKeyframe
         4,
         Math.max(0.25, Number.isFinite(kf.speed_multiplier) ? kf.speed_multiplier : 1),
       ),
-      label: truncateToGraphemes(kf.label, 64),
+      label: truncateToCodePoints(kf.label, 64),
     }))
     .sort((a, b) => a.progress - b.progress);
 
@@ -238,7 +238,7 @@ export function generateClimbSpotlightKeyframes(input: DirectorPresetInput): Cam
       bearing_offset_deg: 0,
       zoom_offset: 0.65,
       speed_multiplier: 0.65,
-      label: truncateToGraphemes(climb.summitName ?? "", 64),
+      label: truncateToCodePoints(climb.summitName ?? "", 64),
     });
     keyframes.push({
       progress: summitP,
@@ -248,7 +248,7 @@ export function generateClimbSpotlightKeyframes(input: DirectorPresetInput): Cam
       bearing_offset_deg: 0,
       zoom_offset: 0.9,
       speed_multiplier: 0.55,
-      label: truncateToGraphemes(climb.summitName ?? "", 64),
+      label: truncateToCodePoints(climb.summitName ?? "", 64),
     });
     if (endP < 0.94) {
       keyframes.push({

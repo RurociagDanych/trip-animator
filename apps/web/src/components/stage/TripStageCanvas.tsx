@@ -1536,7 +1536,6 @@ export function TripStageCanvas({
         y,
         label: truncatePinLabel(climb.summitName!),
       })),
-      new Set(),
       DOM_PIN_LABEL_METRICS,
       obstacles,
     );

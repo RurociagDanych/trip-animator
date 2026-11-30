@@ -49,6 +49,23 @@ export function truncateToGraphemes(text: string, max: number): string {
 }
 
 /**
+ * Cuts text to at most `maxCodePoints` code points without splitting a grapheme.
+ *
+ * The API limits keyframe labels by code points, and one grapheme can hold several of them.
+ */
+export function truncateToCodePoints(text: string, maxCodePoints: number): string {
+  let out = "";
+  let used = 0;
+  for (const grapheme of splitGraphemes(text)) {
+    const size = [...grapheme].length;
+    if (used + size > maxCodePoints) break;
+    out += grapheme;
+    used += size;
+  }
+  return out;
+}
+
+/**
  * Returns the summit name in NFC with surrounding whitespace removed, or null when missing or blank.
  *
  * OSM names are not guaranteed NFC; normalising once at the entry keeps widths and cuts consistent.
@@ -87,21 +104,18 @@ export interface ClimbPinLabelCandidate {
 /**
  * Returns the ids of pins whose label is drawn.
  *
- * Pins in `hiddenIds` (callout of the same climb visible) lose their label first. Among the
- * rest, the harder climb by category keeps its label when two overlap; ties go to the earlier
+ * The harder climb by category keeps its label when two overlap; ties go to the earlier
  * entry, so callers pass climbs in summit order. A label whose box touches an obstacle
  * rectangle (same space as the pins) is dropped and its pin keeps only the dot; an
  * obstacle with `ownerId` does not block the label of its own climb.
  */
 export function resolveClimbPinLabels(
   pins: readonly ClimbPinLabelCandidate[],
-  hiddenIds: ReadonlySet<string> = new Set(),
   metrics: PinLabelMetrics = SVG_PIN_LABEL_METRICS,
   obstacles: readonly PinLabelObstacle[] = [],
 ): Set<string> {
   const order = pins
     .map((pin, index) => ({ pin, index }))
-    .filter(({ pin }) => !hiddenIds.has(pin.id))
     .sort(
       (a, b) =>
         CATEGORY_RANK[a.pin.category] - CATEGORY_RANK[b.pin.category] || a.index - b.index,

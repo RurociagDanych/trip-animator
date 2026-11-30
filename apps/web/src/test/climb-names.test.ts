@@ -4,6 +4,7 @@ import {
   DOM_PIN_LABEL_METRICS,
   PIN_LABEL_RISE_PX,
   normalizeSummitName,
+  truncateToCodePoints,
   truncateToGraphemes,
   CLIMB_CALLOUT_MIN_W,
   estimateClimbCalloutWidth,
@@ -47,28 +48,21 @@ describe("climb summit name helpers", () => {
     ]);
   });
 
-  it("does not let a hidden pin label take space from a neighbour", () => {
-    const pins = [
-      { id: "hard", category: "HC" as const, x: 100, y: 100, label: "Passo Fictional" },
-      { id: "easy", category: "Cat 4" as const, x: 110, y: 100, label: "Passo Fictional" },
-    ];
-    expect([...resolveClimbPinLabels(pins, new Set(["hard"]))]).toEqual(["easy"]);
-  });
 
   it("drops a pin label that touches an obstacle rectangle and keeps the dot only", () => {
     const pins = [{ id: "a", category: "Cat 2" as const, x: 200, y: 100, label: "Passo Fictional" }];
     const top = 100 - PIN_LABEL_RISE_PX;
     const hit = { x: 190, y: top, width: 40, height: 10 };
     const miss = { x: 190, y: top - 60, width: 40, height: 10 };
-    expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [hit])]).toEqual([]);
-    expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [miss])]).toEqual(["a"]);
+    expect([...resolveClimbPinLabels(pins, DOM_PIN_LABEL_METRICS, [hit])]).toEqual([]);
+    expect([...resolveClimbPinLabels(pins, DOM_PIN_LABEL_METRICS, [miss])]).toEqual(["a"]);
   });
 
   it("lets an obstacle owned by the same climb through", () => {
     const pins = [{ id: "a", category: "Cat 2" as const, x: 200, y: 100, label: "Passo Fictional" }];
     const own = { ownerId: "a", x: 190, y: 100 - PIN_LABEL_RISE_PX, width: 40, height: 10 };
-    expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [own])]).toEqual(["a"]);
-    expect([...resolveClimbPinLabels(pins, new Set(), DOM_PIN_LABEL_METRICS, [{ ...own, ownerId: "b" }])]).toEqual([]);
+    expect([...resolveClimbPinLabels(pins, DOM_PIN_LABEL_METRICS, [own])]).toEqual(["a"]);
+    expect([...resolveClimbPinLabels(pins, DOM_PIN_LABEL_METRICS, [{ ...own, ownerId: "b" }])]).toEqual([]);
   });
 
   it("measures DOM pin labels at 6.5 px per character and 12 px high", () => {
@@ -111,5 +105,17 @@ describe("summit names that are not NFC", () => {
     expect(truncateToGraphemes(emoji, 3)).toBe("\u{1F3D4}".repeat(3));
     expect(truncateToGraphemes(nfd("ęęęę"), 2)).toBe(nfd("ęę"));
     expect(truncateToGraphemes("short", 64)).toBe("short");
+  });
+
+  it("caps a label by code points at a grapheme boundary", () => {
+    const family = "\u{1F468}\u200D\u{1F469}\u200D\u{1F467}\u200D\u{1F466}";
+    const capped = truncateToCodePoints(family.repeat(10), 64);
+    expect([...capped].length).toBeLessThanOrEqual(64);
+    expect(capped).toBe(family.repeat(9));
+    const devanagari = "\u0915\u094D\u0937\u093F".repeat(20);
+    const cut = truncateToCodePoints(devanagari, 64);
+    expect([...cut].length).toBe(64);
+    expect(cut).toBe("\u0915\u094D\u0937\u093F".repeat(16));
+    expect(truncateToCodePoints("short", 64)).toBe("short");
   });
 });
