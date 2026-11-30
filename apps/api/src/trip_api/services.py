@@ -30,6 +30,7 @@ from trip_telemetry import (
     PhotoAlignmentInput,
     StageEventsBundle,
     StageTrackInput,
+    SummitNames,
     align_photos_to_stages,
     apply_non_destructive_trim,
     build_chart_cache_from_parquet,
@@ -88,6 +89,7 @@ from trip_api.schemas import (
     TelemetryTimelineStageOut,
     UserOut,
 )
+from trip_api.summit_names import current_summit_names
 
 logger = logging.getLogger(__name__)
 
@@ -406,6 +408,7 @@ def _persist_stage_events_sidecar(
     *,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
+    summit_names: SummitNames | None = None,
 ) -> None:
     events_key = stage_events_cache_key(project_id, stage_id)
     with tempfile.TemporaryDirectory(prefix="trip_events_") as tmpdir:
@@ -416,6 +419,7 @@ def _persist_stage_events_sidecar(
             stage_id=str(stage_id),
             trim_start_s=trim_start_s,
             trim_end_s=trim_end_s,
+            summit_names=summit_names if summit_names is not None else current_summit_names(),
         )
         if out_path.exists():
             store.put_bytes(
@@ -639,7 +643,9 @@ def _build_split_part_blobs(
     lod_gz = build_lod_cache_from_parquet(parquet_path)
     chart_gz = build_stage_chart_cache_bytes(parquet_path)
     events_path = tmpdir / f"{part_id}_events.parquet"
-    build_stage_events_parquet(parquet_path, events_path, stage_id=str(part_id))
+    build_stage_events_parquet(
+        parquet_path, events_path, stage_id=str(part_id), summit_names=current_summit_names()
+    )
     events_bytes = events_path.read_bytes() if events_path.exists() else None
     return silver_bytes, lod_gz, chart_gz, events_bytes
 
@@ -1366,7 +1372,9 @@ def _load_or_build_stage_events(
     store: ObjectStore,
     project_id: uuid.UUID,
     stage: Stage,
+    summit_names: SummitNames,
 ) -> StageEventsBundle:
+    """Cached stage events, recomputed when they used another Summit Names build."""
     events_key = stage_events_cache_key(project_id, stage.id)
     bundle: StageEventsBundle | None = None
     try:
@@ -1374,6 +1382,7 @@ def _load_or_build_stage_events(
             store.get_bytes(events_key),
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
+            summit_names=summit_names,
         )
     except Exception:
         bundle = None
@@ -1385,6 +1394,7 @@ def _load_or_build_stage_events(
                 stage_id=str(stage.id),
                 trim_start_s=stage.trim_start_s,
                 trim_end_s=stage.trim_end_s,
+                summit_names=summit_names,
             )
         try:
             store.put_bytes(
@@ -1456,9 +1466,11 @@ def build_project_highlights(
     store: ObjectStore,
     project_id: uuid.UUID,
     stages: list[Stage],
+    summit_names: SummitNames | None = None,
 ) -> ProjectHighlightsOut:
     if not stages:
         return ProjectHighlightsOut(project_id=project_id)
+    names = summit_names if summit_names is not None else current_summit_names()
 
     total_project_distance = sum(max(float(s.distance_m or 0.0), 0.0) for s in stages)
     all_climbs: list[ClimbHighlightOut] = []
@@ -1468,11 +1480,13 @@ def build_project_highlights(
     all_geo: list[StageGeoContextOut] = []
 
     if len(stages) == 1:
-        bundles = [_load_or_build_stage_events(store, project_id, stages[0])]
+        bundles = [_load_or_build_stage_events(store, project_id, stages[0], names)]
     else:
         with ThreadPoolExecutor(max_workers=min(8, len(stages))) as pool:
             bundles = list(
-                pool.map(lambda st: _load_or_build_stage_events(store, project_id, st), stages)
+                pool.map(
+                    lambda st: _load_or_build_stage_events(store, project_id, st, names), stages
+                )
             )
 
     distance_offset = 0.0
@@ -1486,6 +1500,7 @@ def build_project_highlights(
                     id=str(c.id or f"{stage.id}-climb-{idx}"),
                     stage_id=stage.id,
                     name=str(c.name or f"Climb {idx + 1}"),
+                    summit_name=c.summit_name,
                     category=c.category,
                     start_dist_m=round(distance_offset + sd, 2),
                     end_dist_m=round(distance_offset + ed, 2),

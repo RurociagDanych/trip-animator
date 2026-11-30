@@ -45,7 +45,13 @@ from trip_api.db import (
 )
 from trip_api.security import SsrfBlockedError, decrypt_secret, encrypt_secret
 from trip_api.services import stage_lod_cache_key
-from trip_telemetry import build_silver_dataframe, parse_gpx_bytes, write_silver_parquet
+from trip_telemetry import (
+    SummitNames,
+    SummitNamesSource,
+    build_silver_dataframe,
+    parse_gpx_bytes,
+    write_silver_parquet,
+)
 
 if TYPE_CHECKING:
     from conftest import AirflowTaskHarness
@@ -526,3 +532,67 @@ def test_maintenance_reaper_reconciliation_and_parquet_audit(
     with airflow_harness.session_factory() as db:
         with pytest.raises(ReconciliationError, match="missing required object"):
             reconcile_postgres_and_object_store(db, airflow_harness.store, fail_on_missing=True)
+
+
+class _CapturedDbtCall(Exception):
+    pass
+
+
+class _FixedSummitNames:
+    def __init__(self, names: SummitNames) -> None:
+        self._names = names
+
+    def current(self) -> SummitNames:
+        return self._names
+
+    def pinned(self, build_id: str) -> SummitNames:
+        return self._names
+
+
+def _materialize_capturing_dbt_vars(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, summit_names: SummitNamesSource | None
+) -> dict[str, Any]:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    captured: dict[str, Any] = {}
+
+    def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        raise _CapturedDbtCall
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    with pytest.raises(_CapturedDbtCall):
+        materialize_gold_marts(fake_store, gold_dir=tmp_path / "gold", summit_names=summit_names)
+    return captured
+
+
+def test_dbt_gold_task_passes_the_summit_names_file_to_dbt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    names_file = tmp_path / "summit_names.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "osm_id": pa.array([1], type=pa.int64()),
+                "name": ["Colle Esempio"],
+                "kind": ["pass"],
+                "lat": [46.0],
+                "lon": [10.0],
+                "ele_m": pa.array([None], type=pa.float64()),
+            }
+        ),
+        names_file,
+    )
+    names = SummitNames.from_parquet(names_file, "2026-11-30")
+    captured = _materialize_capturing_dbt_vars(monkeypatch, tmp_path, _FixedSummitNames(names))
+    assert captured["summit_names_path"] == names_file
+
+
+def test_dbt_gold_task_without_summit_names_passes_no_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("MARKED_TRAILS_BASE_URL", raising=False)
+    captured = _materialize_capturing_dbt_vars(monkeypatch, tmp_path, None)
+    assert captured["summit_names_path"] is None

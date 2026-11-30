@@ -66,6 +66,7 @@ from trip_api.services import (
     stage_events_cache_key,
     stage_lod_cache_key,
 )
+from trip_api.summit_names import current_summit_names
 from trip_api.weather_provider import (
     VisualCrossingProvider,
     WeatherProvider,
@@ -226,6 +227,7 @@ def run_replay_silver(
                             stage_id=str(stage.id),
                             trim_start_s=stage.trim_start_s,
                             trim_end_s=stage.trim_end_s,
+                            summit_names=current_summit_names(),
                         )
                         if ev_path.exists():
                             store.put_bytes(

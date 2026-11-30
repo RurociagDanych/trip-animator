@@ -1,0 +1,179 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
+import pytest
+from trip_object_store import LocalObjectStore
+from trip_telemetry import (
+    MARKED_TRAILS_PIN_KEY,
+    SummitNamesLoader,
+    TrackPoint,
+    build_silver_dataframe,
+    write_silver_parquet,
+)
+from trip_telemetry.schemas import ParsedTrack
+from trip_worker import StageRecord, runner
+from trip_worker.config import WorkerSettings
+
+BASE = "https://trails.example.test/marked-trails"
+BASE_LAT = 46.0
+BASE_LON = 10.0
+M_PER_DEG_LAT = 111_194.9
+
+
+def _names_file(path: Path, name: str) -> bytes:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "osm_id": pa.array([1], type=pa.int64()),
+                "name": [name],
+                "kind": ["pass"],
+                "lat": [BASE_LAT + 3600.0 / M_PER_DEG_LAT],
+                "lon": [BASE_LON],
+                "ele_m": pa.array([None], type=pa.float64()),
+            }
+        ),
+        path,
+    )
+    return path.read_bytes()
+
+
+class _TrailStore:
+    def __init__(self, tmp_path: Path) -> None:
+        self.files = {
+            "builds/2026-11-23/summit_names.parquet": _names_file(
+                tmp_path / "old.parquet", "Pinned name"
+            ),
+            "builds/2026-11-30/summit_names.parquet": _names_file(
+                tmp_path / "new.parquet", "Current name"
+            ),
+        }
+        current = self.files["builds/2026-11-30/summit_names.parquet"]
+        self.pointer = {
+            "current_build_id": "2026-11-30",
+            "pmtiles_key": "builds/2026-11-30/marked-trails.pmtiles",
+            "summit_names_key": "builds/2026-11-30/summit_names.parquet",
+            "summit_names_size_bytes": len(current),
+            "summit_names_sha256": hashlib.sha256(current).hexdigest(),
+        }
+        self.requests: list[str] = []
+
+    def transport(self) -> httpx.MockTransport:
+        def handler(request: httpx.Request) -> httpx.Response:
+            self.requests.append(str(request.url))
+            key = str(request.url).removeprefix(BASE + "/")
+            if key == "current.json":
+                return httpx.Response(200, content=json.dumps(self.pointer).encode())
+            if key in self.files:
+                return httpx.Response(200, content=self.files[key])
+            return httpx.Response(404)
+
+        return httpx.MockTransport(handler)
+
+
+@pytest.fixture
+def prepared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[LocalObjectStore, StageRecord, _TrailStore]:
+    t0 = datetime(2001, 7, 15, 12, 0, 0, tzinfo=UTC)
+    pts = [
+        TrackPoint(
+            lat=BASE_LAT + (i / 39.0) * 3600.0 / M_PER_DEG_LAT,
+            lon=BASE_LON,
+            elev_m=1000.0 + (i / 39.0) * 250.0,
+            ts_utc=t0 + timedelta(seconds=i * 30),
+        )
+        for i in range(40)
+    ]
+    track = ParsedTrack(
+        points=pts, point_count=40, segment_count=1, has_timestamps=True, has_elevation=True
+    )
+    project_id, stage_id = uuid.uuid4(), uuid.uuid4()
+    df, summary = build_silver_dataframe(track, trip_id=str(project_id), stage_id=str(stage_id))
+    parquet = write_silver_parquet(df, tmp_path / "stage.parquet")
+    store = LocalObjectStore(tmp_path / "objects")
+    key = f"silver/{project_id}/{stage_id}.parquet"
+    store.put_bytes(key, parquet.read_bytes())
+    stage = StageRecord(
+        id=stage_id,
+        project_id=project_id,
+        name="Climb",
+        stage_order=0,
+        day_index=1,
+        trim_start_s=None,
+        trim_end_s=None,
+        silver_object_key=key,
+        distance_m=summary.distance_m,
+        elevation_gain_m=summary.elevation_gain_m,
+        moving_seconds=summary.moving_seconds,
+        elapsed_seconds=summary.elapsed_seconds,
+        has_timestamps=True,
+    )
+    trails = _TrailStore(tmp_path)
+    loader = SummitNamesLoader(BASE, cache_dir=tmp_path / "cache", transport=trails.transport())
+    monkeypatch.setattr(runner, "is_job_cancelled", lambda *_a, **_k: False)
+    monkeypatch.setattr(runner, "load_project_title", lambda *_a, **_k: "Climb")
+    monkeypatch.setattr(runner, "load_project_stages", lambda *_a, **_k: [stage])
+    monkeypatch.setattr(runner, "load_project_photos", lambda *_a, **_k: [])
+    monkeypatch.setattr(runner, "summit_names_loader", lambda *_a, **_k: loader)
+    return store, stage, trails
+
+
+def _summit_name(
+    store: LocalObjectStore, stage: StageRecord, spec_extra: dict[str, Any]
+) -> str | None:
+    cancelled, manifest, _ = runner._load_manifest_and_photo_assets(
+        None,  # type: ignore[arg-type]
+        job_id=uuid.uuid4(),
+        project_id=stage.project_id,
+        spec_json={"resolution": "1280x720", "duration_seconds": 5.0, **spec_extra},
+        settings=WorkerSettings(marked_trails_base_url=BASE),
+        store=store,
+        load_assets=False,
+    )
+    assert not cancelled
+    assert manifest is not None
+    assert len(manifest.climbs) == 1
+    return manifest.climbs[0].summit_name
+
+
+def test_worker_manifest_uses_the_summit_names_of_the_pinned_build(
+    prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
+) -> None:
+    store, stage, trails = prepared
+    pin = {
+        "build_id": "2026-11-23",
+        "pmtiles_key": "builds/2026-11-23/marked-trails.pmtiles",
+        "osm_data_date": None,
+        "base_url": BASE,
+    }
+    assert _summit_name(store, stage, {MARKED_TRAILS_PIN_KEY: pin}) == "Pinned name"
+    assert not any(url.endswith("current.json") for url in trails.requests)
+
+
+def test_worker_manifest_without_a_pin_uses_the_current_build(
+    prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
+) -> None:
+    store, stage, _ = prepared
+    assert _summit_name(store, stage, {}) == "Current name"
+
+
+def test_worker_manifest_without_a_base_url_has_no_summit_name(
+    prepared: tuple[LocalObjectStore, StageRecord, _TrailStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    store, stage, trails = prepared
+    empty = SummitNamesLoader("", cache_dir=tmp_path / "none", transport=trails.transport())
+    monkeypatch.setattr(runner, "summit_names_loader", lambda *_a, **_k: empty)
+    assert _summit_name(store, stage, {}) is None
+    assert trails.requests == []

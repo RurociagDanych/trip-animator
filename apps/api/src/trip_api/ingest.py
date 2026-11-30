@@ -44,6 +44,7 @@ from trip_api.services import (
     stage_timeline_cache_key,
     write_audit_event,
 )
+from trip_api.summit_names import current_summit_names
 from trip_api.vault_sync import (
     PreparedStageVaultGeometry,
     apply_strava_track_geometry,
@@ -941,6 +942,7 @@ def _rewrite_stage_from_parsed(
             stage_id=str(stage.id),
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
+            summit_names=current_summit_names(),
         )
         store.put_bytes(
             stage_events_cache_key(stage.project_id, stage.id),

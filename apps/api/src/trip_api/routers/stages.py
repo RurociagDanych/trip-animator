@@ -63,6 +63,7 @@ from trip_api.services import (
     stage_to_out,
     write_audit_event,
 )
+from trip_api.summit_names import current_summit_names
 from trip_api.vault_sync import (
     mirror_stage_to_vault,
     prepare_vault_geometry_from_parsed_track,
@@ -413,6 +414,7 @@ def update_stage(
                         stage_id=str(stage.id),
                         trim_start_s=next_start,
                         trim_end_s=next_end,
+                        summit_names=current_summit_names(),
                     )
                     if events_path.exists():
                         staged_events_bytes = events_path.read_bytes()
