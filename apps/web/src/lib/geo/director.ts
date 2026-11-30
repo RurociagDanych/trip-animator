@@ -237,7 +237,7 @@ export function generateClimbSpotlightKeyframes(input: DirectorPresetInput): Cam
       bearing_offset_deg: 0,
       zoom_offset: 0.65,
       speed_multiplier: 0.65,
-      label: `${climb.category} ${climb.name}`.slice(0, 64),
+      label: (climb.summitName ?? "").slice(0, 64),
     });
     keyframes.push({
       progress: summitP,
@@ -247,7 +247,7 @@ export function generateClimbSpotlightKeyframes(input: DirectorPresetInput): Cam
       bearing_offset_deg: 0,
       zoom_offset: 0.9,
       speed_multiplier: 0.55,
-      label: `${climb.name} Summit`.slice(0, 64),
+      label: (climb.summitName ?? "").slice(0, 64),
     });
     if (endP < 0.94) {
       keyframes.push({

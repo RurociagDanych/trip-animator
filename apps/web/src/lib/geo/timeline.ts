@@ -109,6 +109,7 @@ export interface ClimbProgressMarker {
   id: string;
   stageId: string;
   name: string;
+  summitName: string | null;
   category: ClimbCategory;
   startDistM: number;
   endDistM: number;
@@ -1123,6 +1124,7 @@ export function mapClimbsToTimelineProgress(
           id: climb.id,
           stageId: climb.stage_id,
           name: climb.name,
+          summitName: climb.summit_name?.trim() || null,
           category: climb.category,
           startDistM: climb.start_dist_m,
           endDistM: climb.end_dist_m,
@@ -1155,6 +1157,7 @@ export function mapClimbsToTimelineProgress(
         id: climb.id,
         stageId: climb.stage_id,
         name: climb.name,
+        summitName: climb.summit_name?.trim() || null,
         category: climb.category,
         startDistM: sb.startDist + climb.start_dist_m,
         endDistM: sb.startDist + climb.end_dist_m,

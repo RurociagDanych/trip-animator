@@ -394,6 +394,75 @@ describe("Climb Spotlight removal from InspectorPanel & smooth legacy director k
       }
     }
   });
+
+  it("labels climb keyframes with the bare summit name and leaves unnamed climbs without a label", () => {
+    const spec = createDefaultRenderSpecV2();
+    const stage: TimelineStage = {
+      id: "stage-1",
+      name: "Mountain Stage",
+      dayIndex: 1,
+      stageOrder: 0,
+      activityType: "cycling",
+      color: "#38bdf8",
+      transition: "none",
+      distanceM: 10000,
+      elevationGainM: 800,
+      movingSeconds: 2400,
+      elapsedSeconds: 2400,
+      hasTimestamps: true,
+      points: [0, 1].map((i) => ({
+        lat: 45 + i * 0.05,
+        lon: 10 + i * 0.05,
+        lonUnwrapped: 10 + i * 0.05,
+        elevM: 500 + i * 800,
+        cumDistM: i * 10000,
+        globalDistM: i * 10000,
+        speedMps: 5,
+        gradePct: 5,
+        hrBpm: null,
+        watts: null,
+        elapsedS: i * 2400,
+        globalElapsedS: i * 2400,
+        tsUtcMs: i * 2400000,
+        segmentIdx: 0,
+      })),
+    };
+    const base = {
+      stage_id: "stage-1",
+      name: "Generated Climb",
+      category: "HC" as const,
+      start_dist_m: 2000,
+      end_dist_m: 4000,
+      start_progress: 0.2,
+      end_progress: 0.4,
+      summit_progress: 0.4,
+      summit_lat: 45.02,
+      summit_lon: 10.02,
+      summit_elev_m: 1300,
+      distance_m: 2000,
+      elevation_gain_m: 600,
+      avg_grade_pct: 10,
+      max_grade_pct: 14,
+      fiets_score: 12.5,
+    };
+    const named = generateClimbSpotlightKeyframes({
+      stages: [stage],
+      spec,
+      climbs: [{ ...base, id: "c1", summit_name: "Stelvio" }],
+    });
+    const unnamed = generateClimbSpotlightKeyframes({
+      stages: [stage],
+      spec,
+      climbs: [{ ...base, id: "c1", summit_name: null }],
+    });
+
+    expect(named.filter((kf) => kf.label === "Stelvio")).toHaveLength(2);
+    expect(named.some((kf) => /HC|Summit|Generated/.test(kf.label))).toBe(false);
+    expect(unnamed.length).toBe(named.length);
+    expect(unnamed.map((kf) => kf.progress)).toEqual(named.map((kf) => kf.progress));
+    expect(unnamed.some((kf) => /HC|Summit|Generated/.test(kf.label))).toBe(false);
+    expect(unnamed.filter((kf) => kf.label === "")).toHaveLength(2);
+  });
 });
 
 describe("Per-stage camera focus UI, InspectorPanel climb tag duration, and editor store", () => {

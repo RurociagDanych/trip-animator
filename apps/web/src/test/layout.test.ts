@@ -1,11 +1,14 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  RESOLUTION_PRESETS,
   createDefaultRenderSpecV2,
   createDefaultStatisticsPanelConfig,
   type PanelPosition,
   type RenderSpecV2,
 } from "../lib/api/types";
+import { CLIMB_CALLOUT_MAX_W, CLIMB_CALLOUT_MIN_W } from "../lib/geo/climb-names";
+import { parseResolutionPreset } from "../lib/geo/format";
 import {
   projectLngLatToScreen,
   estimateStatisticsHudSize,
@@ -541,5 +544,170 @@ describe("Layout solver with two statistics panels", () => {
       ),
       { numRuns: 400 },
     );
+  });
+});
+
+describe("Climb callout width and placement with summit names", () => {
+  const stage = makeLinearStage([
+    makePoint(0.4512, 0.2173, 0, 0),
+    makePoint(0.7113, 0.3552, 15_000, 1500),
+  ]);
+
+  function allOverlaySpec(preset: (typeof RESOLUTION_PRESETS)[number]): RenderSpecV2 {
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "fit-track";
+    spec.resolution = preset;
+    spec.color_by = "grade";
+    spec.elevation_chart_overlay = true;
+    spec.show_chapter_cards = true;
+    spec.show_finale_poster = true;
+    spec.show_climb_callouts = true;
+    return spec;
+  }
+
+  it("keeps callouts apart from every other overlay with widths in range for long summit names at every export resolution", () => {
+    const longName = fc
+      .string({ minLength: 25, maxLength: 90 })
+      .filter((name) => name.trim().length >= 25);
+    const target = fc.record({
+      fx: fc.double({ min: 0.05, max: 0.95, noNaN: true }),
+      fy: fc.double({ min: 0.05, max: 0.95, noNaN: true }),
+      name: longName,
+    });
+    for (const preset of RESOLUTION_PRESETS) {
+      const { width: w, height: h } = parseResolutionPreset(preset);
+      const spec = allOverlaySpec(preset);
+      const evaluated = evaluateTimeline([stage], spec, 0.5);
+      fc.assert(
+        fc.property(fc.array(target, { minLength: 1, maxLength: 4 }), (targets) => {
+          const layout = solveStageLayout({
+            stages: [stage],
+            spec,
+            evaluated,
+            viewportW: w,
+            viewportH: h,
+            isPreview: false,
+            hasActivePhoto: true,
+            hasActiveChapterCard: true,
+            hasActiveFinalePoster: true,
+            climbCalloutTargets: targets.map((t, i) => ({
+              id: `c${i}`,
+              screenX: t.fx * w,
+              screenY: t.fy * h,
+              summitName: t.name,
+              elevLabel: "2,758 m",
+            })),
+          });
+          const others = [
+            ...layout.huds.map((hud) => hud?.rect),
+            layout.elevation?.rect,
+            layout.colorLegend?.rect,
+            layout.photoCard?.rect,
+            layout.chapterCard?.rect,
+            layout.finalePoster?.rect,
+            layout.watermarkRect,
+          ].filter((r): r is NonNullable<typeof r> => Boolean(r));
+          const callouts = layout.climbCallouts.map((c) => c.rect);
+          for (const rect of callouts) {
+            expect(rect.width).toBeGreaterThanOrEqual(CLIMB_CALLOUT_MIN_W);
+            expect(rect.width).toBeLessThanOrEqual(CLIMB_CALLOUT_MAX_W);
+            expect(rect.x).toBeGreaterThanOrEqual(0);
+            expect(rect.x + rect.width).toBeLessThanOrEqual(w);
+            expect(rect.y).toBeGreaterThanOrEqual(0);
+            expect(rect.y + rect.height).toBeLessThanOrEqual(h);
+            for (const other of others) expect(rectsIntersect(rect, other)).toBe(false);
+          }
+          for (let i = 0; i < callouts.length; i++) {
+            for (let j = i + 1; j < callouts.length; j++) {
+              expect(rectsIntersect(callouts[i]!, callouts[j]!)).toBe(false);
+            }
+          }
+        }),
+        { numRuns: 40, seed: 20260101 },
+      );
+    }
+  });
+
+  it("places callouts with short summit names exactly where unnamed-width callouts were placed before", () => {
+    const previousRects: Record<string, [string, number, number, number, number][]> = {
+      "1280x720": [["a", 316, 172, 136, 32], ["c", 910, 416, 136, 32]],
+      "1920x1080": [["a", 508, 280, 136, 32], ["b", 667, 340, 136, 32], ["c", 1276, 604, 136, 32]],
+      "1080x1080": [["a", 256, 280, 136, 32], ["b", 381, 340, 136, 32]],
+      "1080x1350": [["a", 256, 361, 136, 32], ["b", 299, 402, 136, 32], ["c", 688, 824, 136, 32]],
+      "1080x1920": [["a", 256, 532, 136, 32], ["b", 299, 590, 136, 32], ["c", 688, 1108, 136, 32]],
+      "720x1280": [["a", 148, 340, 136, 32], ["b", 177, 378, 136, 32], ["c", 436, 782, 136, 32]],
+      "720x900": [["a", 148, 226, 136, 32], ["b", 259, 281, 136, 32]],
+      "720x720": [],
+    };
+    for (const preset of RESOLUTION_PRESETS) {
+      const { width: w, height: h } = parseResolutionPreset(preset);
+      const spec = createDefaultRenderSpecV2();
+      spec.camera_mode = "fit-track";
+      spec.resolution = preset;
+      spec.elevation_chart_overlay = true;
+      spec.show_chapter_cards = true;
+      spec.show_finale_poster = true;
+      spec.show_climb_callouts = true;
+      const evaluated = evaluateTimeline([stage], spec, 0.5);
+      const layout = solveStageLayout({
+        stages: [stage],
+        spec,
+        evaluated,
+        viewportW: w,
+        viewportH: h,
+        isPreview: false,
+        hasActivePhoto: true,
+        hasActiveChapterCard: true,
+        hasActiveFinalePoster: true,
+        climbCalloutTargets: [
+          { id: "a", screenX: w * 0.3, screenY: h * 0.3, summitName: "Stelvio", elevLabel: "2,758 m" },
+          { id: "b", screenX: w * 0.34, screenY: h * 0.33, summitName: "Gavia", elevLabel: "2,621 m" },
+          { id: "c", screenX: w * 0.7, screenY: h * 0.6, summitName: "Mortirolo", elevLabel: "1,852 m" },
+        ],
+      });
+      expect(
+        layout.climbCallouts.map((c) => [c.id, c.rect.x, c.rect.y, c.rect.width, c.rect.height]),
+      ).toEqual(previousRects[preset]);
+    }
+  });
+
+  it("builds callouts only for named climb markers when placing from the follow camera", () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "follow-marker";
+    spec.show_climb_callouts = true;
+    const evaluated = evaluateTimeline([stage], spec, 0.5);
+    const marker = (id: string, summitName: string | null) => ({
+      id,
+      stageId: stage.id,
+      name: "Generated",
+      summitName,
+      category: "Cat 2" as const,
+      startDistM: 0,
+      endDistM: 1,
+      startProgress: 0,
+      endProgress: 1,
+      summitProgress: 0.5,
+      summitPosition: evaluated.markerPosition,
+      summitElevM: 1500,
+      distanceM: 1,
+      elevationGainM: 1,
+      avgGradePct: 1,
+      maxGradePct: 1,
+      fietsScore: 1,
+      reached: true,
+      active: true,
+    });
+    const layout = solveStageLayout({
+      stages: [stage],
+      spec,
+      evaluated,
+      viewportW: 1920,
+      viewportH: 1080,
+      isPreview: false,
+      hasActivePhoto: false,
+      climbMarkers: [marker("named", "Stelvio"), marker("unnamed", null)],
+      followCamera: { center: evaluated.markerPosition, zoom: 12, pitch: 0, bearing: 0 },
+    });
+    expect(layout.climbCallouts.map((c) => c.id)).toEqual(["named"]);
   });
 });

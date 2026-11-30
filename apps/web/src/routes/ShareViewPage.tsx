@@ -552,27 +552,30 @@ export function ShareViewPage() {
                 <span>Climb highlights</span>
               </div>
               <ul className="space-y-1.5">
-                {climbs.map((climb) => (
-                  <li key={climb.id}>
-                    <button
-                      type="button"
-                      onClick={() => seekToTargetProgress(climb.summit_progress)}
-                      className="w-full rounded-md border border-border bg-canvas/55 px-2.5 py-2 text-left text-[11px] hover:border-amber-accent/60"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="truncate font-medium text-ink">{climb.name}</span>
-                        <span className="shrink-0 rounded border border-amber-accent/40 bg-amber-accent/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-accent">
-                          {climb.category}
-                        </span>
-                      </div>
-                      <div className="tabular-telemetry mt-1 flex items-center gap-2.5 text-[10px] text-ink-muted">
-                        <span>+{formatElevation(climb.elevation_gain_m, spec.units)}</span>
-                        <span>{climb.avg_grade_pct.toFixed(1)}% avg</span>
-                        <span>{formatElevation(climb.summit_elev_m, spec.units)} summit</span>
-                      </div>
-                    </button>
-                  </li>
-                ))}
+                {climbs.map((climb) => {
+                  const summitName = climb.summit_name?.trim();
+                  const summitElev = formatElevation(climb.summit_elev_m, spec.units);
+                  return (
+                    <li key={climb.id}>
+                      <button
+                        type="button"
+                        onClick={() => seekToTargetProgress(climb.summit_progress)}
+                        className="w-full rounded-md border border-border bg-canvas/55 px-2.5 py-2 text-left text-[11px] hover:border-amber-accent/60"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-medium text-ink">
+                            {summitName || `${summitElev} summit`}
+                          </span>
+                        </div>
+                        <div className="tabular-telemetry mt-1 flex items-center gap-2.5 text-[10px] text-ink-muted">
+                          <span>+{formatElevation(climb.elevation_gain_m, spec.units)}</span>
+                          <span>{climb.avg_grade_pct.toFixed(1)}% avg</span>
+                          {summitName ? <span>{summitElev} summit</span> : null}
+                        </div>
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           ) : null}

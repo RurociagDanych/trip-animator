@@ -15,6 +15,7 @@ import {
 } from "../lib/geo/layout";
 import { computeAdaptiveFollowCamera, evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
 import type { ActivePhotoDisplay, MatchedPhoto } from "../lib/geo/photos";
+import { estimateClimbCalloutWidth } from "../lib/geo/climb-names";
 import { TripStageCanvas, type TripStageCanvasHandle } from "../components/stage/TripStageCanvas";
 
 interface JumpToCall {
@@ -255,6 +256,7 @@ function makeClimbs(): ClimbHighlightOut[] {
       id: "climb-1",
       stage_id: "stage-canvas-1",
       name: "Fictional Col Alpha",
+      summit_name: "Fictional Alpha",
       category: "Cat 1",
       start_dist_m: 17000,
       end_dist_m: 18500,
@@ -274,6 +276,7 @@ function makeClimbs(): ClimbHighlightOut[] {
       id: "climb-2",
       stage_id: "stage-canvas-1",
       name: "Fictional Col Beta",
+      summit_name: "Fictional Beta",
       category: "HC",
       start_dist_m: 18600,
       end_dist_m: 19600,
@@ -958,12 +961,102 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     }
   });
 
+  it("shows mountain icon, summit name and elevation in the callout without the category, sized by the shared estimate", () => {
+    const stage = makeStage();
+    const name = "Passo di Giau e Falzarego";
+    const climbs = makeClimbs().slice(0, 1).map((c) => ({ ...c, summit_name: name }));
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "follow-marker";
+    spec.show_climb_callouts = true;
+    render(
+      <TripStageCanvas
+        stages={[stage]}
+        spec={spec}
+        progressRatio={0.95}
+        durationS={20}
+        travelDurationS={20}
+        climbs={climbs}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+    const callout = screen.getByTestId("climb-callout-climb-1");
+    expect(callout).toHaveTextContent(name);
+    expect(callout).toHaveTextContent("1560 m");
+    expect(callout).not.toHaveTextContent("Cat 1");
+    expect(callout).not.toHaveTextContent("Fictional Col Alpha");
+    expect(callout.querySelector("svg")).not.toBeNull();
+    const width = parseFloat(callout.style.width);
+    expect(width).toBe(estimateClimbCalloutWidth(name, "1560 m"));
+    expect(width).toBeGreaterThan(136);
+    expect(width).toBeLessThanOrEqual(200);
+  });
+
+  it("draws no callout and no pin label for unnamed climbs and keeps the pin label of a named climb only after its callout is gone", () => {
+    const stage = makeStage();
+    const [named, other] = makeClimbs();
+    const climbs = [
+      { ...named!, summit_progress: 0.3, start_progress: 0.25, end_progress: 0.3, summit_lon: 0.51, summit_lat: 0.238 },
+      { ...other!, summit_name: null },
+    ];
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "follow-marker";
+    spec.show_climb_callouts = true;
+    const { rerender } = render(
+      <TripStageCanvas
+        stages={[stage]}
+        spec={spec}
+        progressRatio={0.95}
+        durationS={20}
+        travelDurationS={20}
+        climbs={climbs}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+    expect(screen.queryByTestId("climb-callout-climb-2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("climb-leader-climb-2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("climb-pin-label-climb-2")).not.toBeInTheDocument();
+
+    rerender(
+      <TripStageCanvas
+        stages={[stage]}
+        spec={spec}
+        progressRatio={0.31}
+        durationS={20}
+        travelDurationS={20}
+        climbs={climbs}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+    expect(screen.getByTestId("climb-callout-climb-1")).toBeInTheDocument();
+    expect(screen.queryByTestId("climb-pin-label-climb-1")).not.toBeInTheDocument();
+
+    rerender(
+      <TripStageCanvas
+        stages={[stage]}
+        spec={{ ...spec, camera_mode: "fit-track" }}
+        progressRatio={0.95}
+        durationS={20}
+        travelDurationS={20}
+        climbs={climbs}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+    expect(screen.queryByTestId("climb-callout-climb-1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("climb-pin-label-climb-1")).toHaveTextContent("Fictional Alpha");
+    expect(screen.queryByTestId("climb-pin-label-climb-2")).not.toBeInTheDocument();
+  });
+
   it("fades climb callouts and leader lines in, holds, and removes them after climb_callout_duration_s, while keeping them permanently when duration is 0", () => {
     const stage = makeStage();
     const earlyClimb: ClimbHighlightOut = {
       id: "climb-early",
       stage_id: "stage-canvas-1",
       name: "Fictional Early Ridge",
+      summit_name: "Early Ridge",
       category: "Cat 2",
       start_dist_m: 4000,
       end_dist_m: 6000,

@@ -54,8 +54,15 @@ import {
   projectLngLatToScreen,
   solveStageLayout,
   scaleViewportPadding,
+  type ClimbCalloutTarget,
   type ViewportPadding,
 } from "../../lib/geo/layout";
+import {
+  DOM_PIN_LABEL_METRICS,
+  PIN_LABEL_RISE_PX,
+  resolveClimbPinLabels,
+  truncatePinLabel,
+} from "../../lib/geo/climb-names";
 import {
   TERRAIN_SOURCE_ID,
   type MarkedTrailsStyleOverlay,
@@ -433,6 +440,7 @@ function SvgFallbackLayer({
   spec,
   reachedPhotos = [],
   reachedClimbs = [],
+  calloutClimbIds,
   pinModeActive = false,
   onMapPinClick,
 }: {
@@ -441,6 +449,7 @@ function SvgFallbackLayer({
   spec: RenderSpecV2;
   reachedPhotos?: readonly MatchedPhoto[];
   reachedClimbs?: readonly ClimbProgressMarker[];
+  calloutClimbIds?: ReadonlySet<string>;
   pinModeActive?: boolean;
   onMapPinClick?: (lngLat: [number, number]) => void;
 }) {
@@ -453,6 +462,23 @@ function SvgFallbackLayer({
     const y = 195 - ((lat - minLat) / latSpan) * 165;
     return [x, y];
   };
+
+  const namedPins = reachedClimbs
+    .filter((climb) => Boolean(climb.summitName))
+    .map((climb) => {
+      const [cx, cy] = project(climb.summitPosition[0], climb.summitPosition[1]);
+      return { climb, cx, cy };
+    });
+  const labelledPinIds = resolveClimbPinLabels(
+    namedPins.map(({ climb, cx, cy }) => ({
+      id: climb.id,
+      category: climb.category,
+      x: cx,
+      y: cy,
+      label: truncatePinLabel(climb.summitName!),
+    })),
+    calloutClimbIds,
+  );
 
   const toPolyline = (coords: [number, number][]) =>
     coords
@@ -545,11 +571,10 @@ function SvgFallbackLayer({
           })}
 
         {spec.show_climb_callouts !== false &&
-          reachedClimbs.map((climb) => {
-            const [cx, cy] = project(climb.summitPosition[0], climb.summitPosition[1]);
-            return (
-              <g key={climb.id} data-testid={`svg-climb-pin-${climb.id}`}>
-                <circle cx={cx} cy={cy} r="5.5" fill="#f97316" stroke="#ffffff" strokeWidth="1.5" />
+          namedPins.map(({ climb, cx, cy }) => (
+            <g key={climb.id} data-testid={`svg-climb-pin-${climb.id}`}>
+              <circle cx={cx} cy={cy} r="5.5" fill="#f97316" stroke="#ffffff" strokeWidth="1.5" />
+              {labelledPinIds.has(climb.id) ? (
                 <text
                   x={cx}
                   y={cy - 8}
@@ -558,11 +583,11 @@ function SvgFallbackLayer({
                   fontSize="7"
                   fontWeight="700"
                 >
-                  {climb.category}
+                  {truncatePinLabel(climb.summitName!)}
                 </text>
-              </g>
-            );
-          })}
+              ) : null}
+            </g>
+          ))}
 
         {reachedPhotos
           .filter((p) => p.pinPosition !== null)
@@ -1181,9 +1206,10 @@ export function TripStageCanvas({
     ) {
       return undefined;
     }
-    const targets: { id: string; screenX: number; screenY: number }[] = [];
+    const targets: ClimbCalloutTarget[] = [];
     for (const climb of activeClimbs) {
       if (
+        !climb.summitName ||
         !Number.isFinite(climb.summitPosition[0]) ||
         !Number.isFinite(climb.summitPosition[1]) ||
         Math.abs(climb.summitPosition[1]) > 90
@@ -1200,13 +1226,20 @@ export function TripStageCanvas({
         viewportSize.height,
       );
       if (scr.visible) {
-        targets.push({ id: climb.id, screenX: scr.x / overlayScale, screenY: scr.y / overlayScale });
+        targets.push({
+          id: climb.id,
+          screenX: scr.x / overlayScale,
+          screenY: scr.y / overlayScale,
+          summitName: climb.summitName,
+          elevLabel: formatElevation(climb.summitElevM, spec.units),
+        });
       }
     }
     return targets.length > 0 ? targets : undefined;
   }, [
     spec.camera_mode,
     spec.show_climb_callouts,
+    spec.units,
     blendedFitCamera,
     activeClimbs,
     viewportSize.width,
@@ -1263,6 +1296,16 @@ export function TripStageCanvas({
       cameraFrame.bearing,
       travelDurationS,
     ],
+  );
+
+  const calloutClimbIds = useMemo(
+    () =>
+      new Set(
+        layout.climbCallouts
+          .map((slot) => slot.id)
+          .filter((id) => activeClimbs.some((c) => c.id === id)),
+      ),
+    [layout.climbCallouts, activeClimbs],
   );
   const fitPadding = useMemo(() => scaleViewportPadding(layout.fitPadding, overlayScale), [layout.fitPadding, overlayScale]);
   const followPadding = useMemo(
@@ -1421,6 +1464,56 @@ export function TripStageCanvas({
     viewportSize.width,
     viewportSize.height,
   ]);
+
+  const projectedClimbPins = useMemo(() => {
+    if (!webglAvailable || !projectionCamera || spec.show_climb_callouts === false) return [];
+    const result: { climb: ClimbProgressMarker; x: number; y: number }[] = [];
+    for (const climb of reachedClimbs) {
+      if (
+        !climb.summitName ||
+        !Number.isFinite(climb.summitPosition[0]) ||
+        !Number.isFinite(climb.summitPosition[1]) ||
+        Math.abs(climb.summitPosition[1]) > 90
+      ) {
+        continue;
+      }
+      const scr = projectLngLatToScreen(
+        climb.summitPosition,
+        projectionCamera.center,
+        projectionCamera.zoom,
+        projectionCamera.pitch,
+        projectionCamera.bearing,
+        viewportSize.width,
+        viewportSize.height,
+        projectionCamera.padding,
+      );
+      if (scr.visible) result.push({ climb, x: scr.x, y: scr.y });
+    }
+    return result;
+  }, [
+    webglAvailable,
+    projectionCamera,
+    spec.show_climb_callouts,
+    reachedClimbs,
+    viewportSize.width,
+    viewportSize.height,
+  ]);
+
+  const labelledClimbPinIds = useMemo(
+    () =>
+      resolveClimbPinLabels(
+        projectedClimbPins.map(({ climb, x, y }) => ({
+          id: climb.id,
+          category: climb.category,
+          x,
+          y,
+          label: truncatePinLabel(climb.summitName!),
+        })),
+        calloutClimbIds,
+        DOM_PIN_LABEL_METRICS,
+      ),
+    [projectedClimbPins, calloutClimbIds],
+  );
 
   const projectedMarker = useMemo<ProjectedPoint | null>(() => {
     if (
@@ -2075,6 +2168,7 @@ export function TripStageCanvas({
           spec={spec}
           reachedPhotos={reachedPhotos}
           reachedClimbs={reachedClimbs}
+          calloutClimbIds={calloutClimbIds}
           pinModeActive={pinModeActive}
           onMapPinClick={onMapPinClick}
         />
@@ -2103,6 +2197,7 @@ export function TripStageCanvas({
       {webglAvailable &&
       (projectedStops.length > 0 ||
         layout.climbCallouts.length > 0 ||
+        projectedClimbPins.length > 0 ||
         projectedPhotos.length > 0 ||
         (projectedMarker && evaluated.activeStage)) ? (
         <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
@@ -2176,8 +2271,7 @@ export function TripStageCanvas({
                               className="h-2.5 w-2.5 shrink-0 text-orange-400"
                               aria-hidden="true"
                             />
-                            <span className="shrink-0 text-orange-300">{climb.category}</span>
-                            <span className="min-w-0 flex-1 truncate">{climb.name}</span>
+                            <span className="min-w-0 flex-1 truncate">{climb.summitName}</span>
                             <span className="tabular-telemetry shrink-0 text-ink-muted">
                               {formatElevation(climb.summitElevM, spec.units)}
                             </span>
@@ -2189,6 +2283,19 @@ export function TripStageCanvas({
                 );
               })()
             : null}
+
+          {projectedClimbPins
+            .filter(({ climb }) => labelledClimbPinIds.has(climb.id))
+            .map(({ climb, x, y }) => (
+              <div
+                key={climb.id}
+                data-testid={`climb-pin-label-${climb.id}`}
+                className="absolute -translate-x-1/2 whitespace-nowrap text-[10px] font-bold text-amber-100 [text-shadow:0_1px_2px_rgba(0,0,0,0.9)]"
+                style={{ left: `${x}px`, top: `${y - PIN_LABEL_RISE_PX}px` }}
+              >
+                {truncatePinLabel(climb.summitName!)}
+              </div>
+            ))}
 
           {projectedPhotos.map(({ photo, x, y }) => (
             <div

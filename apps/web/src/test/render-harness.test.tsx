@@ -306,6 +306,7 @@ describe("Deterministic Render Harness (/render/$jobId)", () => {
           id: "climb-1",
           stage_id: "s-1",
           name: "Fictional Meridian Summit",
+          summit_name: "Fictional Meridian Peak",
           category: "Cat 1",
           start_dist_m: 2000,
           end_dist_m: 18000,
