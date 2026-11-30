@@ -457,7 +457,6 @@ def test_pointer_with_matching_summit_names_is_accepted_and_pruned_around(
     [
         {"summit_names_key": "builds/2026-11-01/summit_names.parquet"},
         {"summit_names_key": "builds/2026-11-02/other.parquet"},
-        {"summit_name_count": None},
         {"summit_names_size_bytes": None},
         {"summit_names_sha256": None},
         {"summit_names_key": None},
@@ -465,7 +464,6 @@ def test_pointer_with_matching_summit_names_is_accepted_and_pruned_around(
     ids=[
         "key-of-another-build",
         "key-with-another-name",
-        "count-missing",
         "size-missing",
         "sha-missing",
         "key-missing-but-others-set",
@@ -486,6 +484,17 @@ def test_pointer_with_inconsistent_summit_fields_deletes_nothing_and_fails(
     assert (tmp_path / "store" / "current.json").read_bytes() == pointer_before
     assert build_ids(tmp_path) == ["2026-11-01", "2026-11-02"]
     assert calls == []
+
+
+def test_pointer_without_summit_name_count_resets_the_baseline_to_non_empty(
+    tmp_path: Path,
+) -> None:
+    seed_published_with_summit_names(tmp_path, summit_name_count=None)
+
+    assert publish(tmp_path, "2026-11-03", build_of(1000, summit_count=40)) == 0
+
+    assert pointer_of(tmp_path)["summit_name_count"] == 40
+    assert build_ids(tmp_path) == ["2026-11-02", "2026-11-03"]
 
 
 def test_pointer_naming_a_missing_summit_names_object_deletes_nothing_and_fails(

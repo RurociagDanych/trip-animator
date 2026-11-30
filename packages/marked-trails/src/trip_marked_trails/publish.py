@@ -131,8 +131,9 @@ def check_pointer_before_prune(store: ObjectStore, pointer: CurrentPointer) -> N
     """Raise `PointerError` unless the pointer names a build that exists in the store.
 
     Pruning keeps only the build the pointer names, so a typo or a stale key would delete the
-    live build. The Summit Names fields are optional, but when any is set all must be, and the
-    key must belong to the current build and exist.
+    live build. The Summit Names fields are optional. When any is set, the key, size and checksum
+    must all be set, the key must belong to the current build and the object must exist. The
+    count may be removed by hand to reset the 20% baseline.
     """
     if not BUILD_ID_PATTERN.fullmatch(pointer.current_build_id):
         raise PointerError(f"current_build_id {pointer.current_build_id!r} is not a build id")
@@ -150,14 +151,16 @@ def check_pointer_before_prune(store: ObjectStore, pointer: CurrentPointer) -> N
 def _check_summit_names_fields(store: ObjectStore, pointer: CurrentPointer) -> None:
     fields_set = [
         pointer.summit_names_key,
-        pointer.summit_name_count,
         pointer.summit_names_size_bytes,
         pointer.summit_names_sha256,
     ]
-    if all(value is None for value in fields_set):
+    if all(value is None for value in fields_set) and pointer.summit_name_count is None:
         return
     if any(value is None for value in fields_set):
-        raise PointerError("The Summit Names fields of the pointer must be all set or all empty")
+        raise PointerError(
+            "summit_names_key, summit_names_size_bytes and summit_names_sha256 must be set "
+            "together, and summit_name_count needs them"
+        )
     expected = build_summit_names_key(pointer.current_build_id)
     if pointer.summit_names_key != expected:
         raise PointerError(
