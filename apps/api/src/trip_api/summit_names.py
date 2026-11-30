@@ -10,7 +10,9 @@ from trip_api.config import Settings, get_settings
 def summit_names_source(settings: Settings | None = None) -> SummitNamesLoader:
     """Process-wide loader for `MARKED_TRAILS_BASE_URL`."""
     cfg = settings or get_settings()
-    return summit_names_loader(cfg.marked_trails_base_url, render_origin=cfg.render_base_url)
+    return summit_names_loader(
+        cfg.marked_trails_base_url, render_origin=cfg.render_base_url, service="api"
+    )
 
 
 def current_summit_names(settings: Settings | None = None) -> SummitNames:

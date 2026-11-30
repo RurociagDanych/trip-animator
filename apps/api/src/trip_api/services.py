@@ -5,6 +5,7 @@ import hashlib
 import json
 import logging
 import tempfile
+import threading
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import polars as pl
 from fastapi import HTTPException, Request, Response
@@ -35,6 +36,7 @@ from trip_telemetry import (
     apply_non_destructive_trim,
     build_chart_cache_from_parquet,
     build_chart_cache_payload,
+    build_is_older,
     build_lod_cache_from_parquet,
     build_lod_cache_payload,
     build_silver_dataframe,
@@ -400,6 +402,21 @@ def build_stage_chart_cache_bytes(
     )
 
 
+def store_stage_events(
+    store: ObjectStore, project_id: uuid.UUID, stage_id: uuid.UUID, data: bytes, names: SummitNames
+) -> None:
+    """Write a stage events sidecar, or drop the old one while no Summit Names build is local.
+
+    Events computed without a build that is still on its way would be served as final, and the
+    old sidecar no longer matches the stage, so reads recompute instead.
+    """
+    events_key = stage_events_cache_key(project_id, stage_id)
+    if names.pending:
+        store.delete(events_key)
+        return
+    store.put_bytes(events_key, data, content_type="application/vnd.apache.parquet")
+
+
 def _persist_stage_events_sidecar(
     store: ObjectStore,
     project_id: uuid.UUID,
@@ -410,7 +427,7 @@ def _persist_stage_events_sidecar(
     trim_end_s: float | None = None,
     summit_names: SummitNames | None = None,
 ) -> None:
-    events_key = stage_events_cache_key(project_id, stage_id)
+    names = summit_names if summit_names is not None else current_summit_names()
     with tempfile.TemporaryDirectory(prefix="trip_events_") as tmpdir:
         out_path = Path(tmpdir) / f"{stage_id}_events.parquet"
         build_stage_events_parquet(
@@ -419,14 +436,10 @@ def _persist_stage_events_sidecar(
             stage_id=str(stage_id),
             trim_start_s=trim_start_s,
             trim_end_s=trim_end_s,
-            summit_names=summit_names if summit_names is not None else current_summit_names(),
+            summit_names=names,
         )
         if out_path.exists():
-            store.put_bytes(
-                events_key,
-                out_path.read_bytes(),
-                content_type="application/vnd.apache.parquet",
-            )
+            store_stage_events(store, project_id, stage_id, out_path.read_bytes(), names)
 
 
 def align_project_photos(
@@ -643,10 +656,9 @@ def _build_split_part_blobs(
     lod_gz = build_lod_cache_from_parquet(parquet_path)
     chart_gz = build_stage_chart_cache_bytes(parquet_path)
     events_path = tmpdir / f"{part_id}_events.parquet"
-    build_stage_events_parquet(
-        parquet_path, events_path, stage_id=str(part_id), summit_names=current_summit_names()
-    )
-    events_bytes = events_path.read_bytes() if events_path.exists() else None
+    names = current_summit_names()
+    build_stage_events_parquet(parquet_path, events_path, stage_id=str(part_id), summit_names=names)
+    events_bytes = events_path.read_bytes() if events_path.exists() and not names.pending else None
     return silver_bytes, lod_gz, chart_gz, events_bytes
 
 
@@ -1368,26 +1380,61 @@ def _load_or_build_stage_chart_profile(
     return profile, stage_dist
 
 
-def _load_or_build_stage_events(
-    store: ObjectStore,
-    project_id: uuid.UUID,
-    stage: Stage,
-    summit_names: SummitNames,
-) -> StageEventsBundle:
-    """Cached stage events, recomputed when they used another Summit Names build."""
-    events_key = stage_events_cache_key(project_id, stage.id)
-    bundle: StageEventsBundle | None = None
+_stage_events_flights: dict[tuple[uuid.UUID, uuid.UUID], list[Any]] = {}
+_stage_events_flights_guard = threading.Lock()
+
+
+@contextmanager
+def _stage_events_flight(project_id: uuid.UUID, stage_id: uuid.UUID) -> Iterator[None]:
+    """Serialise recomputes of one stage's events inside this process."""
+    key = (project_id, stage_id)
+    with _stage_events_flights_guard:
+        entry = _stage_events_flights.setdefault(key, [threading.Lock(), 0])
+        entry[1] += 1
     try:
-        bundle = parse_stage_events_parquet_bytes(
+        with entry[0]:
+            yield
+    finally:
+        with _stage_events_flights_guard:
+            entry[1] -= 1
+            if entry[1] == 0:
+                _stage_events_flights.pop(key, None)
+
+
+def _read_stage_events(
+    store: ObjectStore, events_key: str, stage: Stage, summit_names: SummitNames | None
+) -> StageEventsBundle | None:
+    try:
+        return parse_stage_events_parquet_bytes(
             store.get_bytes(events_key),
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
             summit_names=summit_names,
         )
     except Exception:
-        bundle = None
+        return None
 
-    if bundle is None:
+
+def _load_or_build_stage_events(
+    store: ObjectStore,
+    project_id: uuid.UUID,
+    stage: Stage,
+    summit_names: SummitNames,
+) -> StageEventsBundle:
+    """Cached stage events, recomputed when they came from an older Summit Names build.
+
+    A recompute runs once per stage at a time in this process. Nothing is stored while no
+    build is local yet, and a sidecar that already carries a newer build is never replaced.
+    """
+    events_key = stage_events_cache_key(project_id, stage.id)
+    bundle = _read_stage_events(store, events_key, stage, summit_names)
+    if bundle is not None:
+        return bundle
+
+    with _stage_events_flight(project_id, stage.id):
+        bundle = _read_stage_events(store, events_key, stage, summit_names)
+        if bundle is not None:
+            return bundle
         with materialize_silver_parquet(store, stage) as parquet_path:
             bundle = extract_stage_highlights(
                 parquet_path,
@@ -1396,6 +1443,15 @@ def _load_or_build_stage_events(
                 trim_end_s=stage.trim_end_s,
                 summit_names=summit_names,
             )
+        if summit_names.pending:
+            return bundle
+        latest = _read_stage_events(store, events_key, stage, None)
+        if (
+            latest is not None
+            and latest.summit_names_build_id is not None
+            and build_is_older(summit_names.build_id, latest.summit_names_build_id)
+        ):
+            return bundle
         try:
             store.put_bytes(
                 events_key,
@@ -1404,7 +1460,6 @@ def _load_or_build_stage_events(
             )
         except Exception:
             logger.warning("Could not persist backfilled events sidecar %s", events_key)
-
     return bundle
 
 

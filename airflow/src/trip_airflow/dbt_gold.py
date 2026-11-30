@@ -15,7 +15,7 @@ from typing import Any
 
 import duckdb
 from trip_object_store import ObjectStore, S3ObjectStore
-from trip_telemetry import SummitNamesSource, run_dbt_gold_build, summit_names_loader
+from trip_telemetry import SummitNamesLoader, run_dbt_gold_build, summit_names_loader
 
 from trip_airflow.runtime import resolve_gold_output_dir
 from trip_airflow.storage_helpers import list_object_keys
@@ -129,10 +129,11 @@ def _sync_silver_cache_deltas(
     return downloaded, reused
 
 
-def _summit_names_from_env() -> SummitNamesSource:
+def _summit_names_from_env() -> SummitNamesLoader:
     return summit_names_loader(
         os.environ.get("MARKED_TRAILS_BASE_URL", ""),
         render_origin=os.environ.get("RENDER_BASE_URL", ""),
+        service="airflow",
     )
 
 
@@ -142,13 +143,14 @@ def materialize_gold_marts(
     gold_dir: Path | str | None = None,
     dbt_project_dir: Path | None = None,
     timeout_seconds: float = 120.0,
-    summit_names: SummitNamesSource | None = None,
+    summit_names: SummitNamesLoader | None = None,
 ) -> dict[str, Any]:
     """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and atomically swap DB.
 
-    The Climb models read the Summit Names file of the current Marked Trails build; the loader
-    downloads it once into its local cache. Without `MARKED_TRAILS_BASE_URL`, a published build
-    or a file in it, Climbs get no Summit Names and the run still succeeds.
+    The Climb models read the Summit Names file of the current Marked Trails build; the task
+    waits for the loader to download it once into its local cache. Without
+    `MARKED_TRAILS_BASE_URL`, a published build or a file in it, Climbs get no Summit Names and
+    the run still succeeds.
     """
     refs = _list_silver_parquet_refs(store)
     if not refs:
@@ -187,7 +189,7 @@ def materialize_gold_marts(
 
         silver_glob = str(silver_cache_dir / "*" / "*.parquet")
         source = summit_names if summit_names is not None else _summit_names_from_env()
-        summit_names_path = source.current().source_path
+        summit_names_path = source.warm().source_path
         try:
             run_dbt_gold_build(
                 silver_glob,

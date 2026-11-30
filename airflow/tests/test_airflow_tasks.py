@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -46,8 +47,7 @@ from trip_api.db import (
 from trip_api.security import SsrfBlockedError, decrypt_secret, encrypt_secret
 from trip_api.services import stage_lod_cache_key
 from trip_telemetry import (
-    SummitNames,
-    SummitNamesSource,
+    SummitNamesLoader,
     build_silver_dataframe,
     parse_gpx_bytes,
     write_silver_parquet,
@@ -538,19 +538,46 @@ class _CapturedDbtCall(Exception):
     pass
 
 
-class _FixedSummitNames:
-    def __init__(self, names: SummitNames) -> None:
-        self._names = names
+def _summit_names_loader(tmp_path: Path) -> SummitNamesLoader:
+    names_file = tmp_path / "published" / "summit_names.parquet"
+    names_file.parent.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "osm_id": pa.array([1], type=pa.int64()),
+                "name": ["Colle Esempio"],
+                "kind": ["pass"],
+                "lat": [46.0],
+                "lon": [10.0],
+                "ele_m": pa.array([None], type=pa.float64()),
+            }
+        ),
+        names_file,
+    )
+    data = names_file.read_bytes()
+    pointer = {
+        "schema_version": 1,
+        "current_build_id": "2026-11-30",
+        "pmtiles_key": "builds/2026-11-30/marked-trails.pmtiles",
+        "summit_names_key": "builds/2026-11-30/summit_names.parquet",
+        "summit_names_size_bytes": len(data),
+        "summit_names_sha256": hashlib.sha256(data).hexdigest(),
+    }
 
-    def current(self) -> SummitNames:
-        return self._names
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/current.json"):
+            return httpx.Response(200, content=json.dumps(pointer).encode())
+        return httpx.Response(200, content=data)
 
-    def pinned(self, build_id: str) -> SummitNames:
-        return self._names
+    return SummitNamesLoader(
+        "https://trails.example.test/marked-trails",
+        cache_dir=tmp_path / "names-cache",
+        transport=httpx.MockTransport(handler),
+    )
 
 
 def _materialize_capturing_dbt_vars(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, summit_names: SummitNamesSource | None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, summit_names: SummitNamesLoader | None
 ) -> dict[str, Any]:
     fake_store = FakeObjectStore()
     df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
@@ -571,23 +598,12 @@ def _materialize_capturing_dbt_vars(
 def test_dbt_gold_task_passes_the_summit_names_file_to_dbt(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    names_file = tmp_path / "summit_names.parquet"
-    pq.write_table(
-        pa.table(
-            {
-                "osm_id": pa.array([1], type=pa.int64()),
-                "name": ["Colle Esempio"],
-                "kind": ["pass"],
-                "lat": [46.0],
-                "lon": [10.0],
-                "ele_m": pa.array([None], type=pa.float64()),
-            }
-        ),
-        names_file,
+    captured = _materialize_capturing_dbt_vars(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
     )
-    names = SummitNames.from_parquet(names_file, "2026-11-30")
-    captured = _materialize_capturing_dbt_vars(monkeypatch, tmp_path, _FixedSummitNames(names))
-    assert captured["summit_names_path"] == names_file
+    assert captured["summit_names_path"] == (
+        tmp_path / "names-cache" / "2026-11-30" / "summit_names.parquet"
+    )
 
 
 def test_dbt_gold_task_without_summit_names_passes_no_file(

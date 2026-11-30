@@ -408,15 +408,16 @@ def update_stage(
                         trim_end_s=next_end,
                     )
                     events_path = Path(tmpdir) / f"{stage.id}_events.parquet"
+                    names = current_summit_names()
                     build_stage_events_parquet(
                         tmp_parquet,
                         events_path,
                         stage_id=str(stage.id),
                         trim_start_s=next_start,
                         trim_end_s=next_end,
-                        summit_names=current_summit_names(),
+                        summit_names=names,
                     )
-                    if events_path.exists():
+                    if events_path.exists() and not names.pending:
                         staged_events_bytes = events_path.read_bytes()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ import numpy as np
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
+from pydantic import BaseModel, field_validator
 
 from trip_telemetry.gpx_parser import EARTH_RADIUS_M, haversine_distance_m
 
@@ -31,6 +33,68 @@ _KINDS: tuple[SummitKind, ...] = ("pass", "saddle", "peak")
 _KIND_RANK: dict[str, int] = {kind: rank for rank, kind in enumerate(_KINDS)}
 _REQUIRED_COLUMNS = ("osm_id", "name", "kind", "lat", "lon", "ele_m")
 _M_PER_DEG = math.pi / 180.0 * EARTH_RADIUS_M
+_BUILD_ID_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})(?:-(\d+))?")
+_SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+# The Europe file is expected in the tens of megabytes; this only stops a runaway download.
+SUMMIT_NAMES_MAX_BYTES = 1024 * 1024 * 1024
+
+
+class SummitNamesMissing(LookupError):
+    """The file of a pinned build no longer exists in the trail store."""
+
+
+def build_order(build_id: str | None) -> tuple[int, int, int, int] | None:
+    """Sort key of a Marked Trails build id (`YYYY-MM-DD` plus an optional same-day suffix).
+
+    The first build of a day has no suffix and sorts as 1. None when the id has another shape.
+    """
+    match = _BUILD_ID_RE.fullmatch(build_id) if build_id else None
+    if match is None:
+        return None
+    year, month, day, suffix = match.groups()
+    return int(year), int(month), int(day), int(suffix) if suffix else 1
+
+
+def build_is_older(build_id: str | None, than: str) -> bool:
+    """True when `build_id` is missing or was published before `than`.
+
+    Ids of another shape cannot be ordered, so any difference counts as older.
+    """
+    if build_id is None:
+        return True
+    mine, other = build_order(build_id), build_order(than)
+    if mine is None or other is None:
+        return build_id != than
+    return mine < other
+
+
+class SummitNamesPin(BaseModel):
+    """Summit Names build chosen when a render was enqueued, with the checks of its file."""
+
+    build_id: str
+    sha256: str
+    size_bytes: int
+
+    @field_validator("build_id")
+    @classmethod
+    def _check_build_id(cls, value: str) -> str:
+        if build_order(value) is None:
+            raise ValueError("build_id is not a Marked Trails build id")
+        return value
+
+    @field_validator("sha256")
+    @classmethod
+    def _check_sha256(cls, value: str) -> str:
+        if not _SHA256_RE.fullmatch(value):
+            raise ValueError("sha256 is not a SHA-256 digest")
+        return value.lower()
+
+    @field_validator("size_bytes")
+    @classmethod
+    def _check_size(cls, value: int) -> int:
+        if not 0 < value <= SUMMIT_NAMES_MAX_BYTES:
+            raise ValueError("size_bytes is out of range")
+        return value
 
 
 class SummitFeature(NamedTuple):
@@ -50,6 +114,7 @@ class SummitNames:
 
     build_id: str | None
     source_path: Path | None
+    pending: bool
     _osm_id: np.ndarray
     _lat: np.ndarray
     _lon: np.ndarray
@@ -58,8 +123,12 @@ class SummitNames:
     _name: pa.ChunkedArray
 
     @classmethod
-    def empty(cls) -> SummitNames:
-        """No features and no build: what every reader gets when nothing is published."""
+    def empty(cls, *, pending: bool = False) -> SummitNames:
+        """No features and no build: what every reader gets when nothing is published.
+
+        `pending` marks a source that has not settled yet: a build may still arrive, so a result
+        computed with these names must not be stored.
+        """
         return cls._from_table(
             pa.table(
                 {
@@ -73,6 +142,7 @@ class SummitNames:
             ),
             None,
             None,
+            pending=pending,
         )
 
     @classmethod
@@ -101,7 +171,12 @@ class SummitNames:
 
     @classmethod
     def _from_table(
-        cls, table: pa.Table, build_id: str | None, source_path: Path | None
+        cls,
+        table: pa.Table,
+        build_id: str | None,
+        source_path: Path | None,
+        *,
+        pending: bool = False,
     ) -> SummitNames:
         missing = [c for c in _REQUIRED_COLUMNS if c not in table.column_names]
         if missing:
@@ -115,6 +190,7 @@ class SummitNames:
         return cls(
             build_id=build_id,
             source_path=source_path,
+            pending=pending,
             _osm_id=table["osm_id"].to_numpy().astype(np.int64),
             _lat=table["lat"].to_numpy().astype(np.float64),
             _lon=table["lon"].to_numpy().astype(np.float64),

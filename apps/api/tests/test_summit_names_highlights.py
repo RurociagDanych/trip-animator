@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import math
+import threading
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,6 +12,7 @@ import pytest
 from trip_api.services import (
     build_project_highlights,
     get_project_stages,
+    materialize_silver_parquet,
     stage_events_cache_key,
 )
 from trip_object_store import LocalObjectStore, ObjectStream
@@ -74,6 +77,7 @@ class _SpyStore:
     def __init__(self, backing: LocalObjectStore) -> None:
         self._backing = backing
         self.read_keys: list[str] = []
+        self.on_get_file: Callable[[str], None] | None = None
 
     def put_bytes(
         self, key: str, data: bytes, *, content_type: str = "application/octet-stream"
@@ -86,6 +90,8 @@ class _SpyStore:
 
     def get_file(self, key: str, dest: Path) -> None:
         self.read_keys.append(key)
+        if self.on_get_file is not None:
+            self.on_get_file(key)
         self._backing.get_file(key, dest)
 
     def open_stream(
@@ -220,3 +226,135 @@ def test_highlights_endpoint_returns_summit_name_after_a_new_build(
     assert after[0]["name"] == "Colle Esempio"
     assert after[0]["category"] == before[0]["category"]
     assert math.isclose(after[0]["summit_elev_m"], before[0]["summit_elev_m"])
+
+
+def _stages(h: AppHarness, project_id: uuid.UUID):  # type: ignore[no-untyped-def]
+    with h.session_factory() as db:
+        return get_project_stages(db, project_id)
+
+
+def test_cached_events_of_a_newer_build_are_kept_and_never_overwritten(
+    harness_with_stage: tuple[AppHarness, uuid.UUID, uuid.UUID],
+) -> None:
+    h, project_id, stage_id = harness_with_stage
+    stages = _stages(h, project_id)
+    spy = _SpyStore(h.store)
+    silver_key = stages[0].silver_object_key
+    build_project_highlights(spy, project_id, stages, summit_names=_names("2026-11-30-2"))
+
+    spy.read_keys.clear()
+    build_project_highlights(spy, project_id, stages, summit_names=_names("2026-11-30"))
+    build_project_highlights(spy, project_id, stages, summit_names=_names("2026-11-23"))
+    assert silver_key not in spy.read_keys
+    assert _recorded_build_id(h, project_id, stage_id) == "2026-11-30-2"
+
+
+def test_two_processes_on_alternating_builds_recompute_at_most_once(
+    harness_with_stage: tuple[AppHarness, uuid.UUID, uuid.UUID],
+) -> None:
+    h, project_id, stage_id = harness_with_stage
+    stages = _stages(h, project_id)
+    spy = _SpyStore(h.store)
+    silver_key = stages[0].silver_object_key
+    build_project_highlights(spy, project_id, stages, summit_names=_names("2026-11-23"))
+
+    spy.read_keys.clear()
+    for build_id in ("2026-11-30", "2026-11-23", "2026-11-30", "2026-11-23"):
+        build_project_highlights(spy, project_id, stages, summit_names=_names(build_id))
+    assert spy.read_keys.count(silver_key) == 1
+    assert _recorded_build_id(h, project_id, stage_id) == "2026-11-30"
+
+
+def test_a_newer_sidecar_written_during_a_recompute_is_not_overwritten(
+    harness_with_stage: tuple[AppHarness, uuid.UUID, uuid.UUID],
+) -> None:
+    h, project_id, stage_id = harness_with_stage
+    stages = _stages(h, project_id)
+    spy = _SpyStore(h.store)
+    build_project_highlights(spy, project_id, stages, summit_names=_names("2026-12-07"))
+    newer_bytes = h.store.get_bytes(stage_events_cache_key(project_id, stage_id))
+    h.store.delete(stage_events_cache_key(project_id, stage_id))
+
+    def land_newer(key: str) -> None:
+        h.store.put_bytes(stage_events_cache_key(project_id, stage_id), newer_bytes)
+
+    spy.on_get_file = land_newer
+    build_project_highlights(spy, project_id, stages, summit_names=_names("2026-11-30"))
+    assert _recorded_build_id(h, project_id, stage_id) == "2026-12-07"
+
+
+def test_concurrent_requests_recompute_a_stage_once(
+    harness_with_stage: tuple[AppHarness, uuid.UUID, uuid.UUID],
+) -> None:
+    h, project_id, stage_id = harness_with_stage
+    stages = _stages(h, project_id)
+    spy = _SpyStore(h.store)
+    h.store.delete(stage_events_cache_key(project_id, stage_id))
+    first_read = threading.Event()
+    release = threading.Event()
+
+    def slow(key: str) -> None:
+        first_read.set()
+        release.wait(5.0)
+
+    spy.on_get_file = slow
+    names = _names("2026-11-30")
+    threads = [
+        threading.Thread(
+            target=build_project_highlights,
+            args=(spy, project_id, stages),
+            kwargs={"summit_names": names},
+        )
+        for _ in range(3)
+    ]
+    for thread in threads:
+        thread.start()
+    assert first_read.wait(5.0)
+    release.set()
+    for thread in threads:
+        thread.join(30.0)
+    assert spy.read_keys.count(stages[0].silver_object_key) == 1
+
+
+def test_events_are_not_stored_while_no_build_is_local_yet(
+    harness_with_stage: tuple[AppHarness, uuid.UUID, uuid.UUID],
+) -> None:
+    h, project_id, stage_id = harness_with_stage
+    stages = _stages(h, project_id)
+    h.store.delete(stage_events_cache_key(project_id, stage_id))
+    out = build_project_highlights(
+        h.store, project_id, stages, summit_names=SummitNames.empty(pending=True)
+    )
+    assert out.project_id == project_id
+    with pytest.raises(FileNotFoundError):
+        h.store.get_bytes(stage_events_cache_key(project_id, stage_id))
+
+
+def test_events_are_stored_when_the_store_has_settled_without_a_build(
+    harness_with_stage: tuple[AppHarness, uuid.UUID, uuid.UUID],
+) -> None:
+    h, project_id, stage_id = harness_with_stage
+    stages = _stages(h, project_id)
+    h.store.delete(stage_events_cache_key(project_id, stage_id))
+    build_project_highlights(h.store, project_id, stages, summit_names=SummitNames.empty())
+    assert _recorded_build_id(h, project_id, stage_id) is None
+
+
+def test_persisting_events_without_a_local_build_drops_the_old_sidecar(
+    harness_with_stage: tuple[AppHarness, uuid.UUID, uuid.UUID],
+) -> None:
+    from trip_api.services import _persist_stage_events_sidecar
+
+    h, project_id, stage_id = harness_with_stage
+    stage = _stages(h, project_id)[0]
+    key = stage_events_cache_key(project_id, stage_id)
+    assert h.store.exists(key)
+    with materialize_silver_parquet(h.store, stage) as path:
+        _persist_stage_events_sidecar(
+            h.store, project_id, stage_id, path, summit_names=SummitNames.empty(pending=True)
+        )
+        assert not h.store.exists(key)
+        _persist_stage_events_sidecar(
+            h.store, project_id, stage_id, path, summit_names=_names("2026-11-30")
+        )
+    assert _recorded_build_id(h, project_id, stage_id) == "2026-11-30"

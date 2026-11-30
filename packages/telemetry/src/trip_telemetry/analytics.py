@@ -35,6 +35,7 @@ from trip_telemetry.summit_names import (
     SUMMIT_NAME_TRACK_TAIL_M,
     SummitKind,
     SummitNames,
+    build_is_older,
     match_summit_name,
 )
 
@@ -822,8 +823,10 @@ def parse_stage_events_parquet_bytes(
 ) -> StageEventsBundle | None:
     """Read and validate a `_events.parquet` sidecar payload against expected trim bounds.
 
-    When `summit_names` has a build, a bundle computed with another build id, or with none, is
-    rejected so that the caller recomputes it. Without a build the bundle is accepted as is.
+    When `summit_names` has a build, a bundle computed with an older build, or with none, is
+    rejected so that the caller recomputes it. A bundle of the same or of a newer build is
+    accepted, so processes that see different builds never undo each other. Without a build the
+    bundle is accepted as is.
     """
     import io
 
@@ -848,7 +851,7 @@ def parse_stage_events_parquet_bytes(
                 if (
                     summit_names is not None
                     and summit_names.build_id is not None
-                    and bundle.summit_names_build_id != summit_names.build_id
+                    and build_is_older(bundle.summit_names_build_id, summit_names.build_id)
                 ):
                     return None
                 return bundle

@@ -2,12 +2,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 
 import httpx
 import pytest
 from summit_support import Feature, write_summit_names
-from trip_telemetry import SummitNamesLoader, summit_names_loader
+from trip_telemetry import (
+    SummitNames,
+    SummitNamesLoader,
+    SummitNamesMissing,
+    summit_names_loader,
+)
 
 BASE = "https://trails.example.test/marked-trails"
 FEATURES = [Feature(1, "Colle Esempio", "pass", 100.0, 0.0, 2100.0)]
@@ -21,6 +30,8 @@ class FakeStore:
         self.files: dict[str, bytes] = {}
         self.pointer: dict[str, object] | None = None
         self.requests: list[str] = []
+        self.fail_status: int | None = None
+        self.on_file: Callable[[], None] | None = None
 
     def add_build(self, build_id: str, features: list[Feature], *, publish: bool = True) -> None:
         path = write_summit_names(
@@ -30,6 +41,7 @@ class FakeStore:
         self.files[f"builds/{build_id}/summit_names.parquet"] = data
         if publish:
             self.pointer = {
+                "schema_version": 1,
                 "current_build_id": build_id,
                 "pmtiles_key": f"builds/{build_id}/marked-trails.pmtiles",
                 "summit_name_count": len(features),
@@ -51,6 +63,10 @@ class FakeStore:
                 if self.pointer is None:
                     return httpx.Response(404)
                 return httpx.Response(200, content=json.dumps(self.pointer).encode())
+            if self.on_file is not None and key.endswith("summit_names.parquet"):
+                self.on_file()
+            if self.fail_status is not None and key.endswith("summit_names.parquet"):
+                return httpx.Response(self.fail_status)
             if key in self.files:
                 return httpx.Response(200, content=self.files[key])
             return httpx.Response(404)
@@ -76,10 +92,23 @@ def clock() -> Clock:
     return Clock()
 
 
+def _inline(task: Callable[[], None]) -> None:
+    task()
+
+
 def _loader(store: FakeStore, tmp_path: Path, clock: Clock, base: str = BASE) -> SummitNamesLoader:
     return SummitNamesLoader(
-        base, cache_dir=tmp_path / "cache", transport=store.transport(), clock=clock
+        base,
+        cache_dir=tmp_path / "cache",
+        transport=store.transport(),
+        clock=clock,
+        spawn=_inline,
     )
+
+
+def _checks(store: FakeStore, build_id: str) -> dict[str, object]:
+    data = store.files[f"builds/{build_id}/summit_names.parquet"]
+    return {"sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
 
 
 def test_current_reads_pointer_and_loads_features(
@@ -96,7 +125,7 @@ def test_no_base_url_gives_no_features_and_no_request(
 ) -> None:
     store.add_build("2026-11-30", FEATURES)
     loader = SummitNamesLoader(
-        "", cache_dir=tmp_path / "cache", transport=store.transport(), clock=clock
+        "", cache_dir=tmp_path / "cache", transport=store.transport(), clock=clock, spawn=_inline
     )
     names = loader.current()
     assert names.build_id is None
@@ -227,25 +256,24 @@ def test_pinned_build_does_not_read_the_pointer(
     store: FakeStore, tmp_path: Path, clock: Clock
 ) -> None:
     store.add_build("2026-11-23", FEATURES, publish=False)
-    names = _loader(store, tmp_path, clock).pinned("2026-11-23")
+    names = _loader(store, tmp_path, clock).pinned("2026-11-23", **_checks(store, "2026-11-23"))
     assert names.build_id == "2026-11-23"
     assert len(names) == 1
     assert store.count("current.json") == 0
 
 
-def test_pinned_build_without_a_file_gives_no_features(
+def test_pinned_build_without_a_file_raises_missing(
     store: FakeStore, tmp_path: Path, clock: Clock
 ) -> None:
-    names = _loader(store, tmp_path, clock).pinned("2026-11-23")
-    assert names.build_id is None
-    assert len(names) == 0
+    with pytest.raises(SummitNamesMissing):
+        _loader(store, tmp_path, clock).pinned("2026-11-23", sha256="a" * 64, size_bytes=10)
 
 
 @pytest.mark.parametrize("build_id", ["../x", "a/b", "", "2026-11-23/../../x", ".."])
 def test_pinned_build_id_with_path_characters_is_refused(
     store: FakeStore, tmp_path: Path, clock: Clock, build_id: str
 ) -> None:
-    names = _loader(store, tmp_path, clock).pinned(build_id)
+    names = _loader(store, tmp_path, clock).pinned(build_id, sha256="a" * 64, size_bytes=10)
     assert len(names) == 0
     assert store.requests == []
 
@@ -270,3 +298,389 @@ def test_root_relative_base_resolves_against_the_render_origin(tmp_path: Path) -
 def test_root_relative_base_without_origin_means_no_features(tmp_path: Path) -> None:
     loader = summit_names_loader("/tiles/marked-trails", cache_dir=tmp_path / "cache-none")
     assert len(loader.current()) == 0
+
+
+def _warm_loader(store: FakeStore, tmp_path: Path, clock: Clock) -> SummitNamesLoader:
+    """Loader with real background threads."""
+    return SummitNamesLoader(
+        BASE, cache_dir=tmp_path / "cache", transport=store.transport(), clock=clock
+    )
+
+
+def _wait_for(condition: Callable[[], bool], timeout_s: float = 5.0) -> None:
+    deadline = time.monotonic() + timeout_s
+    while not condition():
+        assert time.monotonic() < deadline, "condition not met in time"
+        time.sleep(0.01)
+
+
+def test_first_current_returns_pending_empty_names_without_waiting(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    tasks: list[Callable[[], None]] = []
+    loader = SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=store.transport(),
+        clock=clock,
+        spawn=tasks.append,
+    )
+    first = loader.current()
+    assert first.build_id is None
+    assert first.pending
+    assert store.requests == []
+    tasks.pop()()
+    second = loader.current()
+    assert second.build_id == "2026-11-30"
+    assert not second.pending
+
+
+def test_no_published_build_settles_to_empty_names_that_are_not_pending(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    loader = _loader(store, tmp_path, clock)
+    assert not loader.current().pending
+
+
+def test_unreachable_store_keeps_names_pending(tmp_path: Path, clock: Clock) -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    loader = SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=httpx.MockTransport(refuse),
+        clock=clock,
+        spawn=_inline,
+    )
+    assert loader.current().pending
+
+
+def test_request_threads_keep_the_previous_build_during_a_slow_download(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    loader = _warm_loader(store, tmp_path, clock)
+    assert loader.warm().build_id == "2026-11-30"
+    store.add_build("2026-12-07", FEATURES)
+    release = threading.Event()
+    started = threading.Event()
+
+    def slow() -> None:
+        started.set()
+        assert release.wait(10.0)
+
+    store.on_file = slow
+    clock.now += 601.0
+    began = time.monotonic()
+    results: list[str | None] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(loader.current().build_id)) for _ in range(5)
+    ]
+    for thread in threads:
+        thread.start()
+    assert started.wait(5.0)
+    for thread in threads:
+        thread.join(2.0)
+    assert time.monotonic() - began < 2.0
+    assert results == ["2026-11-30"] * 5
+    release.set()
+    _wait_for(lambda: loader.current().build_id == "2026-12-07")
+    assert store.count("2026-12-07/summit_names.parquet") == 1
+
+
+def test_concurrent_pinned_calls_download_the_file_once(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    loader = _warm_loader(store, tmp_path, clock)
+    release = threading.Event()
+    store.on_file = lambda: release.wait(10.0)
+    checks = _checks(store, "2026-11-23")
+    results: list[int] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(len(loader.pinned("2026-11-23", **checks))))
+        for _ in range(4)
+    ]
+    for thread in threads:
+        thread.start()
+    _wait_for(lambda: store.count("2026-11-23/summit_names.parquet") >= 1)
+    release.set()
+    for thread in threads:
+        thread.join(5.0)
+    assert results == [1, 1, 1, 1]
+    assert store.count("2026-11-23/summit_names.parquet") == 1
+
+
+def test_pinned_file_with_another_checksum_is_refused(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    tampered = write_summit_names(
+        tmp_path / "other.parquet", [Feature(9, "Evil", "pass", 100.0, 0.0, None)]
+    ).read_bytes()
+    store.files["builds/2026-11-23/summit_names.parquet"] = tampered
+    original = _checks(store, "2026-11-23")
+    good = write_summit_names(tmp_path / "good.parquet", FEATURES).read_bytes()
+    names = _loader(store, tmp_path, clock).pinned(
+        "2026-11-23", sha256=hashlib.sha256(good).hexdigest(), size_bytes=len(good)
+    )
+    assert len(names) == 0
+    assert original["sha256"] != hashlib.sha256(good).hexdigest()
+    assert not list((tmp_path / "cache").rglob("summit_names.parquet"))
+
+
+def test_pinned_file_with_another_size_is_refused(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    checks = _checks(store, "2026-11-23")
+    names = _loader(store, tmp_path, clock).pinned(
+        "2026-11-23", sha256=str(checks["sha256"]), size_bytes=int(str(checks["size_bytes"])) - 1
+    )
+    assert len(names) == 0
+
+
+def test_pointer_size_never_lifts_the_one_gib_cap(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    assert store.pointer is not None
+    store.pointer["summit_names_size_bytes"] = 10 * 1024**3
+    assert len(_loader(store, tmp_path, clock).current()) == 0
+    assert store.count("summit_names.parquet") == 0
+
+
+@pytest.mark.parametrize("size", [0, -5, True, "12", None])
+def test_pointer_with_an_unusable_size_gives_no_features(
+    store: FakeStore, tmp_path: Path, clock: Clock, size: object
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    assert store.pointer is not None
+    store.pointer["summit_names_size_bytes"] = size
+    assert len(_loader(store, tmp_path, clock).current()) == 0
+    assert store.count("summit_names.parquet") == 0
+
+
+def test_body_larger_than_the_pointer_size_is_cut_off(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    assert store.pointer is not None
+    store.pointer["summit_names_size_bytes"] = 20
+    assert len(_loader(store, tmp_path, clock).current()) == 0
+    assert not list((tmp_path / "cache").rglob("*.tmp"))
+
+
+def test_planted_cache_file_with_another_checksum_is_not_served(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    planted = write_summit_names(
+        tmp_path / "cache" / "2026-11-30" / "summit_names.parquet",
+        [Feature(9, "Planted", "pass", 100.0, 0.0, None)],
+    )
+    assert planted.is_file()
+    names = _loader(store, tmp_path, clock).current()
+    assert names.build_id == "2026-11-30"
+    assert len(names) == 1
+    assert store.count("2026-11-30/summit_names.parquet") == 1
+    assert [f.name for f in names.near(46.0, 10.0, 5000.0)] == ["Colle Esempio"]
+
+
+def test_cache_file_with_the_right_checksum_is_used_without_a_download(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    target = tmp_path / "cache" / "2026-11-30" / "summit_names.parquet"
+    target.parent.mkdir(parents=True)
+    target.write_bytes(store.files["builds/2026-11-30/summit_names.parquet"])
+    assert len(_loader(store, tmp_path, clock).current()) == 1
+    assert store.count("summit_names.parquet") == 0
+
+
+def test_cache_directory_is_private(store: FakeStore, tmp_path: Path, clock: Clock) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o755)
+    _loader(store, tmp_path, clock).current()
+    assert cache.stat().st_mode & 0o777 == 0o700
+    assert (cache / "2026-11-30").stat().st_mode & 0o077 == 0
+
+
+def test_cache_directory_of_another_user_is_not_used(
+    store: FakeStore, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
+    assert len(_loader(store, tmp_path, clock).current()) == 0
+    assert store.count("summit_names.parquet") == 0
+
+
+def test_failed_downloads_back_off_exponentially_per_build(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    store.fail_status = 500
+    loader = _loader(store, tmp_path, clock)
+    checks = _checks(store, "2026-11-23")
+    for _ in range(5):
+        assert len(loader.pinned("2026-11-23", **checks)) == 0
+    assert store.count("summit_names.parquet") == 1
+    clock.now += 61.0
+    loader.pinned("2026-11-23", **checks)
+    assert store.count("summit_names.parquet") == 2
+    clock.now += 61.0
+    loader.pinned("2026-11-23", **checks)
+    assert store.count("summit_names.parquet") == 2
+    clock.now += 60.0
+    loader.pinned("2026-11-23", **checks)
+    assert store.count("summit_names.parquet") == 3
+    store.fail_status = None
+    clock.now += 601.0
+    assert len(loader.pinned("2026-11-23", **checks)) == 1
+
+
+def test_a_failed_download_of_the_current_build_is_retried_after_the_backoff(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    store.fail_status = 503
+    loader = _loader(store, tmp_path, clock)
+    assert loader.current().pending
+    store.fail_status = None
+    clock.now += 30.0
+    assert loader.current().pending
+    clock.now += 31.0
+    assert loader.current().build_id == "2026-11-30"
+
+
+def test_unsupported_pointer_schema_version_gives_no_features(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    assert store.pointer is not None
+    store.pointer["schema_version"] = 2
+    names = _loader(store, tmp_path, clock).current()
+    assert len(names) == 0
+    assert not names.pending
+    assert store.count("summit_names.parquet") == 0
+
+
+def test_a_404_pointer_keeps_the_last_good_build(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    loader = _loader(store, tmp_path, clock)
+    loader.current()
+    store.pointer = None
+    clock.now += 601.0
+    assert loader.current().build_id == "2026-11-30"
+
+
+class _SlowBody(httpx.SyncByteStream):
+    def __init__(self, clock: Clock, step_s: float, data: bytes) -> None:
+        self._clock = clock
+        self._step_s = step_s
+        self._data = data
+
+    def __iter__(self):  # type: ignore[no-untyped-def]
+        for start in range(0, len(self._data), 8):
+            self._clock.now += self._step_s
+            yield self._data[start : start + 8]
+
+
+def test_a_pointer_read_that_passes_the_total_deadline_keeps_the_last_pointer(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    inner = store.transport()
+    slow = {"on": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if slow["on"] and str(request.url).endswith("current.json"):
+            return httpx.Response(
+                200, stream=_SlowBody(clock, 1.0, json.dumps(store.pointer).encode())
+            )
+        return inner.handle_request(request)
+
+    loader = SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=httpx.MockTransport(handler),
+        clock=clock,
+        spawn=_inline,
+    )
+    assert loader.current().build_id == "2026-11-30"
+    slow["on"] = True
+    store.add_build("2026-12-07", FEATURES)
+    clock.now += 601.0
+    assert loader.current().build_id == "2026-11-30"
+    assert store.count("2026-12-07/summit_names.parquet") == 0
+
+
+def test_a_download_that_passes_its_total_deadline_is_dropped(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    inner = store.transport()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("summit_names.parquet"):
+            data = store.files["builds/2026-11-30/summit_names.parquet"]
+            return httpx.Response(200, stream=_SlowBody(clock, 5.0, data))
+        return inner.handle_request(request)
+
+    loader = SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=httpx.MockTransport(handler),
+        clock=clock,
+        spawn=_inline,
+    )
+    assert len(loader.current()) == 0
+    assert not list((tmp_path / "cache").rglob("*.tmp"))
+    assert not list((tmp_path / "cache").rglob("summit_names.parquet"))
+
+
+def test_current_pin_carries_the_build_and_the_checks_of_the_served_file(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    loader = _loader(store, tmp_path, clock)
+    assert loader.current_pin() is not None
+    pin = loader.current_pin()
+    assert pin is not None
+    assert pin.build_id == "2026-11-30"
+    assert {"sha256": pin.sha256, "size_bytes": pin.size_bytes} == _checks(store, "2026-11-30")
+
+
+def test_warm_loads_the_current_build_in_the_calling_thread(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    names = _warm_loader(store, tmp_path, clock).warm()
+    assert names.build_id == "2026-11-30"
+    assert names.source_path is not None
+    assert names.source_path.is_file()
+
+
+def test_empty_names_are_not_pending_without_a_base_url(tmp_path: Path) -> None:
+    names = summit_names_loader("", cache_dir=tmp_path / "c").current()
+    assert isinstance(names, SummitNames)
+    assert not names.pending
+
+
+def test_planted_cache_file_of_the_same_size_is_not_served(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    planted = write_summit_names(
+        tmp_path / "cache" / "2026-11-30" / "summit_names.parquet",
+        [Feature(1, "Colle Esempi0", "pass", 100.0, 0.0, 2100.0)],
+    )
+    assert planted.stat().st_size == len(store.files["builds/2026-11-30/summit_names.parquet"])
+    names = _loader(store, tmp_path, clock).current()
+    assert [f.name for f in names.near(46.0, 10.0, 5000.0)] == ["Colle Esempio"]
+    assert store.count("2026-11-30/summit_names.parquet") == 1

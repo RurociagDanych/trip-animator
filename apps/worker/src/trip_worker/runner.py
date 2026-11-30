@@ -1404,7 +1404,9 @@ def _load_manifest_and_photo_assets(
         load_assets=load_assets,
         out_photo_assets=photo_assets if load_assets else None,
         summit_names=summit_names_loader(
-            settings.marked_trails_base_url, render_origin=settings.render_base_url
+            settings.marked_trails_base_url,
+            render_origin=settings.render_base_url,
+            service="worker",
         ),
     )
     return (False, manifest, photo_assets)
