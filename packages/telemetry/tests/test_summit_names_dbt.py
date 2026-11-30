@@ -3,6 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import duckdb
+import polars as pl
 import pytest
 import yaml
 from summit_support import Feature, write_climb_stage, write_gap_stage, write_summit_names
@@ -139,6 +140,16 @@ def test_run_dbt_gold_build_refuses_unsafe_summit_names_path(tmp_path: Path) -> 
         )
 
 
+def _with_nan_point(path: Path, *, row: int) -> Path:
+    df = pl.read_parquet(path)
+    hit = pl.int_range(pl.len()) == row
+    df.with_columns(
+        pl.when(hit).then(float("nan")).otherwise(pl.col("lat")).alias("lat"),
+        pl.when(hit).then(float("nan")).otherwise(pl.col("lon")).alias("lon"),
+    ).write_parquet(path)
+    return path
+
+
 def test_dbt_matches_python_on_multi_climb_loop_gap_and_clipped_tail_stages(
     tmp_path: Path,
 ) -> None:
@@ -163,6 +174,15 @@ def test_dbt_matches_python_on_multi_climb_loop_gap_and_clipped_tail_stages(
         ),
         "bounds": write_climb_stage(silver_dir, stage_id="bounds", stage_index=3),
         "gap": write_gap_stage(silver_dir, stage_id="gap", stage_index=4),
+        "nan-point": _with_nan_point(
+            write_climb_stage(
+                silver_dir,
+                stage_id="nan-point",
+                stage_index=6,
+                legs=[(SUMMIT, 300.0, 1, 1250.0), (SUMMIT, 600.0, 1, 1250.0)],
+            ),
+            row=40,
+        ),
         "clipped-tail": write_climb_stage(
             silver_dir,
             stage_id="clipped-tail",
@@ -180,6 +200,7 @@ def test_dbt_matches_python_on_multi_climb_loop_gap_and_clipped_tail_stages(
         Feature(6, "Peak plus 30", "peak", SUMMIT, 10.0, elev + 30.0, 3),
         Feature(7, "Gap saddle", "saddle", SUMMIT, 200.0, None, 4),
         Feature(8, "Clipped away", "pass", SUMMIT, 171.4, None, 5),
+        Feature(9, "Joined segment", "pass", SUMMIT, 300.0, None, 6),
     ]
     names_path = write_summit_names(tmp_path / "summit_names.parquet", features)
     names = SummitNames.from_parquet(names_path, "2026-11-30")
@@ -218,3 +239,4 @@ def test_dbt_matches_python_on_multi_climb_loop_gap_and_clipped_tail_stages(
     assert python_result["loop"][0][0][0] is None
     assert python_result["bounds"][0][0][0] == "Peak plus 30"
     assert python_result["clipped-tail"][0][0][0] is None
+    assert python_result["nan-point"][0][0][0] == "Joined segment"
