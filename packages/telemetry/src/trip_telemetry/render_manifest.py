@@ -37,6 +37,7 @@ from trip_telemetry.stage_timeline import (
 from trip_telemetry.stage_timeline import (
     query_stage_telemetry_rows,
 )
+from trip_telemetry.summit_names import SummitNames
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,7 @@ class ManifestClimb(BaseModel):
     id: str
     stage_id: str
     name: str
+    summit_name: str | None = None
     category: Literal["HC", "Cat 1", "Cat 2", "Cat 3", "Cat 4"]
     start_dist_m: float
     end_dist_m: float
@@ -684,6 +686,7 @@ def build_render_manifest(
     embed_photo_data_uris: bool = True,
     load_assets: bool = True,
     out_photo_assets: dict[str, bytes] | None = None,
+    summit_names: SummitNamesSource | None = None,
 ) -> RenderManifest:
     if not stages:
         raise ValueError("Cannot build render manifest for a project with zero stages")
@@ -708,6 +711,7 @@ def build_render_manifest(
     manifest_stages: list[ManifestStage] = []
     stage_climbs_raw: list[tuple[str, float, float, list[dict[str, Any]]]] = []
     show_climb_callouts = bool(getattr(spec, "show_climb_callouts", True))
+    climb_names = _summit_names_for_render(spec_json, summit_names) if show_climb_callouts else None
 
     with tempfile.TemporaryDirectory(prefix="trip_manifest_") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -753,6 +757,7 @@ def build_render_manifest(
                     stage_id=stage_id_str,
                     trim_start_s=stage.trim_start_s,
                     trim_end_s=stage.trim_end_s,
+                    summit_names=climb_names,
                 )
                 if climbs_for_stage:
                     stage_climbs_raw.append(
@@ -816,6 +821,7 @@ def build_render_manifest(
                         id=str(c["id"]),
                         stage_id=stage_id_str,
                         name=str(c["name"]),
+                        summit_name=c.get("summit_name"),
                         category=c["category"],
                         start_dist_m=float(c["start_dist_m"]),
                         end_dist_m=float(c["end_dist_m"]),
@@ -905,6 +911,7 @@ def build_render_bundle(
     photos: list[PhotoRecord] | None = None,
     max_points_per_stage: int = 12_000,
     max_total_manifest_points: int = 36_000,
+    summit_names: SummitNamesSource | None = None,
 ) -> RenderBundle:
     photo_assets: dict[str, bytes] = {}
     manifest = build_render_manifest(
@@ -920,8 +927,31 @@ def build_render_bundle(
         embed_photo_data_uris=False,
         load_assets=True,
         out_photo_assets=photo_assets,
+        summit_names=summit_names,
     )
     return RenderBundle(manifest=manifest, photo_assets=photo_assets)
+
+
+class SummitNamesSource(Protocol):
+    """Where a render gets Summit Names: the current build or one pinned build."""
+
+    def current(self) -> SummitNames: ...
+
+    def pinned(self, build_id: str) -> SummitNames: ...
+
+
+def _summit_names_for_render(
+    spec_json: dict[str, object], source: SummitNamesSource | None
+) -> SummitNames | None:
+    """Summit Names of the build pinned in the render job, else the current build."""
+    if source is None:
+        return None
+    pin = marked_trails_pin_from_spec_json(spec_json, trail_types_enabled=True)
+    try:
+        return source.pinned(pin.build_id) if pin is not None else source.current()
+    except Exception:
+        logger.warning("Summit Names unavailable for render manifest", exc_info=True)
+        return None
 
 
 def _detect_stage_climbs_safe(
@@ -930,6 +960,7 @@ def _detect_stage_climbs_safe(
     stage_id: str,
     trim_start_s: float | None,
     trim_end_s: float | None,
+    summit_names: SummitNames | None = None,
 ) -> list[dict[str, Any]]:
     try:
         highlights = extract_stage_highlights(
@@ -937,6 +968,7 @@ def _detect_stage_climbs_safe(
             stage_id=stage_id,
             trim_start_s=trim_start_s,
             trim_end_s=trim_end_s,
+            summit_names=summit_names,
         )
     except Exception:
         logger.debug("Climb extraction skipped for stage %s", stage_id, exc_info=True)

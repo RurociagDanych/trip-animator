@@ -92,25 +92,148 @@ scored AS (
         (distance_m / 1000.0) * POWER((elevation_gain_m / NULLIF(distance_m, 0.0)) * 100.0, 2) AS fiets_score
     FROM climb_runs
 ),
-passes AS (
-    SELECT name, lat, lon
-    FROM read_parquet('{{ var("ref_data_dir", "../data/ref") }}/mountain_passes.parquet')
+summit_names AS (
+    {% if var("summit_names_path", "") | length > 0 %}
+    SELECT osm_id, name, kind, lat, lon, ele_m
+    FROM read_parquet('{{ var("summit_names_path") }}')
+    WHERE name IS NOT NULL
+      AND lat IS NOT NULL
+      AND lon IS NOT NULL
+      AND kind IN ('pass', 'saddle', 'peak')
+    {% else %}
+    SELECT
+        CAST(NULL AS BIGINT) AS osm_id,
+        CAST(NULL AS VARCHAR) AS name,
+        CAST(NULL AS VARCHAR) AS kind,
+        CAST(NULL AS DOUBLE) AS lat,
+        CAST(NULL AS DOUBLE) AS lon,
+        CAST(NULL AS DOUBLE) AS ele_m
+    WHERE FALSE
+    {% endif %}
+),
+track_segments AS (
+    SELECT
+        stage_id,
+        rel_dist_m AS start_rel_m,
+        COALESCE(
+            CASE WHEN LEAD(segment_idx) OVER w = segment_idx THEN LEAD(rel_dist_m) OVER w END,
+            rel_dist_m
+        ) AS next_rel_m,
+        lat AS start_lat,
+        lon AS start_lon,
+        COALESCE(
+            CASE WHEN LEAD(segment_idx) OVER w = segment_idx THEN LEAD(lat) OVER w END,
+            lat
+        ) AS next_lat,
+        COALESCE(
+            CASE WHEN LEAD(segment_idx) OVER w = segment_idx THEN LEAD(lon) OVER w END,
+            lon
+        ) AS next_lon
+    FROM base
+    WINDOW w AS (PARTITION BY trip_id, stage_id ORDER BY seq)
+),
+climb_candidates AS (
+    SELECT
+        s.stage_id,
+        s.climb_idx,
+        s.start_dist_m,
+        s.end_dist_m,
+        s.summit_lat,
+        s.summit_lon,
+        f.osm_id,
+        f.name,
+        f.kind,
+        CASE f.kind WHEN 'pass' THEN 0 WHEN 'saddle' THEN 1 ELSE 2 END AS kind_rank,
+        f.lat AS f_lat,
+        f.lon AS f_lon
+    FROM scored AS s
+    JOIN summit_names AS f
+      ON ABS(f.lat - s.summit_lat)
+             <= {{ var("summit_name_candidate_radius_m") }} / (RADIANS(1.0) * {{ var("earth_radius_m") }}) * 1.01
+     AND ABS(f.lon - s.summit_lon)
+             <= {{ var("summit_name_candidate_radius_m") }}
+                / (RADIANS(1.0) * {{ var("earth_radius_m") }} * GREATEST(COS(RADIANS(s.summit_lat)), 0.000001)) * 1.01
+    WHERE 2.0 * {{ var("earth_radius_m") }} * ASIN(SQRT(LEAST(
+            POWER(SIN(RADIANS(f.lat - s.summit_lat) / 2.0), 2)
+            + COS(RADIANS(s.summit_lat)) * COS(RADIANS(f.lat))
+              * POWER(SIN(RADIANS(f.lon - s.summit_lon) / 2.0), 2),
+            1.0
+        ))) <= {{ var("summit_name_candidate_radius_m") }}
+      AND (
+          f.kind <> 'peak'
+          OR f.ele_m IS NULL
+          OR ABS(f.ele_m - s.summit_elev_m) <= {{ var("summit_name_peak_elevation_tolerance_m") }}
+      )
+),
+segment_geometry AS (
+    SELECT
+        c.stage_id,
+        c.climb_idx,
+        c.osm_id,
+        c.name,
+        c.kind_rank,
+        (c.f_lon - c.summit_lon) * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(c.summit_lat)) AS px,
+        (c.f_lat - c.summit_lat) * RADIANS(1.0) * {{ var("earth_radius_m") }} AS py,
+        (g.start_lon - c.summit_lon) * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(c.summit_lat)) AS sx,
+        (g.start_lat - c.summit_lat) * RADIANS(1.0) * {{ var("earth_radius_m") }} AS sy,
+        (g.next_lon - c.summit_lon) * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(c.summit_lat)) AS ex,
+        (g.next_lat - c.summit_lat) * RADIANS(1.0) * {{ var("earth_radius_m") }} AS ey
+    FROM climb_candidates AS c
+    JOIN track_segments AS g
+      ON g.stage_id = c.stage_id
+     AND g.next_rel_m >= c.start_dist_m
+     AND g.start_rel_m < c.end_dist_m + {{ var("summit_name_track_tail_m") }}
+),
+segment_projection AS (
+    SELECT
+        *,
+        CASE
+            WHEN (ex - sx) * (ex - sx) + (ey - sy) * (ey - sy) > 0.0
+            THEN LEAST(GREATEST(
+                ((px - sx) * (ex - sx) + (py - sy) * (ey - sy))
+                / ((ex - sx) * (ex - sx) + (ey - sy) * (ey - sy)),
+                0.0
+            ), 1.0)
+            ELSE 0.0
+        END AS t
+    FROM segment_geometry
+),
+track_distances AS (
+    SELECT
+        stage_id,
+        climb_idx,
+        osm_id,
+        name,
+        kind_rank,
+        MIN(SQRT(
+            POWER(px - (sx + t * (ex - sx)), 2) + POWER(py - (sy + t * (ey - sy)), 2)
+        )) AS track_dist_m
+    FROM segment_projection
+    GROUP BY stage_id, climb_idx, osm_id, name, kind_rank
+),
+matched AS (
+    SELECT
+        stage_id,
+        climb_idx,
+        name AS summit_name,
+        CASE kind_rank WHEN 0 THEN 'pass' WHEN 1 THEN 'saddle' ELSE 'peak' END AS summit_name_kind,
+        ROW_NUMBER() OVER (
+            PARTITION BY stage_id, climb_idx
+            ORDER BY track_dist_m ASC, kind_rank ASC, osm_id ASC
+        ) AS rn
+    FROM track_distances
+    WHERE track_dist_m <= {{ var("summit_name_track_radius_m") }}
 )
 SELECT
     s.stage_id || ':climb:' || CAST(s.climb_idx AS VARCHAR) AS climb_id,
     s.trip_id,
     s.stage_id,
     COALESCE(
-        (
-            SELECT p.name
-            FROM passes AS p
-            WHERE ABS(p.lat - s.summit_lat) <= 0.025
-              AND ABS(p.lon - s.summit_lon) <= 0.035
-            ORDER BY POWER(p.lat - s.summit_lat, 2) + POWER(p.lon - s.summit_lon, 2) ASC
-            LIMIT 1
-        ),
+        m.summit_name,
         'Climb ' || CAST(s.climb_idx AS VARCHAR) || ' (' || CAST(ROUND(s.summit_elev_m) AS VARCHAR) || 'm)'
     ) AS name,
+    m.summit_name AS summit_name,
+    m.summit_name_kind AS summit_name_kind,
     CASE
         WHEN s.fiets_score >= 600.0 THEN 'HC'
         WHEN s.fiets_score >= 300.0 THEN 'Cat 1'
@@ -129,3 +252,5 @@ SELECT
     ROUND(s.summit_lon, 6)::DOUBLE AS summit_lon,
     ROUND(s.summit_elev_m, 1)::DOUBLE AS summit_elev_m
 FROM scored AS s
+LEFT JOIN matched AS m
+  ON m.stage_id = s.stage_id AND m.climb_idx = s.climb_idx AND m.rn = 1

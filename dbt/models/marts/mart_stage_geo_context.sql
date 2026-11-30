@@ -36,10 +36,6 @@ regions_ref AS (
     SELECT name, min_lat, max_lat, min_lon, max_lon, geometry
     FROM read_parquet('{{ var("ref_data_dir", "../data/ref") }}/admin_regions.parquet')
 ),
-passes_ref AS (
-    SELECT name, lat, lon
-    FROM read_parquet('{{ var("ref_data_dir", "../data/ref") }}/mountain_passes.parquet')
-),
 stage_countries AS (
     SELECT
         s.stage_id,
@@ -64,13 +60,12 @@ stage_regions AS (
 ),
 stage_passes AS (
     SELECT
-        s.stage_id,
-        LIST(DISTINCT p.name ORDER BY p.name ASC) AS passes
-    FROM sampled AS s
-    JOIN passes_ref AS p
-      ON ABS(p.lat - s.lat) <= 0.025
-     AND ABS(p.lon - s.lon) <= 0.035
-    GROUP BY s.stage_id
+        stage_id,
+        LIST(DISTINCT summit_name ORDER BY summit_name ASC) AS passes
+    FROM {{ ref('fct_climbs') }}
+    WHERE summit_name IS NOT NULL
+      AND summit_name_kind IN ('pass', 'saddle')
+    GROUP BY stage_id
 )
 SELECT
     m.stage_id,

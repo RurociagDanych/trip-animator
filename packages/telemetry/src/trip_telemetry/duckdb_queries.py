@@ -762,10 +762,15 @@ def run_dbt_gold_build(
     *,
     dbt_project_dir: Path | None = None,
     ref_data_dir: Path | None = None,
+    summit_names_path: Path | None = None,
     full_refresh: bool = False,
     timeout_seconds: float = 120.0,
 ) -> dict[str, Any]:
-    """Execute `dbt build` (run + test) against live Silver Parquet files into gold_dir."""
+    """Execute `dbt build` (run + test) against live Silver Parquet files into gold_dir.
+
+    `summit_names_path` is the local `summit_names.parquet` of a Marked Trails build, as returned
+    by the Summit Names loader. Without it the Climb models give no Summit Names.
+    """
     silver_glob_str = str(silver_glob).strip()
     if not silver_glob_str or any(tok in silver_glob_str for tok in ("'", ";", "--", "\x00")):
         raise ValueError("Invalid silver_glob path pattern")
@@ -784,6 +789,10 @@ def run_dbt_gold_build(
     if any(tok in ref_dir_str for tok in ("'", ";", "--", "\x00")):
         raise ValueError("Invalid ref_data_dir path")
 
+    summit_names_str = str(Path(summit_names_path).resolve()) if summit_names_path else ""
+    if any(tok in summit_names_str for tok in ("'", ";", "--", "\x00")):
+        raise ValueError("Invalid summit_names_path")
+
     env = os.environ.copy()
     env["DBT_DUCKDB_PATH"] = str(duckdb_path)
 
@@ -791,6 +800,7 @@ def run_dbt_gold_build(
         {
             "silver_parquet_glob": silver_glob_str,
             "ref_data_dir": ref_dir_str,
+            "summit_names_path": summit_names_str,
         }
     )
     cmd = [

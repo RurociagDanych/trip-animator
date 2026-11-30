@@ -25,3 +25,12 @@ models:
 vars:
   silver_parquet_glob: "../data/silver/**/*.parquet"
   ref_data_dir: "../data/ref"
+  summit_names_path: ""
+  # Thresholds of the Summit Name rule, kept equal to the constants in
+  # packages/telemetry/src/trip_telemetry/summit_names.py (a test compares them).
+  # See docs/decisions/0004-summit-names-from-osm.md.
+  summit_name_candidate_radius_m: 500.0
+  summit_name_track_radius_m: 150.0
+  summit_name_peak_elevation_tolerance_m: 30.0
+  summit_name_track_tail_m: 1000.0
+  earth_radius_m: 6371000.0

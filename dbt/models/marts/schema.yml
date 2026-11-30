@@ -124,7 +124,7 @@ models:
           - not_null
 
   - name: fct_climbs
-    description: "Categorized climbs (HC / Cat 1-4) detected from smoothed Silver grades."
+    description: "Categorized climbs (HC / Cat 1-4) detected from smoothed Silver grades, named after the OpenStreetMap peak, pass or saddle matched by the Summit Name rule."
     columns:
       - name: climb_id
         tests:
@@ -133,6 +133,14 @@ models:
       - name: stage_id
         tests:
           - not_null
+      - name: summit_name
+        description: "Summit Name of the matched feature; null when none matched or no Summit Names file was given."
+      - name: summit_name_kind
+        description: "Kind of the matched feature: peak, saddle or pass; null without a Summit Name."
+        tests:
+          - accepted_values:
+              arguments:
+                values: ["peak", "saddle", "pass"]
       - name: category
         tests:
           - not_null
@@ -166,7 +174,7 @@ models:
           - not_null
 
   - name: mart_stage_geo_context
-    description: "Spatial geo-enrichment per stage (countries, admin regions, mountain passes)."
+    description: "Spatial geo-enrichment per stage (countries, admin regions, passes and saddles named by the stage Climbs)."
     columns:
       - name: stage_id
         tests:
