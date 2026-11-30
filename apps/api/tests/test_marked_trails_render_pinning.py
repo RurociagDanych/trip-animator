@@ -15,6 +15,7 @@ import pytest
 from trip_api import marked_trails
 from trip_api.config import Settings
 from trip_api.db import RenderJob
+from trip_api.routers import renders
 
 if TYPE_CHECKING:
     from conftest import AppHarness, HarnessFactory
@@ -29,6 +30,11 @@ _POINTER = {
     "osm_data_date": "2026-11-20T00:00:00Z",
     "built_at": "2026-11-27T10:00:00Z",
 }
+
+
+@pytest.fixture(autouse=True)
+def _no_summit_names_requests(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(renders, "current_summit_names_pin", lambda _settings: None)
 
 
 @pytest.fixture(autouse=True)
