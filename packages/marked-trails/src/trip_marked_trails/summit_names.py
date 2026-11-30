@@ -10,9 +10,9 @@ from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-import pyarrow as pa
-import pyarrow.compute as pc
-import pyarrow.parquet as pq
+import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.compute as pc  # type: ignore[import-untyped]
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
 from trip_marked_trails.errors import BuildToolError
 
@@ -122,7 +122,7 @@ def merge_summit_names(parts: Sequence[Path], output: Path) -> int:
     for part in parts:
         part.unlink()
     logger.info("Merged %d Summit Name files into %d rows", len(parts), table.num_rows)
-    return table.num_rows
+    return int(table.num_rows)
 
 
 def _write_rows(exported: Path, output: Path) -> int:

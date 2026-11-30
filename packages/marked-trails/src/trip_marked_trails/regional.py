@@ -10,11 +10,11 @@ from pathlib import Path
 
 import httpx
 
+from trip_marked_trails.errors import BuildToolError
 from trip_marked_trails.pipeline import (
     GEOFABRIK_BASE_URL,
     PLANETILER_TMP_NAME,
     BuildArtifact,
-    BuildToolError,
     BuildTools,
     Downloader,
     SubprocessToolRunner,
