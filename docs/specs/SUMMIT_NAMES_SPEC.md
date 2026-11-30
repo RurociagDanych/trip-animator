@@ -13,7 +13,7 @@
 - Further Notes
 
 Status: Draft. Decisions are recorded in [ADR 0004](../decisions/0004-summit-names-from-osm.md), whose
-matching rule was revised on 2026-11-30. Delivered so far: extraction and publication in the Marked Trails build (`summit_names.parquet` per build and four `summit_*` fields in `current.json`, see [Marked Trails spec](MARKED_TRAILS_SPEC.md#publication)), reading Summit Names, matching a Climb Summit, existing projects, the API and manifest field and the dbt models. The films and the share page (PR #87) are not merged yet.
+matching rule was revised on 2026-11-30. Delivered so far: extraction and publication in the Marked Trails build (`summit_names.parquet` per build and four `summit_*` fields in `current.json`, see [Marked Trails spec](MARKED_TRAILS_SPEC.md#publication)), reading Summit Names, matching a Climb Summit, existing projects, render pinning, the API and manifest field and the dbt models. The films and the share page (PR #87) are not merged yet.
 
 ## Problem Statement
 
@@ -87,9 +87,17 @@ elevation, because the list is used to seek the film. The editor keeps showing c
 
 - One loader in the shared telemetry package returns the Summit Names of a build: it reads
   `current.json` from the Marked Trails base URL (the setting the API already has), or
-  takes a pinned build id, downloads the file of that build once into a local cache keyed
-  by build id, and keeps at most the current and the previous file. The pointer is
-  re-read at most every 10 minutes per process.
+  takes a pinned build (id, size and SHA-256), downloads the file of that build once into a
+  local cache keyed by build id, and keeps at most the current and the previous file. The
+  pointer is re-read at most every 10 minutes per process.
+- The loader never holds a lock over network I/O and a request thread never waits for a
+  download: the pointer and new files are read by one background refresh, single-flight per
+  build id, with total deadlines. Callers get the newest verified build in memory; before the
+  first one is verified they get no names and must not store what they compute. Size and
+  SHA-256 from the pointer or the pin are checked on download and on every cached file, a
+  failed download backs off from 60 s to 10 min, and a pointer with another `schema_version`
+  gives no features. A 404 pointer keeps the last good build and logs a warning.
+- The local cache is a per-user directory, or a volume in compose, never a shared `/tmp`.
 - Without a base URL, a published build or a Summit Names file in the build, the loader
   returns no features and the app shows no Summit Names. This is not an error.
 - The built-in list of 70 mountain passes and its `mountain_passes.parquet` reference file
@@ -109,19 +117,27 @@ elevation, because the list is used to seek the film. The editor keeps showing c
   the Summit Name alone; films and the share page read only this field. The full field
   name is used everywhere because `name` already means the editor label.
 - The same rule runs in the Python Climb detection used by the API and the worker, and in
-  the dbt Climb model, which reads the file through the same loader before a dbt run.
+  the dbt Climb model, which reads the file through the same loader before a dbt run. The
+  segment that crosses the 1 km tail is cut at exactly 1 km on both sides, and track points
+  without a coordinate are skipped.
+- `fct_climbs` stores the build id of each row. An incremental run also renames the stages
+  whose stored id differs from the current one, so unchanged stages get a new build too.
 - The stage geo context `passes` list becomes the Summit Names of the stage's Climbs whose
   kind is pass or saddle, instead of every listed pass in a 2.8 km box around the route.
 
 ### Existing projects
 
 - The per-stage events cache records the Summit Names build id it was computed with. A
-  cached entry with another build id, or without one while a build exists, is recomputed
-  on its next read, so existing projects get Summit Names the first time they are opened
-  after a new build. No migration or batch job is needed.
-- A Server Render uses the Summit Names of the Marked Trails build pinned in its render
-  job, so a render matches the build the editor saw when it was enqueued; without a pin it
-  uses the current build.
+  cached entry older than the build the process serves (build ids sort by date, then by the
+  same-day number), or without one while a build exists, is recomputed on its next read,
+  so existing projects get Summit Names the first time they are opened after a new build.
+  A newer entry is kept and never overwritten, so two processes on different builds do not
+  undo each other. No migration or batch job is needed.
+- Every Server Render with climb callouts pins the build the editor is served (id, size and
+  SHA-256) when it is quoted or enqueued, whether or not trail types are selected. The pin
+  is part of the render content hash, so a new build never reuses an older film. The worker
+  uses the pinned file and falls back to the current build, with a log line, only when the
+  file is gone; a job enqueued before any build existed has no pin and gets no names.
 
 ### API and manifest
 
@@ -150,7 +166,7 @@ elevation, because the list is used to seek the film. The editor keeps showing c
 ## Testing Decisions
 
 Good tests here check behaviour through public entry points with small fixture files, not
-private helpers. The seams below are proposed.
+private helpers. The seams below have tests.
 
 - Climb detection with a fixture Summit Names file: a feature 140 m from the track matches and
   one 160 m away does not, a feature more than 500 m from the Climb Summit is ignored, a peak
@@ -166,8 +182,9 @@ private helpers. The seams below are proposed.
 - API highlights: a cached events entry with an older build id, or none while a build exists,
   is recomputed, one with the current id is reused, and one is kept when no build is known.
   Prior art: the project highlight API tests.
-- Server Render: the manifest uses the Summit Names of the build pinned in the render job and
-  the current build without a pin. Prior art: the worker manifest tests.
+- Server Render: the pin is taken at quote and enqueue time before any row lock and changes
+  the content hash, the manifest uses the Summit Names of the pinned build (verified by its
+  checksum) and falls back to the current build when that file is gone. Prior art: the worker manifest tests.
 - dbt: the Climb model and the Python detection give the same Summit Names, and the same
   stage geo context `passes`, for the same fixture, and the dbt vars equal the Python
   thresholds. Prior art: the DuckDB and dbt tests in the telemetry package.

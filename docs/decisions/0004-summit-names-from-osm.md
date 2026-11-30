@@ -41,15 +41,16 @@ on most routes.
   `mountain_pass=yes` with a name), extracted by the same country-by-country Geofabrik
   build that produces the Marked Trail tiles, and published in the same build prefix, so
   one build id covers both. The API, the render worker and the dbt run load the file of a
-  build once and cache it locally. Climb Summits are matched while Climbs are computed,
-  before a render starts, so renders never need the network.
+  build once and cache it locally. Climb Summits are matched while Climbs are computed.
+  Renders in the browser never need the network; the render worker loads the pinned file
+  before the render starts.
 - Coverage is the Europe of that build. The built-in list of 70 passes is removed.
 - The pin label shows the Summit Name cut to about 18 characters, hidden while the same
   Climb's callout is visible; when two pin labels overlap, the harder Climb (by category)
   keeps its label. The callout width follows the name, from 136 to 200 px, estimated by one
   function shared by the layout and the export.
 - Cached Climbs remember the build they were computed with and are recomputed on their next
-  read after a new build, so existing projects get Summit Names without user action.
+  read after a newer build, so existing projects get Summit Names without user action.
 
 **Revised 2026-11-30.** The owner replaced the matching rule above after measuring 75 real
 climbs: the true matches were 6 m (pass), 25 m (saddle), 99 m and 142 m (peaks) from the
