@@ -45,6 +45,9 @@ ACTIVE_STATUSES = ("queued", "running")
 
 
 _HOUR = timedelta(hours=1)
+# Provider data for an hour that just ended can lag, so a missing hour gets its permanent
+# empty row only after this long; a younger one is fetched again by a later sync.
+_PLACEHOLDER_AFTER = timedelta(hours=6)
 _CACHE_TABLE = cast(Table, WeatherCache.__table__)
 _EMPTY_RECORD = WeatherRecord(None, None, None, None, None, None)
 
@@ -54,6 +57,10 @@ _DayKey = tuple[float, float, date]
 
 def _key(sample: HourSample) -> _CacheKey:
     return (sample.lat_cell, sample.lon_cell, sample.hour)
+
+
+def _ended(hour: datetime, now: datetime) -> bool:
+    return hour + _HOUR <= now
 
 
 def _day_key(key: _CacheKey) -> _DayKey:
@@ -200,7 +207,7 @@ def _run_job(
     project_id = job.project_id
     created_at = ensure_utc(job.created_at)
     db.rollback()
-    if provider is None:
+    if provider is None or provider.cache_tag != WEATHER_METHOD_TAG:
         return _fail(db, claim, "provider_error")
 
     stages = get_project_stages(db, project_id)
@@ -228,7 +235,8 @@ def _run_job(
     all_samples = [s for samples in plans.values() for s in samples]
     cached = set(load_cached_weather(db, all_samples))
     remaining: dict[uuid.UUID, set[_CacheKey]] = {
-        stage_id: {_key(s) for s in samples} - cached for stage_id, samples in plans.items()
+        stage_id: {_key(s) for s in samples if _ended(s.hour, now)} - cached
+        for stage_id, samples in plans.items()
     }
     owners: dict[_CacheKey, list[uuid.UUID]] = {}
     queue: list[_DayKey] = []
@@ -238,7 +246,7 @@ def _run_job(
             key = _key(sample)
             owners.setdefault(key, []).append(stage_id)
             day_key = _day_key(key)
-            if key not in cached and day_key not in queued:
+            if key not in cached and _ended(sample.hour, now) and day_key not in queued:
                 queued.add(day_key)
                 queue.append(day_key)
 
@@ -371,18 +379,21 @@ def _day_rows(
 ) -> dict[datetime, dict[str, object]]:
     """Build the cache rows of a fetched day for the hours that ended by `ended_before`.
 
-    An ended hour the provider left out gets an empty row, so the day counts as complete
-    and later syncs do not bill it again.
+    An hour the provider left out gets an empty row once it ended at least 6 hours before
+    `ended_before`, so the day counts as complete and later syncs do not bill it again. A
+    younger missing hour gets no row and is fetched again by a later sync.
     """
     midnight = datetime(day.year, day.month, day.day, tzinfo=UTC)
     rows: dict[datetime, dict[str, object]] = {}
     missing = 0
     for offset in range(24):
         hour = midnight + timedelta(hours=offset)
-        if hour + _HOUR > ended_before:
+        if not _ended(hour, ended_before):
             break
         record = records.get(hour)
         if record is None:
+            if not _ended(hour + _PLACEHOLDER_AFTER, ended_before):
+                continue
             missing += 1
             record = _EMPTY_RECORD
         rows[hour] = {
@@ -399,7 +410,13 @@ def _day_rows(
             "fetched_at": fetched_at,
         }
     if missing:
-        logger.warning("Weather provider left out %d ended hours of %s", missing, day.isoformat())
+        logger.warning(
+            "Weather provider left out %d ended hours of cell %s,%s on %s",
+            missing,
+            lat_cell,
+            lon_cell,
+            day.isoformat(),
+        )
     return rows
 
 
@@ -523,13 +540,18 @@ class StageWeather:
     rows: list[WeatherCache]
 
 
-def load_stage_weather(db: Session, stages: Sequence[Stage]) -> list[StageWeather]:
+def load_stage_weather(
+    db: Session, stages: Sequence[Stage], *, now: datetime | None = None
+) -> list[StageWeather]:
     """Return the cached hourly weather of each stage from its stored Weather Sync plan.
 
-    Never reads Silver. A stage with no plan, or whose plan fingerprint no longer matches
-    the stage, is `needs_sync`. Hours that are not cached under the current method tag,
-    including hours that have not ended yet, are left out.
+    Never reads Silver. A stage with no plan, whose plan fingerprint no longer matches the
+    stage, or that has a sample hour which ended before `now` (default: the current time)
+    without a cache row of the current method tag is `needs_sync`; its cached rows are
+    still returned. An empty row counts as cached. Hours that have not ended are not
+    expected and do not make a stage `needs_sync`.
     """
+    current = ensure_utc(now) if now is not None else datetime.now(UTC)
     ids = [s.id for s in stages]
     plans = {
         plan.stage_id: plan
@@ -543,10 +565,11 @@ def load_stage_weather(db: Session, stages: Sequence[Stage]) -> list[StageWeathe
         and plan.fingerprint == stage_fingerprint(s)
     }
     rows_by_stage: dict[uuid.UUID, list[WeatherCache]] = {stage_id: [] for stage_id in ready}
+    incomplete: set[uuid.UUID] = set()
     if ready:
         joined = db.execute(
-            select(WeatherStageSample.stage_id, WeatherCache)
-            .join(
+            select(WeatherStageSample.stage_id, WeatherStageSample.hour_utc, WeatherCache)
+            .outerjoin(
                 WeatherCache,
                 and_(
                     WeatherCache.lat_cell == WeatherStageSample.lat_cell,
@@ -558,8 +581,11 @@ def load_stage_weather(db: Session, stages: Sequence[Stage]) -> list[StageWeathe
             .where(WeatherStageSample.stage_id.in_(list(ready)))
             .order_by(WeatherStageSample.stage_id, WeatherStageSample.hour_utc)
         )
-        for stage_id, cache_row in joined:
-            rows_by_stage[stage_id].append(cache_row)
+        for stage_id, hour_utc, cache_row in joined:
+            if cache_row is not None:
+                rows_by_stage[stage_id].append(cache_row)
+            elif _ended(ensure_utc(hour_utc), current):
+                incomplete.add(stage_id)
 
     result: list[StageWeather] = []
     for stage in stages:
@@ -569,5 +595,8 @@ def load_stage_weather(db: Session, stages: Sequence[Stage]) -> list[StageWeathe
         elif plan.skip_reason is not None:
             result.append(StageWeather(stage, "skipped", cast(SkipReason, plan.skip_reason), []))
         else:
-            result.append(StageWeather(stage, "ready", None, rows_by_stage[stage.id]))
+            state: Literal["ready", "needs_sync"] = (
+                "needs_sync" if stage.id in incomplete else "ready"
+            )
+            result.append(StageWeather(stage, state, None, rows_by_stage[stage.id]))
     return result

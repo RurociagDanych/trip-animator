@@ -286,7 +286,8 @@ def test_build_provider_returns_visual_crossing_with_a_key() -> None:
     provider = build_weather_provider(Settings(app_env="test", visual_crossing_api_key=_KEY))
 
     assert isinstance(provider, VisualCrossingProvider)
-    assert provider.name == "visualcrossing-hourly-v1"
+    assert provider.cache_tag == f"{provider.name}-{provider.method_version}"
+    assert provider.cache_tag == "visualcrossing-hourly-v1"
 
 
 def _epoch_body(*items: object) -> dict[str, object]:

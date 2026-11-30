@@ -78,7 +78,8 @@ def sample_hours(points: Sequence[TrackSample]) -> list[HourSample]:
 
     The last sample is the hour at or after the last point, except that it is dropped
     when it is the only sample of its UTC day: a whole extra cell-day would be billed for
-    one interpolation endpoint, and the previous hour covers the end. The position of an
+    one interpolation endpoint. The web timeline holds the previous sample's values for
+    up to an hour after it, so the end of the stage still shows weather. The position of an
     hour is the point closest in time, which clamps to the first or last point at the ends.
     Raises ValueError when the stage spans more than MAX_HOURS_PER_STAGE hours.
     """

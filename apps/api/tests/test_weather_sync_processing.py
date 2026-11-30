@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
-from sqlalchemy import delete, func, insert, select, text
+from sqlalchemy import delete, func, insert, select, text, update
 from test_postgres_concurrency import (  # noqa: F401  # registers isolated PostgreSQL fixtures
     pg_app_factory,
     pg_temp_db_url,
@@ -867,17 +867,6 @@ def test_a_finished_day_is_not_fetched_again(sync_harness: AppHarness) -> None:
     assert len(_rows(sync_harness)) == 24
 
 
-def test_a_sync_before_the_stage_hours_end_still_succeeds(sync_harness: AppHarness) -> None:
-    world = World(sync_harness)
-    world.add_stage(make_gpx(_START, 3, dlat=0.01))
-    job_id = world.queue_sync()
-
-    world.run(FakeProvider(), now=datetime(2026, 6, 19, 8, 30, tzinfo=UTC))
-
-    assert world.job(job_id).status == "succeeded"
-    assert sorted(h.hour for _, _, h in _rows(sync_harness)) == list(range(8))
-
-
 def test_hours_the_provider_left_out_are_stored_as_empty_rows(sync_harness: AppHarness) -> None:
     world = World(sync_harness)
     world.add_stage(make_gpx(_START, 3, dlat=0.01))
@@ -907,16 +896,123 @@ def test_a_day_with_a_gap_is_not_billed_again_by_later_syncs(sync_harness: AppHa
     assert second.calls == []
 
 
-def test_a_missing_future_hour_gets_no_empty_row(sync_harness: AppHarness) -> None:
+def test_a_missing_hour_that_ended_less_than_6_hours_ago_gets_no_empty_row(
+    sync_harness: AppHarness,
+) -> None:
     world = World(sync_harness)
     world.add_stage(make_gpx(_START, 3, dlat=0.01))
     world.queue_sync()
 
-    world.run(PartialProvider({9, 11}), now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC))
+    world.run(PartialProvider({5, 9, 13}), now=_hour(14))
 
     rows = _rows(sync_harness)
-    assert sorted(h.hour for _, _, h in rows) == list(range(10))
-    assert rows[(47.0, 8.0, _hour(9))].temperature_c is None
+    assert sorted(h.hour for _, _, h in rows) == [h for h in range(14) if h not in (9, 13)]
+    assert rows[(47.0, 8.0, _hour(5))].temperature_c is None
+    assert rows[(47.0, 8.0, _hour(8))].temperature_c == 8.5
+
+
+def test_a_missing_hour_is_given_an_empty_row_once_6_hours_have_passed_since_its_end(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+
+    world.run(PartialProvider({9}), now=_hour(16))
+
+    assert (47.0, 8.0, _hour(9)) in _rows(sync_harness)
+
+
+def test_a_young_missing_hour_is_fetched_again_by_a_later_sync(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(PartialProvider({9}), now=datetime(2026, 6, 19, 12, 30, tzinfo=UTC))
+    world.queue_sync()
+    later = FakeProvider()
+
+    world.run(later, now=datetime(2026, 6, 19, 12, 40, tzinfo=UTC))
+
+    assert len(later.calls) == 1
+    assert _rows(sync_harness)[(47.0, 8.0, _hour(9))].temperature_c == 9.5
+
+
+def test_the_warning_for_hours_the_provider_left_out_names_the_cell(
+    sync_harness: AppHarness, caplog: pytest.LogCaptureFixture
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+
+    with caplog.at_level("WARNING", logger="trip_api.weather_sync"):
+        world.run(PartialProvider({9}))
+
+    (message,) = [r.getMessage() for r in caplog.records if "left out" in r.getMessage()]
+    assert "47.0" in message and "8.0" in message and "2026-06-19" in message
+
+
+def test_a_second_sync_before_the_missing_hours_end_makes_no_call(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(FakeProvider(), now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC))
+    before = world.cache_count()
+    world.queue_sync()
+    second = FakeProvider()
+
+    world.run(second, now=datetime(2026, 6, 19, 10, 50, tzinfo=UTC))
+
+    assert second.calls == []
+    assert world.cache_count() == before
+
+
+def test_a_day_with_only_unfinished_sample_hours_is_not_fetched(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    job_id = world.queue_sync()
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    provider = FakeProvider()
+
+    world.run(provider, now=datetime(2026, 6, 19, 8, 30, tzinfo=UTC))
+
+    assert provider.calls == []
+    assert world.job(job_id).status == "succeeded"
+
+
+def test_a_sliced_sync_fetches_each_day_once_although_one_day_has_future_hours(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.add_stage(make_gpx(datetime(2026, 6, 10, 8, 20, tzinfo=UTC), 3, lat0=48.0, dlat=0.01))
+    job_id = world.queue_sync()
+    clock = FakeClock()
+    provider = clock.ticking(FakeProvider(), seconds=2.0)
+    now = datetime(2026, 6, 19, 10, 30, tzinfo=UTC)
+
+    for _ in range(4):
+        world.run(provider, now=now, budget_s=1.5, clock=clock)
+        clock.now += 10
+
+    assert sorted(day for _, _, day in provider.calls) == [date(2026, 6, 10), _DAY]
+    assert world.job(job_id).status == "succeeded"
+
+
+def test_a_provider_whose_tag_is_not_the_one_readers_use_fails_the_sync(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    job_id = world.queue_sync()
+    provider = FakeProvider(cache_tag="otherprovider-hourly-v1")
+
+    world.run(provider)
+
+    job = world.job(job_id)
+    assert (job.status, job.error_code) == ("failed", "provider_error")
+    assert provider.calls == []
+    assert world.cache_count() == 0
 
 
 def test_rows_with_another_method_tag_are_not_read_as_cached(sync_harness: AppHarness) -> None:
@@ -969,6 +1065,14 @@ def test_the_cache_loader_ignores_rows_with_another_method_tag(sync_harness: App
     assert sorted(key[2].hour for key in found) == [10, 11]
 
 
+def _stage_weather(harness: AppHarness, stage_id: uuid.UUID, now: datetime | None = None) -> Any:
+    with harness.session_factory() as db:
+        stage = db.get(Stage, stage_id)
+        assert stage is not None
+        (item,) = load_stage_weather(db, [stage], now=now)
+    return item
+
+
 def test_stage_weather_ignores_rows_with_another_method_tag(sync_harness: AppHarness) -> None:
     world = World(sync_harness)
     stage_id = world.add_stage(make_gpx(_START, 3, dlat=0.01))
@@ -980,12 +1084,86 @@ def test_stage_weather_ignores_rows_with_another_method_tag(sync_harness: AppHar
         row.provider = _OLD_TAG
         db.commit()
 
-    with sync_harness.session_factory() as db:
-        stage = db.get(Stage, stage_id)
-        assert stage is not None
-        (item,) = load_stage_weather(db, [stage])
+    item = _stage_weather(sync_harness, stage_id)
 
     assert [r.hour_utc.hour for r in item.rows] == [8, 10, 11]
+    assert item.state == "needs_sync"
+
+
+def test_a_stage_with_every_ended_hour_cached_is_ready(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(FakeProvider())
+
+    assert _stage_weather(sync_harness, stage_id).state == "ready"
+
+
+def test_a_stage_whose_rows_all_carry_another_method_tag_needs_a_sync(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(FakeProvider())
+    with sync_harness.session_factory() as db:
+        db.execute(update(WeatherCache).values(provider=_OLD_TAG))
+        db.commit()
+
+    item = _stage_weather(sync_harness, stage_id)
+
+    assert (item.state, item.rows) == ("needs_sync", [])
+
+
+def test_hours_that_have_not_ended_do_not_make_a_stage_need_a_sync(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(FakeProvider(), now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC))
+
+    item = _stage_weather(sync_harness, stage_id, now=datetime(2026, 6, 19, 10, 50, tzinfo=UTC))
+
+    assert (item.state, [r.hour_utc.hour for r in item.rows]) == ("ready", [8, 9])
+
+
+def test_a_stage_needs_a_sync_once_a_sample_hour_has_ended_without_a_cache_row(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(FakeProvider(), now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC))
+
+    item = _stage_weather(sync_harness, stage_id, now=datetime(2026, 6, 19, 11, 0, tzinfo=UTC))
+
+    assert (item.state, [r.hour_utc.hour for r in item.rows]) == ("needs_sync", [8, 9])
+
+
+def test_an_empty_row_counts_as_cached_for_the_stage_state(sync_harness: AppHarness) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(PartialProvider({9}))
+
+    assert _stage_weather(sync_harness, stage_id).state == "ready"
+
+
+def test_a_sync_that_ran_before_the_hours_ended_is_followed_by_one_that_completes_the_stage(
+    sync_harness: AppHarness,
+) -> None:
+    world = World(sync_harness)
+    stage_id = world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    world.queue_sync()
+    world.run(FakeProvider(), now=datetime(2026, 6, 19, 10, 30, tzinfo=UTC))
+    world.queue_sync()
+    later_now = datetime(2026, 6, 19, 12, 5, tzinfo=UTC)
+    world.run(FakeProvider(), now=later_now)
+
+    item = _stage_weather(sync_harness, stage_id, now=later_now)
+
+    assert (item.state, [r.hour_utc.hour for r in item.rows]) == ("ready", [8, 9, 10, 11])
 
 
 def test_hours_stored_by_another_sync_while_a_day_is_fetched_are_kept(

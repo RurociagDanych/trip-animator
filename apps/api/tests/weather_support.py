@@ -44,7 +44,7 @@ def make_gpx(
 
 @dataclass
 class FakeProvider:
-    name: str = WEATHER_METHOD_TAG
+    cache_tag: str = WEATHER_METHOD_TAG
     errors: dict[int, Exception] = field(default_factory=dict)
     on_call: Callable[[int], None] | None = None
     calls: list[tuple[float, float, date]] = field(default_factory=list)

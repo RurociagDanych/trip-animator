@@ -35,7 +35,6 @@ _httpx_logger = logging.getLogger("httpx")
 if not any(isinstance(f, _RedactKeyFilter) for f in _httpx_logger.filters):
     _httpx_logger.addFilter(_RedactKeyFilter())
 
-WEATHER_METHOD_TAG = "visualcrossing-hourly-v1"
 _TIMELINE_URL = (
     "https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline"
 )
@@ -64,9 +63,13 @@ class WeatherRecord:
 
 
 class WeatherProvider(Protocol):
-    """Source of hourly weather; implementations must be called one request at a time."""
+    """Source of hourly weather; implementations must be called one request at a time.
 
-    name: str
+    `cache_tag` is the provider name plus its method version. Cache rows carry it, and
+    the version must change whenever the provider or the way it fetches changes values.
+    """
+
+    cache_tag: str
 
     def fetch_day(self, lat: float, lon: float, day: date) -> dict[datetime, WeatherRecord]:
         """Return the hourly weather at a point for one UTC day, keyed by UTC hour start.
@@ -98,7 +101,9 @@ class VisualCrossingProvider:
     with HTTP 429, so only that status is a quota error.
     """
 
-    name = WEATHER_METHOD_TAG
+    name = "visualcrossing"
+    method_version = "hourly-v1"
+    cache_tag = f"{name}-{method_version}"
 
     def __init__(self, api_key: str, *, client: httpx.Client | None = None) -> None:
         self._api_key = api_key
@@ -170,6 +175,11 @@ class VisualCrossingProvider:
         if not records:
             raise WeatherProviderError("Weather provider response has no hourly records")
         return records
+
+
+# Readers of the cache have no provider object, so they use the tag of the one provider the
+# application builds, and the sync refuses a provider with another tag.
+WEATHER_METHOD_TAG = VisualCrossingProvider.cache_tag
 
 
 def build_weather_provider(settings: Settings) -> WeatherProvider | None:

@@ -10,7 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 from trip_telemetry import ACTIVITY_WEATHER_PIN_KEY, RenderSpecV2, spec_uses_weather_metric
 
-from trip_api.db import Stage, WeatherSyncJob
+from trip_api.db import Stage, WeatherCache, WeatherSyncJob
 from trip_api.deps import ensure_utc
 from trip_api.schemas import ActivityWeatherOut, StageWeatherOut, WeatherSampleOut
 from trip_api.weather_sync import ACTIVE_STATUSES, load_stage_weather
@@ -21,10 +21,25 @@ MAX_PINNED_WEATHER_SAMPLES = 5000
 WEATHER_STILL_FETCHING = "Weather is still being fetched; try again when the Weather Sync finishes"
 
 
+def _is_empty(row: WeatherCache) -> bool:
+    return (
+        row.temperature_c,
+        row.wind_speed_kmh,
+        row.wind_direction_deg,
+        row.precipitation_mm,
+        row.condition,
+        row.icon,
+    ) == (None,) * 6
+
+
 def build_activity_weather(
     db: Session, project_id: uuid.UUID, stages: Sequence[Stage]
 ) -> ActivityWeatherOut:
-    """Return the stored hourly weather of the stages; never reads Silver or calls the provider."""
+    """Return the stored hourly weather of the stages; never reads Silver or calls the provider.
+
+    Empty rows (an hour the provider did not return) are left out, so the client finds a
+    gap and shows no value for that hour.
+    """
     return ActivityWeatherOut(
         project_id=project_id,
         stages=[
@@ -44,6 +59,7 @@ def build_activity_weather(
                         provider=row.provider,
                     )
                     for row in item.rows
+                    if not _is_empty(row)
                 ],
             )
             for item in load_stage_weather(db, stages)
