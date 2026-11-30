@@ -27,6 +27,7 @@ vars:
   ref_data_dir: "../data/ref"
   summit_names_path: ""
   summit_names_build_id: ""
+  summit_names_keep_stored: false
   # Thresholds of the Summit Name rule, kept equal to the constants in
   # packages/telemetry/src/trip_telemetry/summit_names.py (a test compares them).
   # See docs/decisions/0004-summit-names-from-osm.md.

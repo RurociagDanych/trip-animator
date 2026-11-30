@@ -1,5 +1,6 @@
 -- depends_on: {{ ref('mart_stage_summary') }}
 {% set build_id = var("summit_names_build_id", "") | replace("'", "''") if var("summit_names_path", "") | length > 0 else "" %}
+{% set keep_stored = var("summit_names_keep_stored", false) %}
 {% if is_incremental() %}
 {% set stored_build_ids = adapter.get_columns_in_relation(this) | map(attribute='name') | list %}
 {% set has_build_column = 'summit_names_build_id' in stored_build_ids %}
@@ -33,7 +34,8 @@ WITH base AS (
         SELECT stage_id
         FROM {{ ref('mart_stage_summary') }}
         WHERE _dbt_invocation_id = '{{ invocation_id }}'
-        {% if has_build_column %}
+        {% if keep_stored %}
+        {% elif has_build_column %}
         UNION
         SELECT stage_id
         FROM {{ this }}

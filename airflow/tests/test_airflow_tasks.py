@@ -622,3 +622,36 @@ def test_dbt_gold_task_without_summit_names_passes_no_file(
     captured = _materialize_capturing_dbt_vars(monkeypatch, tmp_path, None)
     assert captured["summit_names_path"] is None
     assert captured["summit_names_build_id"] is None
+
+
+def _unreachable_summit_names_loader(tmp_path: Path) -> SummitNamesLoader:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    return SummitNamesLoader(
+        "https://trails.example.test/marked-trails",
+        cache_dir=tmp_path / "names-cache",
+        transport=httpx.MockTransport(refuse),
+    )
+
+
+def test_dbt_gold_task_keeps_the_stored_names_when_no_build_can_be_loaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    captured = _materialize_capturing_dbt_vars(
+        monkeypatch, tmp_path, _unreachable_summit_names_loader(tmp_path)
+    )
+    assert captured["summit_names_keep_stored"] is True
+    assert captured["summit_names_path"] is None
+    assert any(
+        r.levelname == "WARNING" and "Summit Names" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_dbt_gold_task_replaces_the_stored_names_when_a_build_is_loaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _materialize_capturing_dbt_vars(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
+    )
+    assert captured["summit_names_keep_stored"] is False

@@ -768,6 +768,7 @@ def run_dbt_gold_build(
     ref_data_dir: Path | None = None,
     summit_names_path: Path | None = None,
     summit_names_build_id: str | None = None,
+    summit_names_keep_stored: bool = False,
     full_refresh: bool = False,
     timeout_seconds: float = 120.0,
 ) -> dict[str, Any]:
@@ -777,6 +778,8 @@ def run_dbt_gold_build(
     by the Summit Names loader, and `summit_names_build_id` is the build it came from. Without
     them the Climb models give no Summit Names. Climbs of stages that an incremental run does not
     touch are renamed when the build id differs from the one stored in `fct_climbs`.
+    `summit_names_keep_stored` is for a run that could not load any build: stages the run does
+    not touch keep their stored names and build id, whatever the build id of this run.
     """
     silver_glob_str = str(silver_glob).strip()
     if not silver_glob_str or any(tok in silver_glob_str for tok in ("'", ";", "--", "\x00")):
@@ -813,6 +816,7 @@ def run_dbt_gold_build(
             "ref_data_dir": ref_dir_str,
             "summit_names_path": summit_names_str,
             "summit_names_build_id": build_id_str if summit_names_str else "",
+            "summit_names_keep_stored": summit_names_keep_stored,
         }
     )
     cmd = [

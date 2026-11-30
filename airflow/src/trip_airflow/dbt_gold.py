@@ -192,6 +192,10 @@ def materialize_gold_marts(
         names = source.warm()
         summit_names_path = names.source_path
         summit_names_build_id = names.build_id
+        if names.pending:
+            logger.warning(
+                "No Summit Names build could be loaded; the stored Summit Names stay as they are"
+            )
         try:
             run_dbt_gold_build(
                 silver_glob,
@@ -199,6 +203,7 @@ def materialize_gold_marts(
                 dbt_project_dir=dbt_project_dir,
                 summit_names_path=summit_names_path,
                 summit_names_build_id=summit_names_build_id,
+                summit_names_keep_stored=names.pending,
                 timeout_seconds=timeout_seconds,
             )
         except RuntimeError:
@@ -212,6 +217,7 @@ def materialize_gold_marts(
                 dbt_project_dir=dbt_project_dir,
                 summit_names_path=summit_names_path,
                 summit_names_build_id=summit_names_build_id,
+                summit_names_keep_stored=names.pending,
                 full_refresh=True,
                 timeout_seconds=timeout_seconds,
             )

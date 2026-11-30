@@ -95,6 +95,43 @@ def test_a_run_without_a_build_after_a_build_drops_the_names(tmp_path: Path) -> 
     assert _passes(plain) == [("s-old", [])]
 
 
+def test_a_run_that_keeps_the_stored_names_does_not_rename_or_recompute_unchanged_stages(
+    tmp_path: Path,
+) -> None:
+    silver = tmp_path / "silver"
+    write_climb_stage(silver, stage_id="s-old", stage_index=0)
+    gold = tmp_path / "gold"
+    first = run_dbt_gold_build(
+        silver / "*.parquet",
+        gold,
+        summit_names_path=_names(tmp_path, "Colle Uno", "2026-11-23"),
+        summit_names_build_id="2026-11-23",
+    )
+    stamp = "SELECT _dbt_invocation_id FROM mart_stage_summary WHERE stage_id = 's-old'"
+    before = _read(first, stamp)
+
+    write_climb_stage(silver, stage_id="s-new", stage_index=0)
+    kept = run_dbt_gold_build(silver / "*.parquet", gold, summit_names_keep_stored=True)
+
+    assert _climbs(kept) == [
+        ("s-new", None, None),
+        ("s-old", "Colle Uno", "2026-11-23"),
+    ]
+    assert _passes(kept) == [("s-new", []), ("s-old", ["Colle Uno"])]
+    assert _read(kept, stamp) == before
+
+    later = run_dbt_gold_build(
+        silver / "*.parquet",
+        gold,
+        summit_names_path=_names(tmp_path, "Colle Due", "2026-11-30"),
+        summit_names_build_id="2026-11-30",
+    )
+    assert _climbs(later) == [
+        ("s-new", "Colle Due", "2026-11-30"),
+        ("s-old", "Colle Due", "2026-11-30"),
+    ]
+
+
 def test_incremental_run_upgrades_a_gold_database_without_the_build_column(
     tmp_path: Path,
 ) -> None:
