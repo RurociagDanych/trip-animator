@@ -83,6 +83,13 @@ def _compute_idempotency_hash(project_id: uuid.UUID, spec: RenderSpecV2) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _pinned_samples(activity_weather: dict[str, object] | None) -> list[object] | None:
+    if activity_weather is None:
+        return None
+    stages = cast(list[dict[str, object]], activity_weather["stages"])
+    return [[stage["stage_id"], stage["samples"]] for stage in stages]
+
+
 def _compute_content_hash(
     spec: RenderSpecV2,
     stages: list[Stage],
@@ -132,8 +139,9 @@ def _compute_content_hash(
         payload["marked_trails_base_url"] = trails_base_url
     if spec_uses_weather_metric(spec):
         # A later sync can change the weather of the same spec, so a film with weather is only
-        # reused for the same pinned samples. Specs without a weather metric keep their hash.
-        payload["activity_weather"] = activity_weather
+        # reused for the same pinned samples. The stage state depends on the clock and is left
+        # out. Specs without a weather metric keep their hash.
+        payload["activity_weather"] = _pinned_samples(activity_weather)
     canonical = json.dumps(
         payload,
         sort_keys=True,

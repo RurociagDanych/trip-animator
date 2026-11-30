@@ -226,6 +226,22 @@ def test_content_hash_follows_the_pinned_weather_when_a_panel_uses_it(
     assert pin["stages"][0]["samples"][0]["temperature_c"] == 30.0
 
 
+def test_content_hash_ignores_the_stage_state_and_follows_the_samples() -> None:
+    spec = RenderSpecV2.model_validate(_WEATHER_SPEC)
+    sample = {"hour_utc": "2026-06-19T09:00:00Z", "temperature_c": 9.5, "provider": "t"}
+
+    def pin(state: str, temperature: float = 9.5) -> dict[str, Any]:
+        stage = {"stage_id": "s1", "state": state, "skip_reason": None}
+        return {
+            "project_id": "p",
+            "stages": [{**stage, "samples": [{**sample, "temperature_c": temperature}]}],
+        }
+
+    ready = _compute_content_hash(spec, [], [], activity_weather=pin("ready"))
+    assert _compute_content_hash(spec, [], [], activity_weather=pin("needs_sync")) == ready
+    assert _compute_content_hash(spec, [], [], activity_weather=pin("ready", 30.0)) != ready
+
+
 def test_cached_render_without_weather_metrics_survives_a_weather_change(
     api_harness: AppHarness,
 ) -> None:
