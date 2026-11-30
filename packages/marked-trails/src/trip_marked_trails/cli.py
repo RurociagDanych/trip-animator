@@ -244,8 +244,8 @@ def main(
     AWS chain applies and exactly one of them set is an error.
 
     `build_step` replaces the osmium and Planetiler build in tests and `s3_client` replaces
-    the boto3 client; publication policy is the same either way. The built file in the work
-    directory is deleted once published.
+    the boto3 client; publication policy is the same either way. The built files in the work
+    directory are deleted once published.
     """
     parser = build_parser()
     args = parser.parse_args(argv)

@@ -20,6 +20,7 @@ from trip_marked_trails.pipeline import (
     limited_command,
 )
 from trip_marked_trails.regional import list_child_regions, run_regional_build
+from trip_marked_trails.summit_names import SUMMIT_FILTER_EXPRESSIONS
 
 GIB = 1024**3
 
@@ -212,8 +213,9 @@ class Recorder:
 
     def run(self, args: Sequence[str]) -> None:
         command = args[1] if args[0] == "osmium" else "planetiler"
-        if command == "tags-filter" and "n/natural=peak" in args:
-            output, source = Path(args[args.index("-o") + 1]), Path(args[-4])
+        if command == "tags-filter" and SUMMIT_FILTER_EXPRESSIONS[0] in args:
+            output = Path(args[args.index("-o") + 1])
+            source = Path(args[args.index("-o") + 2])
             region = self._by_extract[str(source)]
             assert source.is_file()
             if region == self.fail_summit_filter_for:

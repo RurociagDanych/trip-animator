@@ -2,6 +2,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from summit_helpers import write_summit_parquet
 from trip_marked_trails import cli
@@ -426,6 +428,112 @@ def test_invalid_pointer_deletes_nothing_and_fails(
     assert calls == []
 
 
+def seed_published_with_summit_names(tmp_path: Path, **pointer_overrides: object) -> bytes:
+    store = LocalObjectStore(tmp_path / "store")
+    summit_file = write_summit_parquet(tmp_path / "seed.parquet", [1, 2, 3])
+    store.put_bytes("builds/2026-11-02/summit_names.parquet", summit_file.read_bytes())
+    fields: dict[str, object] = {
+        "summit_names_key": "builds/2026-11-02/summit_names.parquet",
+        "summit_name_count": 3,
+        "summit_names_size_bytes": summit_file.stat().st_size,
+        "summit_names_sha256": "00",
+    }
+    fields.update(pointer_overrides)
+    return seed_published(tmp_path, **fields)
+
+
+def test_pointer_with_matching_summit_names_is_accepted_and_pruned_around(
+    tmp_path: Path,
+) -> None:
+    seed_published_with_summit_names(tmp_path)
+
+    assert publish(tmp_path, "2026-11-03", build_of(1000, summit_count=3)) == 0
+
+    assert build_ids(tmp_path) == ["2026-11-02", "2026-11-03"]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"summit_names_key": "builds/2026-11-01/summit_names.parquet"},
+        {"summit_names_key": "builds/2026-11-02/other.parquet"},
+        {"summit_name_count": None},
+        {"summit_names_size_bytes": None},
+        {"summit_names_sha256": None},
+        {"summit_names_key": None},
+    ],
+    ids=[
+        "key-of-another-build",
+        "key-with-another-name",
+        "count-missing",
+        "size-missing",
+        "sha-missing",
+        "key-missing-but-others-set",
+    ],
+)
+def test_pointer_with_inconsistent_summit_fields_deletes_nothing_and_fails(
+    tmp_path: Path, override: dict[str, object]
+) -> None:
+    pointer_before = seed_published_with_summit_names(tmp_path, **override)
+    calls: list[str] = []
+
+    def build(region: str, work_dir: Path) -> BuildArtifact:
+        calls.append(region)
+        return build_of(1000, summit_count=3)(region, work_dir)
+
+    assert publish(tmp_path, "2026-11-03", build) == 1
+
+    assert (tmp_path / "store" / "current.json").read_bytes() == pointer_before
+    assert build_ids(tmp_path) == ["2026-11-01", "2026-11-02"]
+    assert calls == []
+
+
+def test_pointer_naming_a_missing_summit_names_object_deletes_nothing_and_fails(
+    tmp_path: Path,
+) -> None:
+    pointer_before = seed_published_with_summit_names(tmp_path)
+    LocalObjectStore(tmp_path / "store").delete("builds/2026-11-02/summit_names.parquet")
+
+    assert publish(tmp_path, "2026-11-03", build_of(1000, summit_count=3)) == 1
+
+    assert (tmp_path / "store" / "current.json").read_bytes() == pointer_before
+    assert build_ids(tmp_path) == ["2026-11-01", "2026-11-02"]
+
+
+def test_summit_names_file_with_a_wrong_column_is_rejected(tmp_path: Path) -> None:
+    wrong = tmp_path / "wrong.parquet"
+    pq.write_table(
+        pa.table({"osm_id": pa.array([1], pa.int64()), "title": pa.array(["A"], pa.string())}),
+        wrong,
+    )
+
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_file=wrong.read_bytes())) == 1
+
+    assert not (tmp_path / "store" / "current.json").exists()
+    assert build_ids(tmp_path) == []
+
+
+def test_summit_names_file_with_a_wrong_column_type_is_rejected(tmp_path: Path) -> None:
+    wrong = tmp_path / "wrong.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "osm_id": pa.array(["n1"], pa.string()),
+                "name": pa.array(["A"], pa.string()),
+                "kind": pa.array(["peak"], pa.string()),
+                "lat": pa.array([42.5], pa.float64()),
+                "lon": pa.array([1.5], pa.float64()),
+                "ele_m": pa.array([None], pa.float64()),
+            }
+        ),
+        wrong,
+    )
+
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_file=wrong.read_bytes())) == 1
+
+    assert build_ids(tmp_path) == []
+
+
 def test_corrupt_pointer_deletes_nothing_and_fails(tmp_path: Path) -> None:
     seed_published(tmp_path)
     (tmp_path / "store" / "current.json").write_text("{not json", encoding="utf-8")
@@ -549,6 +657,7 @@ def test_rollback_to_the_first_build_with_last_build_id_kept_never_reuses_an_id(
         "current_build_id": "2026-11-27",
         "previous_build_id": None,
         "pmtiles_key": "builds/2026-11-27/marked-trails.pmtiles",
+        "summit_names_key": "builds/2026-11-27/summit_names.parquet",
     }
     LocalObjectStore(tmp_path / "store").put_bytes(
         "current.json", json.dumps(rolled_back).encode("utf-8")

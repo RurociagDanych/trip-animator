@@ -7,14 +7,13 @@ from summit_helpers import geojsonseq, node_feature, summit_rows, write_summit_p
 from trip_marked_trails.pipeline import BuildToolError, BuildTools
 from trip_marked_trails.summit_names import (
     SUMMIT_FILTER_EXPRESSIONS,
+    SUMMIT_SCHEMA,
     extract_summit_names,
     merge_summit_names,
 )
 
 
 class SummitRunner:
-    """Fake osmium: the filter writes a marker file and the export writes `exported`."""
-
     def __init__(self, exported: str, *, fail_export: bool = False) -> None:
         self.exported = exported
         self.fail_export = fail_export
@@ -110,6 +109,16 @@ def test_unnamed_nodes_and_non_nodes_are_dropped(tmp_path: Path) -> None:
         ("6000 ft", None),
         ("6000'", None),
         ("1,980", None),
+        ("2499,5", 2499.5),
+        ("2499,55", 2499.55),
+        ("2,499,5", None),
+        ("1980 M", 1980.0),
+        ("1980M", 1980.0),
+        ("-500", -500.0),
+        ("-501", None),
+        ("9000", 9000.0),
+        ("9000.5", None),
+        ("24990", None),
         ("about 2000", None),
         ("nan", None),
         ("inf", None),
@@ -248,3 +257,19 @@ def test_merge_of_empty_parts_gives_an_empty_file(tmp_path: Path) -> None:
 
     assert merge_summit_names([part], tmp_path / "merged.parquet") == 0
     assert pq.read_metadata(tmp_path / "merged.parquet").num_rows == 0
+
+
+def test_row_groups_are_never_empty(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("trip_marked_trails.summit_names._BATCH_ROWS", 2)
+
+    output = extract_rows(tmp_path, [node_feature(i, f"Peak {i}") for i in range(1, 5)])
+
+    metadata = pq.read_metadata(output)
+    assert [metadata.row_group(i).num_rows for i in range(metadata.num_row_groups)] == [2, 2]
+
+
+def test_file_without_rows_has_no_row_groups(tmp_path: Path) -> None:
+    output = extract_rows(tmp_path, [])
+
+    assert pq.read_metadata(output).num_row_groups == 0
+    assert pq.read_schema(output).equals(SUMMIT_SCHEMA)

@@ -15,7 +15,7 @@ from pyarrow import ArrowInvalid
 from trip_object_store import ObjectStore
 
 from trip_marked_trails.pipeline import PMTILES_NAME, BuildArtifact
-from trip_marked_trails.summit_names import SUMMIT_NAMES_NAME
+from trip_marked_trails.summit_names import SUMMIT_NAMES_NAME, SUMMIT_SCHEMA
 
 PMTILES_CONTENT_TYPE = "application/vnd.pmtiles"
 PARQUET_CONTENT_TYPE = "application/vnd.apache.parquet"
@@ -131,7 +131,8 @@ def check_pointer_before_prune(store: ObjectStore, pointer: CurrentPointer) -> N
     """Raise `PointerError` unless the pointer names a build that exists in the store.
 
     Pruning keeps only the build the pointer names, so a typo or a stale key would delete the
-    live build.
+    live build. The Summit Names fields are optional, but when any is set all must be, and the
+    key must belong to the current build and exist.
     """
     if not BUILD_ID_PATTERN.fullmatch(pointer.current_build_id):
         raise PointerError(f"current_build_id {pointer.current_build_id!r} is not a build id")
@@ -143,6 +144,28 @@ def check_pointer_before_prune(store: ObjectStore, pointer: CurrentPointer) -> N
         )
     if not store.exists(expected):
         raise PointerError(f"The current build object {expected!r} is not in the store")
+    _check_summit_names_fields(store, pointer)
+
+
+def _check_summit_names_fields(store: ObjectStore, pointer: CurrentPointer) -> None:
+    fields_set = [
+        pointer.summit_names_key,
+        pointer.summit_name_count,
+        pointer.summit_names_size_bytes,
+        pointer.summit_names_sha256,
+    ]
+    if all(value is None for value in fields_set):
+        return
+    if any(value is None for value in fields_set):
+        raise PointerError("The Summit Names fields of the pointer must be all set or all empty")
+    expected = build_summit_names_key(pointer.current_build_id)
+    if pointer.summit_names_key != expected:
+        raise PointerError(
+            f"summit_names_key {pointer.summit_names_key!r} does not match current_build_id "
+            f"{pointer.current_build_id!r} (expected {expected!r})"
+        )
+    if not store.exists(expected):
+        raise PointerError(f"The current Summit Names object {expected!r} is not in the store")
 
 
 def delete_superseded_builds(store: ObjectStore, pointer: CurrentPointer | None) -> list[str]:
@@ -203,9 +226,15 @@ def validate_build(
 
 def _summit_name_rows(path: Path) -> int:
     try:
-        return int(pq.read_metadata(path).num_rows)
+        schema = pq.read_schema(path)
+        rows = int(pq.read_metadata(path).num_rows)
     except (OSError, ArrowInvalid) as exc:
         raise ValidationError(f"Summit Names file {path.name} cannot be read: {exc}") from exc
+    if not schema.equals(SUMMIT_SCHEMA):
+        raise ValidationError(
+            f"Summit Names file {path.name} does not have the expected columns: {schema}"
+        )
+    return rows
 
 
 def _check_within_change_limit(name: str, new: int, current: int) -> None:

@@ -35,7 +35,9 @@ SUMMIT_SCHEMA = pa.schema(
 )
 # A few hundred thousand rows fit in memory, but a batch keeps the writer streaming.
 _BATCH_ROWS = 50_000
-_ELEVATION_PATTERN = re.compile(r"-?\d+(\.\d+)?(\s*m)?")
+_ELEVATION_PATTERN = re.compile(r"-?\d+(\.\d+|,\d{1,2})?(\s*m)?", re.IGNORECASE)
+# Typos such as 24990 would otherwise block every match that uses the elevation.
+_ELEVATION_RANGE_M = (-500.0, 9000.0)
 _RECORD_SEPARATOR = "\x1e"
 
 logger = logging.getLogger(__name__)
@@ -49,8 +51,8 @@ def extract_summit_names(
     A second `osmium tags-filter` keeps nodes tagged `natural=peak`, `natural=saddle` or
     `mountain_pass=yes`, `osmium export` turns them into a GeoJSON text sequence that is read
     line by line, and both intermediate files are deleted whether or not the step succeeds.
-    `scratch` is a directory for those files and must be on the volume of `output`. Nodes
-    without a name are dropped. A failed run leaves no `output`.
+    `scratch` is a directory for those files. Nodes without a name are dropped. A failed run
+    leaves no `output`.
     """
     scratch.mkdir(parents=True, exist_ok=True)
     filtered = scratch / SUMMIT_FILTERED_NAME
@@ -97,8 +99,10 @@ def merge_summit_names(parts: Sequence[Path], output: Path) -> int:
     """Merge per-country files into `output`, one row per node id; return the rows.
 
     Border features are in two extracts, so the same node id repeats. The row of the earliest
-    part wins and rows are sorted by node id, so the same inputs give the same file. The
-    inputs are deleted once `output` is written.
+    part wins and rows are sorted by node id, so the same inputs give the same file. Keeping
+    the earliest part, not the newest object version as the trail merge does, is intended:
+    the names of one node rarely differ between extracts a few days apart.
+    The inputs are deleted once `output` is written.
     """
     tables = [pq.read_table(part, schema=SUMMIT_SCHEMA) for part in parts]
     table = pa.concat_tables(tables) if tables else SUMMIT_SCHEMA.empty_table()
@@ -142,7 +146,8 @@ def _batches(rows: Iterator[dict[str, object]]) -> Iterator[list[dict[str, objec
         if len(batch) >= _BATCH_ROWS:
             yield batch
             batch = []
-    yield batch
+    if batch:
+        yield batch
 
 
 def _rows(exported: Path) -> Iterator[dict[str, object]]:
@@ -187,11 +192,13 @@ def _row(feature: dict[str, object]) -> dict[str, object] | None:
 
 
 def _elevation_m(value: str | None) -> float | None:
-    """Return `ele` in metres, or None when it is not a plain number of metres."""
+    """Return `ele` in metres, or None when it is not a plausible plain number of metres."""
     if value is None:
         return None
     text = value.strip()
     if not _ELEVATION_PATTERN.fullmatch(text):
         return None
-    elevation = float(text.removesuffix("m").strip())
-    return elevation if math.isfinite(elevation) else None
+    number = text.lower().removesuffix("m").strip().replace(",", ".")
+    elevation = float(number)
+    low, high = _ELEVATION_RANGE_M
+    return elevation if math.isfinite(elevation) and low <= elevation <= high else None
