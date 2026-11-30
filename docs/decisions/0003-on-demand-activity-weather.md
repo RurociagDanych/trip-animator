@@ -46,12 +46,16 @@ change.
 
 Revised 2026-11-29: the provider fetches the hourly timeline of one location cell and one
 UTC day per request, and the cell is 0.25 degrees instead of 0.05. The earlier request for
-one hour (`include=current`) returned values for historical dates from another station
-set, 5 to 8 degrees Celsius too low at midday, and it is no longer used. A day request
+one hour (`include=current`) returned values for historical dates 5 to 8 degrees
+Celsius below the hourly timeline at midday, and it is no longer used. A day request
 bills 24 records per cell and day, even when the trip needs a few hours of it, so the
-larger cell keeps the number of cell-days of a trip small, and all 24 hours are cached at
-once. The stored plans of all stages are re-planned once because the cell size is part of
-the plan fingerprint.
+larger cell keeps the number of cell-days of a trip small, and the hours of the day that
+have ended are cached at once. The stored plans of all stages are re-planned once because
+the cell size is part of the plan fingerprint. Hours that have not ended are forecasts and
+are never cached. A stage with a planned hour that has ended and has no cache row of the current tag is
+reported as `needs_sync`, so the editor starts a sync that fetches the day again; hours
+that have not ended do not count. Cache rows carry a method tag (provider name plus
+method version) in the provider column and only rows with the current tag are read.
 
 ## Considered options
 

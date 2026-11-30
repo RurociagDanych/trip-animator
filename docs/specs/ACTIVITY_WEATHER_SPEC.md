@@ -91,11 +91,14 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - The timeline evaluator gains the weather state at the current moment, computed from the
   hourly samples of the active stage: temperature, wind speed and precipitation are
   linearly interpolated between the surrounding hours, wind direction is interpolated on
-  the circle, and the condition switches at the hour boundary.
+  the circle, and the condition switches at the hour boundary. After the last sample the
+  values of that sample hold for up to one hour, so the end of a stage that does not fall
+  on a full hour still shows weather.
 - Formatting follows `units`: degrees Celsius, km/h and mm in metric; degrees Fahrenheit,
   mph and inches in imperial.
 - Without a sample for the current moment the metric shows `--` with its unit, the same
-  way missing heart rate does today.
+  way missing heart rate does today. Hours without a cache row, including hours the
+  provider did not return, are left out of the served weather and show `--`.
 - Conditions come from the provider's icon field and map to a fixed icon set: clear,
   partly cloudy, cloudy, rain, snow, fog, wind, with day and night variants where the
   provider sends them. Unknown values show the cloudy icon. The visible label is the fixed
@@ -113,7 +116,8 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - The editor page starts a Weather Sync by itself when all of these hold: an enabled
   Statistics Panel uses a weather metric, the server reports weather as available, no sync
   is queued or running, and at least one stage has no ready weather (never synced or
-  `needs_sync`, for example after adding a stage or changing trims). Stages that are skipped
+  `needs_sync`, for example after adding a stage or changing trims, or when a planned
+  hour that has ended has no cache row). Stages that are skipped
   do not count. This covers ticking the checkbox and later stage changes while a weather
   metric stays selected.
 - The editor starts at most one sync per change of the stages within one visit to the
@@ -136,15 +140,28 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - For each stage with timestamps and GPS, the sync derives sample hours from the stage's
   Silver telemetry, honouring trims: every full UTC hour from the hour at or before the
   first point to the hour at or after the last point. The sample position is the point
-  closest in time to that hour, clamped to the first or last point at the ends.
+  closest in time to that hour, clamped to the first or last point at the ends. The
+  final hour is dropped when it is the only sample of its UTC day, so one interpolation
+  endpoint never bills a whole extra cell-day.
 - Each sample maps to a cache key: latitude and longitude rounded to 0.25 degrees (about
-  28 km) and the UTC hour. Keys already in the cache are not fetched again.
+  28 km north-south, less east-west) and the UTC hour. Longitude 180 and -180 share one
+  key. Only rows written under the current method tag count as cached.
 - The sync calls the provider once per missing cell and UTC day, with the cell coordinates,
-  and stores all 24 hours of that day as soon as the answer arrives, so a failed or
-  interrupted sync keeps its progress. A second stage in the same cell and day, in this or
+  and stores the hours of that day that the cache lacks and that have ended as soon as
+  the answer arrives, so a failed or interrupted sync keeps its progress. An hour the
+  provider left out gets an empty row once it ended at least 6 hours before the fetch, so
+  the day is complete and is not billed again; a younger missing hour and hours that have
+  not ended are not stored. A day is queued only when it lacks a planned hour that has
+  ended, and a sync never fetches a cell-day twice: a day with a current-tag row fetched
+  at or after the creation of the sync is skipped by the later slices of that sync.
+  Rows are inserted with a conflict-ignoring insert, so two workers fetching one day do
+  not fail each other. A second stage in the same cell and day, in this or
   another sync, needs no new call. One day fetch is the unit of work for the time budget.
 - The cell size is part of the stage plan fingerprint, so a change of the cell size marks
-  every stored plan as `needs_sync`.
+  every stored plan as `needs_sync`. A stage is also `needs_sync` while a planned hour that
+  has ended has no cache row of the current tag (an empty row counts as present), and its
+  cached rows are still served; hours that have not ended do not count. Cache rows carry a method tag in the provider
+  column; rows with another tag are ignored and replaced when their day is fetched.
 - A provider quota or rate-limit error ends the sync as failed with the code
   `quota_exhausted`; other provider errors end it with `provider_error`. Cached results
   stay.
@@ -156,8 +173,9 @@ comes from Visual Crossing and is credited next to the weather metrics.
 - One table holds the cache: latitude and longitude of the 0.25 degree cell and UTC hour
   as the key,
   then temperature in degrees Celsius, wind speed in km/h, wind direction in degrees,
-  precipitation in mm, the provider condition and icon, the provider name and the fetch
-  time. The table has no user or project columns.
+  precipitation in mm, the provider condition and icon, the method tag (in the provider
+  column) and the fetch time. An empty row (all values null) marks an ended hour that the
+  provider did not return; it is never served to clients. The table has no user or project columns.
 - Values are stored in metric units; conversion happens only for display.
 
 ### Weather provider
@@ -196,7 +214,8 @@ comes from Visual Crossing and is credited next to the weather metrics.
   film. Only an enabled Statistics Panel counts as using a weather metric: a disabled
   panel pins no weather and does not change the content hash. The resolved weather is part
   of the content hash only when a panel uses a weather metric, so other renders keep their
-  hash.
+  hash. The hash covers the pinned samples of each stage and not its sync state, which
+  changes with the clock.
 - Enqueueing a Server Render whose spec uses weather is rejected with 409 while the
   project's Weather Sync is queued or running, because the film would freeze the hours
   delivered so far. The quote stays allowed. The export panel shows the message.
@@ -272,7 +291,7 @@ comes from Visual Crossing and is credited next to the weather metrics.
 
 - Visual Crossing terms require the credit next to weather data on plans below Corporate.
 - One cell and UTC day costs 24 records. A three-day hiking trip crosses about 5 to 6 cell
-  and day pairs, so a first sync costs about 130 to 150 records. The free plan's daily
+  and day pairs, so a first sync costs 120 to 144 records. The free plan's daily
   record limit covers only a few such first syncs per day, so a paid Metered plan is
   advised for production. The shared cache makes repeated syncs and trips over the same
   cells and days free.

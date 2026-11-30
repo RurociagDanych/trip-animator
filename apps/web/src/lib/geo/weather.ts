@@ -91,8 +91,10 @@ function lastIndexAtOrBefore(hoursMs: Float64Array, ts: number): number {
  * Weather at one moment of one stage from its hourly samples.
  *
  * Numeric values are interpolated between the surrounding hours (wind direction along the
- * shortest arc); condition and icon come from the sample at or before the moment. Returns
- * null outside the sampled range, and never interpolates across a missing hour.
+ * shortest arc); condition and icon come from the sample at or before the moment. After the
+ * last sample the values of that sample hold for up to one hour, because the end of a stage
+ * rarely falls on a full hour. Returns null outside that range, and never interpolates
+ * across a missing hour.
  */
 export function evaluateActivityWeather(
   weather: ActivityWeatherOut | null | undefined,
@@ -116,7 +118,8 @@ export function evaluateActivityWeather(
   const b = nextMs !== null && nextMs - aMs <= HOUR_MS ? stage.samples[idx + 1]! : null;
 
   if (b === null) {
-    if (tsUtcMs !== aMs) {
+    const holdsPastLastSample = nextMs === null && tsUtcMs - aMs <= HOUR_MS;
+    if (tsUtcMs !== aMs && !holdsPastLastSample) {
       return null;
     }
     return evaluatedFromSample(a);

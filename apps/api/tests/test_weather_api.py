@@ -12,7 +12,7 @@ from test_postgres_concurrency import (  # noqa: F401  # registers isolated Post
 )
 from trip_api.db import AuditEvent, Stage, WeatherSyncJob
 from trip_api.deps import get_weather_provider
-from trip_api.weather_provider import WeatherQuotaError
+from trip_api.weather_provider import WEATHER_METHOD_TAG, WeatherQuotaError, WeatherRecord
 from weather_support import FakeProvider, World, make_gpx
 
 if TYPE_CHECKING:
@@ -266,7 +266,7 @@ def test_activity_weather_lists_hourly_cached_values_per_stage(api_harness: AppH
         "precipitation_mm": 0.0,
         "condition": "Clear",
         "icon": "clear-day",
-        "provider": "fake",
+        "provider": WEATHER_METHOD_TAG,
     }
 
 
@@ -438,3 +438,71 @@ def test_start_records_an_audit_event_without_the_provider_key(make_harness: Any
     assert events[0].project_id == world.project_id
     assert events[0].user_id == world.user.id
     assert "unit-test-secret-key" not in str(events[0].metadata_json)
+
+
+def test_activity_weather_leaves_out_an_hour_the_provider_left_out(
+    api_harness: AppHarness,
+) -> None:
+    class GapProvider(FakeProvider):
+        def fetch_day(self, lat: float, lon: float, day: Any) -> Any:
+            records = super().fetch_day(lat, lon, day)
+            records.pop(datetime(day.year, day.month, day.day, 9, tzinfo=UTC))
+            return records
+
+    _available(api_harness)
+    world = World(api_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    _start(world)
+    world.run(GapProvider())
+
+    body = world.client.get(f"/api/v1/projects/{world.project_id}/weather").json()
+
+    samples = {s["hour_utc"]: s for s in body["stages"][0]["samples"]}
+    assert body["stages"][0]["state"] == "ready"
+    assert sorted(samples) == [
+        "2026-06-19T08:00:00Z",
+        "2026-06-19T10:00:00Z",
+        "2026-06-19T11:00:00Z",
+    ]
+    assert samples["2026-06-19T10:00:00Z"]["temperature_c"] == 10.5
+
+
+def test_activity_weather_keeps_a_provider_row_that_has_only_some_values_null(
+    api_harness: AppHarness,
+) -> None:
+    class IconlessProvider(FakeProvider):
+        def fetch_day(self, lat: float, lon: float, day: Any) -> Any:
+            records = super().fetch_day(lat, lon, day)
+            hour = datetime(day.year, day.month, day.day, 9, tzinfo=UTC)
+            records[hour] = WeatherRecord(5.0, None, None, None, None, None)
+            return records
+
+    _available(api_harness)
+    world = World(api_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.01))
+    _start(world)
+    world.run(IconlessProvider())
+
+    body = world.client.get(f"/api/v1/projects/{world.project_id}/weather").json()
+
+    samples = {s["hour_utc"]: s for s in body["stages"][0]["samples"]}
+    assert samples["2026-06-19T09:00:00Z"]["temperature_c"] == 5.0
+    assert samples["2026-06-19T09:00:00Z"]["icon"] is None
+
+
+def test_activity_weather_reports_needs_sync_and_keeps_the_rows_when_ended_hours_are_missing(
+    api_harness: AppHarness,
+) -> None:
+    _available(api_harness)
+    world = World(api_harness)
+    world.add_stage(make_gpx(_START, 3, dlat=0.5))
+    _start(world)
+    world.run(FakeProvider(errors={3: WeatherQuotaError("quota")}))
+
+    body = world.client.get(f"/api/v1/projects/{world.project_id}/weather").json()
+
+    assert body["stages"][0]["state"] == "needs_sync"
+    assert [s["hour_utc"] for s in body["stages"][0]["samples"]] == [
+        "2026-06-19T08:00:00Z",
+        "2026-06-19T09:00:00Z",
+    ]

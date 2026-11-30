@@ -286,4 +286,39 @@ def test_build_provider_returns_visual_crossing_with_a_key() -> None:
     provider = build_weather_provider(Settings(app_env="test", visual_crossing_api_key=_KEY))
 
     assert isinstance(provider, VisualCrossingProvider)
-    assert provider.name == "visualcrossing"
+    assert provider.cache_tag == f"{provider.name}-{provider.method_version}"
+    assert provider.cache_tag == "visualcrossing-hourly-v1"
+
+
+def _epoch_body(*items: object) -> dict[str, object]:
+    return {"days": [{"hours": list(items)}]}
+
+
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", "-Infinity", "1e20", "99999999999999"])
+def test_an_invalid_epoch_is_skipped_like_a_missing_one(raw: str) -> None:
+    text = (
+        f'{{"days":[{{"hours":[{{"datetimeEpoch": {raw}, "temp": 1}},'
+        f' {{"datetimeEpoch": {_DAY_START + 10 * 3600}, "temp": 2}}]}}]}}'
+    )
+    provider = _provider(httpx.MockTransport(lambda r: httpx.Response(200, text=text)))
+
+    records = provider.fetch_day(1.0, 2.0, _day())
+
+    assert list(records) == [_hour_utc(10)]
+    assert records[_hour_utc(10)].temperature_c == 2.0
+
+
+@pytest.mark.parametrize("raw", ["NaN", "Infinity", "1e20", "99999999999999"])
+def test_a_response_with_only_invalid_epochs_is_a_provider_error(raw: str) -> None:
+    text = f'{{"days":[{{"hours":[{{"datetimeEpoch": {raw}, "temp": 1}}]}}]}}'
+    provider = _provider(httpx.MockTransport(lambda r: httpx.Response(200, text=text)))
+
+    with pytest.raises(WeatherProviderError):
+        provider.fetch_day(1.0, 2.0, _day())
+
+
+def test_an_epoch_inside_an_hour_is_truncated_to_the_hour_start() -> None:
+    body = _epoch_body({"datetimeEpoch": _DAY_START + 10 * 3600 + 25 * 60 + 30, "temp": 4.0})
+    provider = _provider(httpx.MockTransport(lambda r: httpx.Response(200, json=body)))
+
+    assert list(provider.fetch_day(1.0, 2.0, _day())) == [_hour_utc(10)]

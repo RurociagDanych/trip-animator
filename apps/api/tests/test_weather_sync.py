@@ -106,3 +106,41 @@ def test_cell_rounding_is_symmetric_around_zero_and_never_negative_zero(
     assert weather_cell(lat, lon) == cell
     assert str(weather_cell(lat, lon)[0]) == str(cell[0])
     assert str(weather_cell(lat, lon)[1]) == str(cell[1])
+
+
+def test_the_antimeridian_is_one_cell_for_both_signs() -> None:
+    assert weather_cell(10.0, 179.9) == weather_cell(10.0, -179.9) == (10.0, -180.0)
+    assert weather_cell(10.0, 180.0) == (10.0, -180.0)
+
+
+def test_cells_next_to_the_antimeridian_keep_their_own_keys() -> None:
+    assert weather_cell(10.0, 179.7)[1] == 179.75
+    assert weather_cell(10.0, -179.7)[1] == -179.75
+
+
+def test_a_trailing_hour_that_is_alone_on_the_next_utc_day_is_dropped() -> None:
+    points = [TrackSample(_t(21, 10), 47.0, 8.0), TrackSample(_t(23, 10), 47.1, 8.1)]
+
+    assert [s.hour for s in sample_hours(points)] == [_t(21), _t(22), _t(23)]
+
+
+def test_a_last_point_exactly_at_midnight_does_not_add_the_next_day() -> None:
+    points = [TrackSample(_t(22), 47.0, 8.0), TrackSample(_t(0, day=2), 47.1, 8.1)]
+
+    assert [s.hour for s in sample_hours(points)] == [_t(22), _t(23)]
+
+
+def test_trailing_hours_that_share_the_next_utc_day_are_kept() -> None:
+    points = [TrackSample(_t(22, 30), 47.0, 8.0), TrackSample(_t(0, 20, day=2), 47.1, 8.1)]
+
+    assert [s.hour for s in sample_hours(points)] == [_t(22), _t(23), _t(0, day=2), _t(1, day=2)]
+
+
+def test_a_stage_inside_one_late_hour_keeps_its_first_hour_only() -> None:
+    points = [TrackSample(_t(23, 10), 47.0, 8.0), TrackSample(_t(23, 40), 47.1, 8.1)]
+
+    assert [s.hour for s in sample_hours(points)] == [_t(23)]
+
+
+def test_a_single_point_on_the_hour_gives_one_sample() -> None:
+    assert [s.hour for s in sample_hours([TrackSample(_t(0, day=2), 47.0, 8.0)])] == [_t(0, day=2)]

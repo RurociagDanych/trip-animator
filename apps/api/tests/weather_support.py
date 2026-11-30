@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select
 from trip_api.db import WeatherCache, WeatherSyncJob
-from trip_api.weather_provider import WeatherRecord
+from trip_api.weather_provider import WEATHER_METHOD_TAG, WeatherRecord
 from trip_api.weather_sync import process_pending_weather_syncs
 
 if TYPE_CHECKING:
@@ -44,7 +44,7 @@ def make_gpx(
 
 @dataclass
 class FakeProvider:
-    name: str = "fake"
+    cache_tag: str = WEATHER_METHOD_TAG
     errors: dict[int, Exception] = field(default_factory=dict)
     on_call: Callable[[int], None] | None = None
     calls: list[tuple[float, float, date]] = field(default_factory=list)
@@ -92,6 +92,7 @@ class World:
         return uuid.UUID(response.json()["id"])
 
     def queue_sync(self, **overrides: Any) -> uuid.UUID:
+        overrides.setdefault("created_at", datetime.now(UTC))
         with self.harness.session_factory() as db:
             job = WeatherSyncJob(
                 project_id=self.project_id, owner_user_id=self.user.id, **overrides

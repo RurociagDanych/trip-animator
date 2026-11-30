@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal, cast
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import Table, and_, delete, or_, select
+from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import StaleDataError
@@ -28,6 +29,7 @@ from trip_api.weather_plan import (
     stage_fingerprint,
 )
 from trip_api.weather_provider import (
+    WEATHER_METHOD_TAG,
     WeatherProvider,
     WeatherProviderError,
     WeatherQuotaError,
@@ -42,12 +44,23 @@ DEFAULT_BUDGET_S = 20.0
 ACTIVE_STATUSES = ("queued", "running")
 
 
+_HOUR = timedelta(hours=1)
+# Provider data for an hour that just ended can lag, so a missing hour gets its permanent
+# empty row only after this long; a younger one is fetched again by a later sync.
+_PLACEHOLDER_AFTER = timedelta(hours=6)
+_CACHE_TABLE = cast(Table, WeatherCache.__table__)
+_EMPTY_RECORD = WeatherRecord(None, None, None, None, None, None)
+
 _CacheKey = tuple[float, float, datetime]
 _DayKey = tuple[float, float, date]
 
 
 def _key(sample: HourSample) -> _CacheKey:
     return (sample.lat_cell, sample.lon_cell, sample.hour)
+
+
+def _ended(hour: datetime, now: datetime) -> bool:
+    return hour + _HOUR <= now
 
 
 def _day_key(key: _CacheKey) -> _DayKey:
@@ -57,7 +70,7 @@ def _day_key(key: _CacheKey) -> _DayKey:
 def load_cached_weather(
     db: Session, samples: Sequence[HourSample]
 ) -> dict[_CacheKey, WeatherCache]:
-    """Return the cache rows that exist for the cells and hours of the samples."""
+    """Return the rows of the current method tag that exist for the samples' cells and hours."""
     if not samples:
         return {}
     wanted = {_key(s) for s in samples}
@@ -66,6 +79,7 @@ def load_cached_weather(
             WeatherCache.lat_cell.in_({k[0] for k in wanted}),
             WeatherCache.lon_cell.in_({k[1] for k in wanted}),
             WeatherCache.hour_utc.in_({k[2] for k in wanted}),
+            WeatherCache.provider == WEATHER_METHOD_TAG,
         )
     ).all()
     found: dict[_CacheKey, WeatherCache] = {}
@@ -175,10 +189,13 @@ def _run_job(
     provider: WeatherProvider | None,
     claim: _Claim,
     *,
+    now: datetime,
     should_stop: Callable[[], bool],
     budget_spent: Callable[[], bool],
 ) -> str:
     """Run one claimed job; returns succeeded, failed, requeued, lost or gone.
+
+    Only hours that ended before `now` are stored, so forecast values are never cached.
 
     Every database transaction is committed before the next provider call, so no row
     lock or open transaction spans network I/O. The job yields (requeued, attempt
@@ -191,6 +208,13 @@ def _run_job(
     created_at = ensure_utc(job.created_at)
     db.rollback()
     if provider is None:
+        return _fail(db, claim, "provider_error")
+    if provider.cache_tag != WEATHER_METHOD_TAG:
+        logger.error(
+            "Weather provider cache tag %s does not match the tag %s that readers use",
+            provider.cache_tag,
+            WEATHER_METHOD_TAG,
+        )
         return _fail(db, claim, "provider_error")
 
     stages = get_project_stages(db, project_id)
@@ -218,8 +242,10 @@ def _run_job(
     all_samples = [s for samples in plans.values() for s in samples]
     cached = set(load_cached_weather(db, all_samples))
     remaining: dict[uuid.UUID, set[_CacheKey]] = {
-        stage_id: {_key(s) for s in samples} - cached for stage_id, samples in plans.items()
+        stage_id: {_key(s) for s in samples if _ended(s.hour, now)} - cached
+        for stage_id, samples in plans.items()
     }
+    fetched_days = _days_fetched_since(db, created_at)
     owners: dict[_CacheKey, list[uuid.UUID]] = {}
     queue: list[_DayKey] = []
     queued: set[_DayKey] = set()
@@ -228,7 +254,12 @@ def _run_job(
             key = _key(sample)
             owners.setdefault(key, []).append(stage_id)
             day_key = _day_key(key)
-            if key not in cached and day_key not in queued:
+            if (
+                key not in cached
+                and _ended(sample.hour, now)
+                and day_key not in queued
+                and day_key not in fetched_days
+            ):
                 queued.add(day_key)
                 queue.append(day_key)
 
@@ -255,29 +286,20 @@ def _run_job(
             return _fail(db, claim, "provider_error")
         units += 1
 
-        for hour in records:
+        fetched_at = datetime.now(UTC)
+        rows = _day_rows(lat_cell, lon_cell, day, records, now, fetched_at)
+        for hour in rows:
             for stage_id in owners.get((lat_cell, lon_cell, hour), ()):
                 remaining[stage_id].discard((lat_cell, lon_cell, hour))
-        now = datetime.now(UTC)
         job = _load_job(db, claim)
         if job is None:
             db.rollback()
-            _store_unowned_day(db, lat_cell, lon_cell, records, provider.name, now)
+            _store_unowned_day(db, lat_cell, lon_cell, day, rows)
             return "lost"
         job.stages_done = done_count()
-        job.lease_expires_at = now + timedelta(seconds=WEATHER_LEASE_SECONDS)
-        _add_missing_hours(db, lat_cell, lon_cell, records, provider.name, now)
-        try:
-            db.commit()
-        except IntegrityError:
-            # Another sync stored the same day first; its rows are equivalent, keep progress.
-            db.rollback()
-            job = _load_job(db, claim)
-            if job is None:
-                return _lost(db)
-            job.stages_done = done_count()
-            job.lease_expires_at = now + timedelta(seconds=WEATHER_LEASE_SECONDS)
-            db.commit()
+        job.lease_expires_at = fetched_at + timedelta(seconds=WEATHER_LEASE_SECONDS)
+        _store_day(db, lat_cell, lon_cell, day, rows)
+        db.commit()
 
     job = _load_job(db, claim)
     if job is None:
@@ -287,6 +309,21 @@ def _run_job(
     job.claim_token = None
     db.commit()
     return "succeeded"
+
+
+def _days_fetched_since(db: Session, since: datetime) -> set[_DayKey]:
+    """Return the cell-days with a current-tag row fetched at or after `since`.
+
+    A job never fetches such a day again: an hour the provider left out stays without a
+    row for 6 hours, so the queue rebuilt by each resumed slice would bill the day again.
+    """
+    rows = db.execute(
+        select(WeatherCache.lat_cell, WeatherCache.lon_cell, WeatherCache.hour_utc).where(
+            WeatherCache.provider == WEATHER_METHOD_TAG, WeatherCache.fetched_at >= since
+        )
+    ).all()
+    db.commit()
+    return {_day_key((lat, lon, ensure_utc(hour))) for lat, lon, hour in rows}
 
 
 def _plan_is_current(plan: WeatherStagePlan | None, stage: Stage, job_created_at: datetime) -> bool:
@@ -360,69 +397,100 @@ def _load_plans(
     return plans, skipped
 
 
-def _cache_row(
+def _day_rows(
     lat_cell: float,
     lon_cell: float,
-    hour: datetime,
-    record: WeatherRecord,
-    provider_name: str,
-    now: datetime,
-) -> WeatherCache:
-    return WeatherCache(
-        lat_cell=lat_cell,
-        lon_cell=lon_cell,
-        hour_utc=hour,
-        temperature_c=record.temperature_c,
-        wind_speed_kmh=record.wind_speed_kmh,
-        wind_direction_deg=record.wind_direction_deg,
-        precipitation_mm=record.precipitation_mm,
-        condition=record.condition,
-        icon=record.icon,
-        provider=provider_name,
-        fetched_at=now,
-    )
+    day: date,
+    records: dict[datetime, WeatherRecord],
+    ended_before: datetime,
+    fetched_at: datetime,
+) -> dict[datetime, dict[str, object]]:
+    """Build the cache rows of a fetched day for the hours that ended by `ended_before`.
+
+    An hour the provider left out gets an empty row once it ended at least 6 hours before
+    `ended_before`, so the day counts as complete and later syncs do not bill it again. A
+    younger missing hour gets no row and is fetched again by a later sync.
+    """
+    midnight = datetime(day.year, day.month, day.day, tzinfo=UTC)
+    rows: dict[datetime, dict[str, object]] = {}
+    missing = 0
+    for offset in range(24):
+        hour = midnight + timedelta(hours=offset)
+        if not _ended(hour, ended_before):
+            break
+        record = records.get(hour)
+        if record is None:
+            if not _ended(hour + _PLACEHOLDER_AFTER, ended_before):
+                continue
+            missing += 1
+            record = _EMPTY_RECORD
+        rows[hour] = {
+            "lat_cell": lat_cell,
+            "lon_cell": lon_cell,
+            "hour_utc": hour,
+            "temperature_c": record.temperature_c,
+            "wind_speed_kmh": record.wind_speed_kmh,
+            "wind_direction_deg": record.wind_direction_deg,
+            "precipitation_mm": record.precipitation_mm,
+            "condition": record.condition,
+            "icon": record.icon,
+            "provider": WEATHER_METHOD_TAG,
+            "fetched_at": fetched_at,
+        }
+    if missing:
+        logger.warning(
+            "Weather provider left out %d ended hours of cell %s,%s on %s",
+            missing,
+            lat_cell,
+            lon_cell,
+            day.isoformat(),
+        )
+    return rows
 
 
-def _add_missing_hours(
+def _store_day(
     db: Session,
     lat_cell: float,
     lon_cell: float,
-    records: dict[datetime, WeatherRecord],
-    provider_name: str,
-    now: datetime,
+    day: date,
+    rows: dict[datetime, dict[str, object]],
 ) -> None:
-    """Add the fetched hours that the cache does not hold yet; cached rows stay as they are."""
-    stored = {
-        ensure_utc(hour)
-        for hour in db.scalars(
-            select(WeatherCache.hour_utc).where(
-                WeatherCache.lat_cell == lat_cell,
-                WeatherCache.lon_cell == lon_cell,
-                WeatherCache.hour_utc.in_(list(records)),
-            )
+    """Store a fetched day; hours that are already cached stay as they are.
+
+    Rows of the day written under another method tag are deleted first: they share the
+    primary key, are never read, and would block the insert. The insert skips existing
+    keys, so a worker that fetched the same day concurrently cannot fail this one.
+    """
+    if not rows:
+        return
+    midnight = datetime(day.year, day.month, day.day, tzinfo=UTC)
+    db.execute(
+        delete(WeatherCache).where(
+            WeatherCache.lat_cell == lat_cell,
+            WeatherCache.lon_cell == lon_cell,
+            WeatherCache.hour_utc >= midnight,
+            WeatherCache.hour_utc < midnight + 24 * _HOUR,
+            WeatherCache.provider != WEATHER_METHOD_TAG,
         )
-    }
-    db.add_all(
-        _cache_row(lat_cell, lon_cell, hour, record, provider_name, now)
-        for hour, record in records.items()
-        if hour not in stored
     )
+    if db.get_bind().dialect.name == "postgresql":
+        db.execute(
+            postgresql.insert(_CACHE_TABLE).values(list(rows.values())).on_conflict_do_nothing()
+        )
+    else:
+        db.execute(sqlite.insert(_CACHE_TABLE).values(list(rows.values())).on_conflict_do_nothing())
 
 
 def _store_unowned_day(
     db: Session,
     lat_cell: float,
     lon_cell: float,
-    records: dict[datetime, WeatherRecord],
-    provider_name: str,
-    now: datetime,
+    day: date,
+    rows: dict[datetime, dict[str, object]],
 ) -> None:
-    """Keep the 24 billed records that a worker fetched just before it lost its job."""
-    _add_missing_hours(db, lat_cell, lon_cell, records, provider_name, now)
-    try:
-        db.commit()
-    except IntegrityError:
-        db.rollback()
+    """Keep the billed day that a worker fetched just before it lost its job."""
+    _store_day(db, lat_cell, lon_cell, day, rows)
+    db.commit()
 
 
 def _fail(db: Session, claim: _Claim, error_code: str) -> str:
@@ -475,6 +543,7 @@ def process_pending_weather_syncs(
                 store,
                 provider,
                 claim,
+                now=current,
                 should_stop=stop,
                 budget_spent=lambda: clock() >= deadline,
             )
@@ -499,12 +568,18 @@ class StageWeather:
     rows: list[WeatherCache]
 
 
-def load_stage_weather(db: Session, stages: Sequence[Stage]) -> list[StageWeather]:
+def load_stage_weather(
+    db: Session, stages: Sequence[Stage], *, now: datetime | None = None
+) -> list[StageWeather]:
     """Return the cached hourly weather of each stage from its stored Weather Sync plan.
 
-    Never reads Silver. A stage with no plan, or whose plan fingerprint no longer matches
-    the stage, is `needs_sync`. Hours the provider has not delivered yet are left out.
+    Never reads Silver. A stage with no plan, whose plan fingerprint no longer matches the
+    stage, or that has a sample hour which ended before `now` (default: the current time)
+    without a cache row of the current method tag is `needs_sync`; its cached rows are
+    still returned. An empty row counts as cached. Hours that have not ended are not
+    expected and do not make a stage `needs_sync`.
     """
+    current = ensure_utc(now) if now is not None else datetime.now(UTC)
     ids = [s.id for s in stages]
     plans = {
         plan.stage_id: plan
@@ -518,22 +593,27 @@ def load_stage_weather(db: Session, stages: Sequence[Stage]) -> list[StageWeathe
         and plan.fingerprint == stage_fingerprint(s)
     }
     rows_by_stage: dict[uuid.UUID, list[WeatherCache]] = {stage_id: [] for stage_id in ready}
+    incomplete: set[uuid.UUID] = set()
     if ready:
         joined = db.execute(
-            select(WeatherStageSample.stage_id, WeatherCache)
-            .join(
+            select(WeatherStageSample.stage_id, WeatherStageSample.hour_utc, WeatherCache)
+            .outerjoin(
                 WeatherCache,
                 and_(
                     WeatherCache.lat_cell == WeatherStageSample.lat_cell,
                     WeatherCache.lon_cell == WeatherStageSample.lon_cell,
                     WeatherCache.hour_utc == WeatherStageSample.hour_utc,
+                    WeatherCache.provider == WEATHER_METHOD_TAG,
                 ),
             )
             .where(WeatherStageSample.stage_id.in_(list(ready)))
             .order_by(WeatherStageSample.stage_id, WeatherStageSample.hour_utc)
         )
-        for stage_id, cache_row in joined:
-            rows_by_stage[stage_id].append(cache_row)
+        for stage_id, hour_utc, cache_row in joined:
+            if cache_row is not None:
+                rows_by_stage[stage_id].append(cache_row)
+            elif _ended(ensure_utc(hour_utc), current):
+                incomplete.add(stage_id)
 
     result: list[StageWeather] = []
     for stage in stages:
@@ -543,5 +623,8 @@ def load_stage_weather(db: Session, stages: Sequence[Stage]) -> list[StageWeathe
         elif plan.skip_reason is not None:
             result.append(StageWeather(stage, "skipped", cast(SkipReason, plan.skip_reason), []))
         else:
-            result.append(StageWeather(stage, "ready", None, rows_by_stage[stage.id]))
+            state: Literal["ready", "needs_sync"] = (
+                "needs_sync" if stage.id in incomplete else "ready"
+            )
+            result.append(StageWeather(stage, state, None, rows_by_stage[stage.id]))
     return result
