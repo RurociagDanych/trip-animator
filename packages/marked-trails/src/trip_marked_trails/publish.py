@@ -227,6 +227,9 @@ def validate_build(
         )
 
 
+_REQUIRED_SUMMIT_COLUMNS = ("osm_id", "name", "kind", "lat", "lon")
+
+
 def _summit_name_rows(path: Path) -> int:
     try:
         schema = pq.read_schema(path)
@@ -237,6 +240,13 @@ def _summit_name_rows(path: Path) -> int:
         raise ValidationError(
             f"Summit Names file {path.name} does not have the expected columns: {schema}"
         )
+    required = pq.read_table(path, columns=list(_REQUIRED_SUMMIT_COLUMNS))
+    for column in _REQUIRED_SUMMIT_COLUMNS:
+        nulls = required.column(column).null_count
+        if nulls:
+            raise ValidationError(
+                f"Summit Names file {path.name} has {nulls} empty values in column {column}"
+            )
     return rows
 
 

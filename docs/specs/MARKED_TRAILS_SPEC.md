@@ -2,7 +2,7 @@
 
 > Purpose: Specify the Marked Trail overlay, its tile build and publication, and its use in the editor and in rendered films.
 > Audience: contributors, reviewers.
-> Last reviewed: 2026-11-28.
+> Last reviewed: 2026-11-30.
 
 - Problem Statement
 - Solution
@@ -143,4 +143,4 @@ Proposed seams, to be confirmed:
 - The second `tags-filter` and export for Summit Names, measured on the 350 MB Slovakia extract with the builder image at one CPU and 3 GiB, took 20 to 32 s over three runs (the trail filter took 56 to 102 s in the same runs). Scaled by size to the 35.6 GB Europe file this is an estimate of about 35 to 55 minutes on top of the Europe build; it is not a measured Europe run.
 - Estimates for Europe, not measured: 2 to 4 hours per build and a file of 0.8 to 1.6 GB before the zoom cuts. The first full build has to confirm the size budget; the measured VPS run above is the reason the estimate is no longer assumed to hold on the VPS.
 - Estimated AWS cost at current traffic: below $1 per month for S3 storage and requests, with CloudFront inside its free tier.
-- Fargate cost, us-east-1 on-demand prices from the AWS Price List API on 2026-11-28: 4 vCPU at 0.04048 USD/h, 16 GB at 0.004445 USD/GB-h, 30 GB of ephemeral storage above the 20 GB included at 0.000111 USD/GB-h and one public IPv4 address at 0.005 USD/h. That is about 0.24 USD per hour, so a 2 to 4 hour Europe build costs about 0.48 to 0.97 USD. Fargate has no free tier. The Europe estimate above is not measured yet.
+- Fargate cost, us-east-1 on-demand prices from the AWS Price List API on 2026-11-28: 4 vCPU at 0.04048 USD/h, 16 GB at 0.004445 USD/GB-h, 30 GB of ephemeral storage above the 20 GB included at 0.000111 USD/GB-h and one public IPv4 address at 0.005 USD/h. That is about 0.24 USD per hour, so a 2 to 4 hour Europe build costs about 0.48 to 0.97 USD. The Summit Names step adds an estimated 35 to 55 minutes, about 0.14 to 0.22 USD. Fargate has no free tier. The Europe estimate above is not measured yet.

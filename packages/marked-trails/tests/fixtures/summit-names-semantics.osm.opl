@@ -6,4 +6,6 @@ n5 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Thighway=path,mountain_pass=yes,name=Roa
 n6 v1 dV c1 t2026-01-01T00:00:00Z i1 uX T x1.0 y42.0
 n7 v1 dV c1 t2026-01-01T00:00:00Z i1 uX T x1.1 y42.1
 n8 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=volcano,name=Volc x1.2 y42.2
+n11 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=saddle,name=Plain%20%Saddle,ele=2499%2c%5 x2.1 y43.1
+n12 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=peak,mountain_pass=yes,name=Peak%20%Pass x2.2 y43.2
 w10 v1 dV c1 t2026-01-01T00:00:00Z i1 uX Tnatural=peak,name=WayPeak Nn6,n7

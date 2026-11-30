@@ -559,7 +559,7 @@ def test_builder_image_extracts_only_named_peak_saddle_and_pass_nodes(
     assert result.returncode == 0, result.stderr[-4000:]
 
     summary = json.loads(result.stdout.strip().splitlines()[-1])
-    assert summary["count"] == 3
+    assert summary["count"] == 5
     assert summary["left_over"] == []
     assert summary["rows"] == [
         {
@@ -579,4 +579,13 @@ def test_builder_image_extracts_only_named_peak_saddle_and_pass_nodes(
             "lon": 1.9,
             "ele_m": None,
         },
+        {
+            "osm_id": 11,
+            "name": "Plain Saddle",
+            "kind": "saddle",
+            "lat": 43.1,
+            "lon": 2.1,
+            "ele_m": 2499.5,
+        },
+        {"osm_id": 12, "name": "Peak Pass", "kind": "pass", "lat": 43.2, "lon": 2.2, "ele_m": None},
     ]

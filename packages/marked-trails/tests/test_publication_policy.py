@@ -460,6 +460,7 @@ def test_pointer_with_matching_summit_names_is_accepted_and_pruned_around(
         {"summit_names_size_bytes": None},
         {"summit_names_sha256": None},
         {"summit_names_key": None},
+        {"summit_names_key": None, "summit_names_size_bytes": None, "summit_names_sha256": None},
     ],
     ids=[
         "key-of-another-build",
@@ -467,6 +468,7 @@ def test_pointer_with_matching_summit_names_is_accepted_and_pruned_around(
         "size-missing",
         "sha-missing",
         "key-missing-but-others-set",
+        "count-only",
     ],
 )
 def test_pointer_with_inconsistent_summit_fields_deletes_nothing_and_fails(
@@ -502,11 +504,17 @@ def test_pointer_naming_a_missing_summit_names_object_deletes_nothing_and_fails(
 ) -> None:
     pointer_before = seed_published_with_summit_names(tmp_path)
     LocalObjectStore(tmp_path / "store").delete("builds/2026-11-02/summit_names.parquet")
+    calls: list[str] = []
 
-    assert publish(tmp_path, "2026-11-03", build_of(1000, summit_count=3)) == 1
+    def build(region: str, work_dir: Path) -> BuildArtifact:
+        calls.append(region)
+        return build_of(1000, summit_count=3)(region, work_dir)
+
+    assert publish(tmp_path, "2026-11-03", build) == 1
 
     assert (tmp_path / "store" / "current.json").read_bytes() == pointer_before
     assert build_ids(tmp_path) == ["2026-11-01", "2026-11-02"]
+    assert calls == []
 
 
 def test_summit_names_file_with_a_wrong_column_is_rejected(tmp_path: Path) -> None:
@@ -690,3 +698,25 @@ def test_failed_pointer_write_is_logged_as_possibly_changed(
     assert publish(tmp_path, "2026-11-03", build_of(1000)) == 1
 
     assert "published pointer may have changed" in caplog.text
+
+
+def test_summit_names_file_with_a_null_required_value_is_rejected(tmp_path: Path) -> None:
+    from trip_marked_trails.summit_names import SUMMIT_SCHEMA
+
+    nulled = tmp_path / "nulled.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "osm_id": [1, 2],
+                "name": ["A", None],
+                "kind": ["peak", "peak"],
+                "lat": [1.0, 2.0],
+                "lon": [1.0, 2.0],
+                "ele_m": [None, None],
+            },
+            schema=SUMMIT_SCHEMA,
+        ),
+        nulled,
+    )
+
+    assert publish(tmp_path, "2026-11-01", build_of(1000, summit_file=nulled.read_bytes())) == 1
