@@ -117,6 +117,34 @@ def _categorize_fiets(fiets_score: float) -> ClimbCategory:
     return "Cat 4"
 
 
+def _track_with_tail(
+    s_idx: int,
+    e_idx: int,
+    lat_arr: np.ndarray,
+    lon_arr: np.ndarray,
+    dist_arr: np.ndarray,
+    seg_arr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Track of a Climb plus the first `SUMMIT_NAME_TRACK_TAIL_M` after it.
+
+    The segment that crosses the limit is cut at exactly the limit, so a sparse track does not
+    reach further than the tail.
+    """
+    limit = dist_arr[e_idx] + SUMMIT_NAME_TRACK_TAIL_M
+    last = int(np.searchsorted(dist_arr, limit))
+    if last >= len(dist_arr):
+        return lat_arr[s_idx:], lon_arr[s_idx:], seg_arr[s_idx:]
+    lat = lat_arr[s_idx : last + 1].copy()
+    lon = lon_arr[s_idx : last + 1].copy()
+    seg = seg_arr[s_idx : last + 1]
+    span = dist_arr[last] - dist_arr[last - 1]
+    if dist_arr[last] > limit and seg_arr[last] == seg_arr[last - 1] and span > 0.0:
+        frac = (limit - dist_arr[last - 1]) / span
+        lat[-1] = lat_arr[last - 1] + frac * (lat_arr[last] - lat_arr[last - 1])
+        lon[-1] = lon_arr[last - 1] + frac * (lon_arr[last] - lon_arr[last - 1])
+    return lat, lon, seg
+
+
 def _detect_climbs(
     *,
     stage_id: str,
@@ -216,15 +244,17 @@ def _detect_climbs(
 
         fiets = (climb_dist / 1000.0) * (avg_grade**2)
         category = _categorize_fiets(fiets)
-        tail_end = int(np.searchsorted(dist_arr, dist_arr[e_idx] + SUMMIT_NAME_TRACK_TAIL_M)) + 1
+        track_lat, track_lon, track_seg = _track_with_tail(
+            s_idx, e_idx, lat_arr, lon_arr, dist_arr, seg_arr
+        )
         matched = match_summit_name(
             summit_names,
             summit_lat=summit_lat,
             summit_lon=summit_lon,
             summit_elev_m=summit_elev,
-            track_lat=lat_arr[s_idx:tail_end],
-            track_lon=lon_arr[s_idx:tail_end],
-            track_segment=seg_arr[s_idx:tail_end],
+            track_lat=track_lat,
+            track_lon=track_lon,
+            track_segment=track_seg,
         )
         summit_name = matched.name if matched is not None else None
         summit_kinds.append(matched.kind if matched is not None else None)

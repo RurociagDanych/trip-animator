@@ -5,7 +5,7 @@ from pathlib import Path
 import duckdb
 import pytest
 import yaml
-from summit_support import Feature, write_climb_stage, write_summit_names
+from summit_support import Feature, write_climb_stage, write_gap_stage, write_summit_names
 from trip_telemetry import (
     SUMMIT_NAME_CANDIDATE_RADIUS_M,
     SUMMIT_NAME_PEAK_ELEVATION_TOLERANCE_M,
@@ -137,3 +137,84 @@ def test_run_dbt_gold_build_refuses_unsafe_summit_names_path(tmp_path: Path) -> 
         run_dbt_gold_build(
             tmp_path / "*.parquet", tmp_path / "gold", summit_names_path=tmp_path / "a'b.parquet"
         )
+
+
+def test_dbt_matches_python_on_multi_climb_loop_gap_and_clipped_tail_stages(
+    tmp_path: Path,
+) -> None:
+    silver_dir = tmp_path / "silver"
+    stages = {
+        "multi": write_climb_stage(
+            silver_dir,
+            stage_id="multi",
+            stage_index=0,
+            legs=[(3600.0, 3000.0, 30, 1000.0), (7200.0, 3000.0, 40, 1300.0)],
+        ),
+        "sym-tie": write_climb_stage(silver_dir, stage_id="sym-tie", stage_index=1),
+        "loop": write_climb_stage(
+            silver_dir,
+            stage_id="loop",
+            stage_index=2,
+            legs=[
+                (5000.0, 0.0, 20, 1150.0),
+                (5000.0, 200.0, 3, 1150.0),
+                (3000.0, 200.0, 25, 1100.0),
+            ],
+        ),
+        "bounds": write_climb_stage(silver_dir, stage_id="bounds", stage_index=3),
+        "gap": write_gap_stage(silver_dir, stage_id="gap", stage_index=4),
+        "clipped-tail": write_climb_stage(
+            silver_dir,
+            stage_id="clipped-tail",
+            stage_index=5,
+            legs=[(SUMMIT + 800.0, 0.0, 10, 1200.0), (SUMMIT - 600.0, 300.0, 1, 1100.0)],
+        ),
+    }
+    elev = extract_stage_highlights(stages["bounds"], stage_id="bounds").climbs[0].summit_elev_m
+    features = [
+        Feature(1, "Summit one", "pass", SUMMIT, 40.0, None, 0),
+        Feature(2, "Summit two", "saddle", 7200.0, 3040.0, None, 0),
+        Feature(3, "West pass", "pass", SUMMIT - 100.0, -73.0, None, 1),
+        Feature(4, "East pass", "pass", SUMMIT - 100.0, 73.0, None, 1),
+        Feature(5, "Loop peak", "peak", SUMMIT + 100.0, 200.0, None, 2),
+        Feature(6, "Peak plus 30", "peak", SUMMIT, 10.0, elev + 30.0, 3),
+        Feature(7, "Gap saddle", "saddle", SUMMIT, 200.0, None, 4),
+        Feature(8, "Clipped away", "pass", SUMMIT, 171.4, None, 5),
+    ]
+    names_path = write_summit_names(tmp_path / "summit_names.parquet", features)
+    names = SummitNames.from_parquet(names_path, "2026-11-30")
+
+    python_result: dict[str, tuple[list[tuple[str | None, float]], list[str]]] = {}
+    for stage_id, path in stages.items():
+        bundle = extract_stage_highlights(path, stage_id=stage_id, summit_names=names)
+        python_result[stage_id] = (
+            [(c.summit_name, c.summit_elev_m) for c in bundle.climbs],
+            list(bundle.geo_context.passes),
+        )
+
+    result = run_dbt_gold_build(
+        silver_dir / "*.parquet", tmp_path / "gold", summit_names_path=names_path
+    )
+    con = duckdb.connect(str(result["duckdb_path"]), read_only=True)
+    try:
+        dbt_climbs: dict[str, list[tuple[str | None, float]]] = {s: [] for s in stages}
+        for stage_id, summit_name, summit_elev in con.execute(
+            "SELECT stage_id, summit_name, summit_elev_m FROM fct_climbs ORDER BY climb_id"
+        ).fetchall():
+            dbt_climbs[stage_id].append((summit_name, summit_elev))
+        dbt_passes = {
+            stage_id: list(passes)
+            for stage_id, passes in con.execute(
+                "SELECT stage_id, passes FROM mart_stage_geo_context"
+            ).fetchall()
+        }
+    finally:
+        con.close()
+
+    for stage_id in stages:
+        assert (dbt_climbs[stage_id], dbt_passes[stage_id]) == python_result[stage_id], stage_id
+    assert [name for name, _ in python_result["multi"][0]] == ["Summit one", "Summit two"]
+    assert python_result["sym-tie"][0][0][0] == "West pass"
+    assert python_result["loop"][0][0][0] is None
+    assert python_result["bounds"][0][0][0] == "Peak plus 30"
+    assert python_result["clipped-tail"][0][0][0] is None

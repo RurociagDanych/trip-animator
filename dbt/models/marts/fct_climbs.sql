@@ -165,24 +165,50 @@ climb_candidates AS (
           OR ABS(f.ele_m - s.summit_elev_m) <= {{ var("summit_name_peak_elevation_tolerance_m") }}
       )
 ),
-segment_geometry AS (
+candidate_segments AS (
     SELECT
         c.stage_id,
         c.climb_idx,
         c.osm_id,
         c.name,
         c.kind_rank,
-        (c.f_lon - c.summit_lon) * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(c.summit_lat)) AS px,
-        (c.f_lat - c.summit_lat) * RADIANS(1.0) * {{ var("earth_radius_m") }} AS py,
-        (g.start_lon - c.summit_lon) * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(c.summit_lat)) AS sx,
-        (g.start_lat - c.summit_lat) * RADIANS(1.0) * {{ var("earth_radius_m") }} AS sy,
-        (g.next_lon - c.summit_lon) * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(c.summit_lat)) AS ex,
-        (g.next_lat - c.summit_lat) * RADIANS(1.0) * {{ var("earth_radius_m") }} AS ey
+        c.summit_lat,
+        c.summit_lon,
+        c.f_lat,
+        c.f_lon,
+        g.start_lat,
+        g.start_lon,
+        g.next_lat,
+        g.next_lon,
+        CASE
+            WHEN g.next_rel_m > c.end_dist_m + {{ var("summit_name_track_tail_m") }}
+                 AND g.next_rel_m > g.start_rel_m
+            THEN (c.end_dist_m + {{ var("summit_name_track_tail_m") }} - g.start_rel_m)
+                 / (g.next_rel_m - g.start_rel_m)
+            ELSE 1.0
+        END AS clip
     FROM climb_candidates AS c
     JOIN track_segments AS g
       ON g.stage_id = c.stage_id
      AND g.next_rel_m >= c.start_dist_m
      AND g.start_rel_m < c.end_dist_m + {{ var("summit_name_track_tail_m") }}
+),
+segment_geometry AS (
+    SELECT
+        stage_id,
+        climb_idx,
+        osm_id,
+        name,
+        kind_rank,
+        (f_lon - summit_lon) * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(summit_lat)) AS px,
+        (f_lat - summit_lat) * RADIANS(1.0) * {{ var("earth_radius_m") }} AS py,
+        (start_lon - summit_lon) * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(summit_lat)) AS sx,
+        (start_lat - summit_lat) * RADIANS(1.0) * {{ var("earth_radius_m") }} AS sy,
+        (start_lon + clip * (next_lon - start_lon) - summit_lon)
+            * RADIANS(1.0) * {{ var("earth_radius_m") }} * COS(RADIANS(summit_lat)) AS ex,
+        (start_lat + clip * (next_lat - start_lat) - summit_lat)
+            * RADIANS(1.0) * {{ var("earth_radius_m") }} AS ey
+    FROM candidate_segments
 ),
 segment_projection AS (
     SELECT

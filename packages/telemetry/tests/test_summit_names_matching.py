@@ -2,12 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pytest
-from summit_support import Feature, write_climb_stage, write_summit_names
+from summit_support import Feature, offset_latlon, write_climb_stage, write_summit_names
 from trip_telemetry import (
     SummitNames,
     build_stage_events_parquet,
     extract_stage_highlights,
+    match_summit_name,
     read_stage_events_parquet,
 )
 
@@ -168,3 +170,42 @@ def test_geo_context_passes_are_summit_names_of_pass_and_saddle_climbs(
     assert as_saddle.geo_context.passes == ["Sella B"]
     assert as_peak.geo_context.passes == []
     assert as_peak.climbs[0].summit_name == "Monte C"
+
+
+def test_tail_is_clipped_at_one_km_inside_a_long_segment(tmp_path: Path) -> None:
+    stage = write_climb_stage(
+        tmp_path,
+        legs=[
+            (SUMMIT_NORTH_M + 800.0, 0.0, 10, 1200.0),
+            (SUMMIT_NORTH_M - 600.0, 300.0, 1, 1100.0),
+        ],
+    )
+    on_far_part = _names(tmp_path, [Feature(1, "Far part", "pass", SUMMIT_NORTH_M, 171.4, None)])
+    on_clipped_part = _names(
+        tmp_path, [Feature(1, "Near part", "pass", SUMMIT_NORTH_M + 300.0, 30.0, None)]
+    )
+    assert _highlights(stage, on_far_part).climbs[0].summit_name is None
+    assert _highlights(stage, on_clipped_part).climbs[0].summit_name == "Near part"
+
+
+def _match(names: SummitNames, lats: list[float], lons: list[float]) -> str | None:
+    lat, lon = offset_latlon(SUMMIT_NORTH_M, 0.0)
+    found = match_summit_name(
+        names,
+        summit_lat=lat,
+        summit_lon=lon,
+        summit_elev_m=1250.0,
+        track_lat=np.array(lats),
+        track_lon=np.array(lons),
+        track_segment=np.zeros(len(lats), dtype=np.int64),
+    )
+    return found.name if found is not None else None
+
+
+def test_nan_track_points_are_skipped(tmp_path: Path) -> None:
+    names = _names(tmp_path, [Feature(1, "On track", "pass", SUMMIT_NORTH_M - 100.0, 0.0, None)])
+    south = offset_latlon(SUMMIT_NORTH_M - 300.0, 0.0)
+    north = offset_latlon(SUMMIT_NORTH_M + 100.0, 0.0)
+    nan = float("nan")
+    assert _match(names, [south[0], nan, north[0]], [south[1], nan, north[1]]) == "On track"
+    assert _match(names, [nan, nan], [nan, nan]) is None

@@ -115,3 +115,41 @@ def write_climb_stage(
     )
     df, _ = build_silver_dataframe(track, trip_id="trip-summit", stage_id=stage_id)
     return write_silver_parquet(df, tmp_path / f"{stage_id}.parquet")
+
+
+def write_gap_stage(tmp_path: Path, *, stage_id: str = "stage-gap", stage_index: int = 0) -> Path:
+    """Silver Parquet of a climb followed by a GPS gap that jumps 400 m east, then a descent."""
+    t0 = datetime(2001, 7, 15, 12, 0, 0, tzinfo=UTC)
+    pts: list[TrackPoint] = []
+    for i in range(40):
+        frac = i / 39
+        lat, lon = offset_latlon(frac * 3600.0, 0.0, stage_index)
+        pts.append(
+            TrackPoint(
+                lat=lat,
+                lon=lon,
+                elev_m=1000.0 + frac * 250.0,
+                ts_utc=t0 + timedelta(seconds=30 * i),
+                segment_idx=0,
+            )
+        )
+    for k in range(1, 20):
+        lat, lon = offset_latlon(3600.0 - k * 40.0, 400.0 + k * 5.0, stage_index)
+        pts.append(
+            TrackPoint(
+                lat=lat,
+                lon=lon,
+                elev_m=1250.0 - k * 3.0,
+                ts_utc=t0 + timedelta(seconds=30 * (40 + k)),
+                segment_idx=1,
+            )
+        )
+    track = ParsedTrack(
+        points=pts,
+        point_count=len(pts),
+        segment_count=2,
+        has_timestamps=True,
+        has_elevation=True,
+    )
+    df, _ = build_silver_dataframe(track, trip_id="trip-summit", stage_id=stage_id)
+    return write_silver_parquet(df, tmp_path / f"{stage_id}.parquet")

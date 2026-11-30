@@ -195,13 +195,23 @@ def match_summit_name(
     """Pick the Summit Name of a Climb, or None.
 
     The track arrays hold the points of the Climb and of the 1 km after it (see
-    `SUMMIT_NAME_TRACK_TAIL_M`); the last point only closes the last segment. A feature must
+    `SUMMIT_NAME_TRACK_TAIL_M`); the last point only closes the last segment. Points with a
+    NaN coordinate are skipped. A feature must
     lie within `SUMMIT_NAME_CANDIDATE_RADIUS_M` of the Climb Summit and within
     `SUMMIT_NAME_TRACK_RADIUS_M` of the track; a peak with an elevation must also be within
     `SUMMIT_NAME_PEAK_ELEVATION_TOLERANCE_M` of the summit elevation. The feature closest to
     the track wins; ties go to pass, saddle, then peak.
     """
-    if len(names) == 0 or track_lat.size == 0:
+    if len(names) == 0:
+        return None
+    finite = np.isfinite(track_lat) & np.isfinite(track_lon)
+    if not finite.all():
+        track_lat, track_lon, track_segment = (
+            track_lat[finite],
+            track_lon[finite],
+            track_segment[finite],
+        )
+    if track_lat.size == 0:
         return None
     candidates = names.near(summit_lat, summit_lon, SUMMIT_NAME_CANDIDATE_RADIUS_M)
     if not candidates:
