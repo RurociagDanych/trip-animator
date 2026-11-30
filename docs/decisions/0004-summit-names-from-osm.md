@@ -39,17 +39,17 @@ on most routes.
   language.
 - Summit Names come from OpenStreetMap (`natural=peak`, `natural=saddle`,
   `mountain_pass=yes` with a name), extracted by the same country-by-country Geofabrik
-  build that produces the Marked Trail tiles. The build publishes the reference file to the
-  shared object store next to the tiles, and Airflow downloads it before a dbt run when its
-  version changed. The lookup is part of the data pipeline, so renders never need the
-  network.
+  build that produces the Marked Trail tiles, and published in the same build prefix, so
+  one build id covers both. The API, the render worker and the dbt run load the file of a
+  build once and cache it locally. Climb Summits are matched while Climbs are computed,
+  before a render starts, so renders never need the network.
 - Coverage is the Europe of that build. The built-in list of 70 passes is removed.
 - The pin label shows the Summit Name cut to about 18 characters, hidden while the same
   Climb's callout is visible; when two pin labels overlap, the harder Climb (by category)
   keeps its label. The callout width follows the name, from 136 to 200 px, estimated by one
   function shared by the layout and the export.
-- A new version of the reference file recomputes the Climbs of all stages on the next dbt
-  run, so existing projects get Summit Names without user action.
+- Cached Climbs remember the build they were computed with and are recomputed on their next
+  read after a new build, so existing projects get Summit Names without user action.
 
 ## Considered options
 
