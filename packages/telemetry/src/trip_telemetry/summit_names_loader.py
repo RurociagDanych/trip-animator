@@ -123,14 +123,15 @@ class SummitNamesLoader:
     against. At most `KEPT_BUILDS` builds stay on disk and in memory; the least recently used
     one goes first and a build in use never does. The size and SHA-256 that `current.json`
     (or a render pin) carries are checked on every download and on every cached file that is
-    loaded.
+    loaded. A build adopted from disk without the pointer is checked against its own
+    `verified.json` instead, which relies on build ids never being reused.
 
     No network call happens while the state lock is held, and `current()` never waits for one:
     `current.json` is read (at most every `reload_interval_s`) and new files are downloaded by
     one background refresh, single-flight per build id. The first call, and every refresh
     that cannot read the pointer while nothing is loaded, use the newest build in the cache
-    whose file still matches its `verified.json`; the cache directory is private to the
-    service user, which is what makes that record trustworthy. Without such a build,
+    whose file still matches its `verified.json`, from disk only and never by downloading. The
+    cache directory is private to the service user, which is what makes that record trustworthy. Without such a build,
     `current()` returns empty names marked `pending` until the first one is verified. A failed
     download of a build is retried with exponential backoff. Without a base URL, or when the
     pointer names no usable build, the result is `SummitNames.empty()` and not pending. A

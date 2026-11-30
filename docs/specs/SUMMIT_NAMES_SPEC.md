@@ -96,13 +96,16 @@ elevation, because the list is used to seek the film. The editor keeps showing c
   build id, with total deadlines. Callers get the newest verified build in memory; before the
   first one is verified they get no names and must not store what they compute. Size and
   SHA-256 from the pointer or the pin are checked on download and on every cached file, a
-  failed download backs off from 60 s to 10 min, and a pointer with another `schema_version`
+  failed download of the current build backs off from 60 s to 10 min (a pinned load makes 3 attempts with 1 s and 2 s pauses instead), and a pointer with another `schema_version`
   gives no features. A 404 pointer keeps the last good build and logs a warning. A build
   folder records the verified size and SHA-256 next to the file; at start and whenever the
-  pointer cannot be read, the newest build whose file still matches that record is used, so a
-  store that is down does not remove names the service already has. A pointer whose build id
+  pointer cannot be read, the newest build whose file still matches that record is adopted
+  from disk without any download, so a store that is down does not remove names the service
+  already has. The record, not the pointer, vouches for an adopted build; that relies on
+  build ids never being reused. A pointer whose build id
   is not valid for a render pin is rejected with the same check. A pinned load that fails for
-  any reason other than a missing file raises a retryable error instead of returning no names.
+  any reason other than a missing file (404 or 403) raises a retryable error with a clear
+  message instead of returning no names.
 - The local cache is a per-user directory, or a volume in compose, never a shared `/tmp`.
 - Without a base URL, a published build or a Summit Names file in the build, the loader
   returns no features and the app shows no Summit Names. This is not an error.
@@ -148,8 +151,9 @@ elevation, because the list is used to seek the film. The editor keeps showing c
   SHA-256) when it is quoted or enqueued, whether or not trail types are selected. The pin
   is part of the render content hash, so a new build never reuses an older film. The worker
   uses the pinned file and falls back to the current build, with a log line, only when the
-  file is gone from the store; any other failure to load it fails the attempt so the job is
-  retried; a job enqueued before any build existed has no pin and gets no names.
+  file is gone from the store (404 or 403), and fails the attempt when the current build is
+  still pending; any other failure to load it fails the attempt after 3 in-loader attempts,
+  so the job is retried by the queue; a job enqueued before any build existed has no pin and gets no names.
 
 ### API and manifest
 
