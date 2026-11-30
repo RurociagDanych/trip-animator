@@ -141,6 +141,8 @@ models:
           - accepted_values:
               arguments:
                 values: ["peak", "saddle", "pass"]
+      - name: summit_names_build_id
+        description: "Marked Trails build of the Summit Names file used for this row; null when no file was given. Rows of another build are renamed on the next run."
       - name: category
         tests:
           - not_null

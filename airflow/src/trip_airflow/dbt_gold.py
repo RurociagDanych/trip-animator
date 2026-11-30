@@ -189,13 +189,16 @@ def materialize_gold_marts(
 
         silver_glob = str(silver_cache_dir / "*" / "*.parquet")
         source = summit_names if summit_names is not None else _summit_names_from_env()
-        summit_names_path = source.warm().source_path
+        names = source.warm()
+        summit_names_path = names.source_path
+        summit_names_build_id = names.build_id
         try:
             run_dbt_gold_build(
                 silver_glob,
                 tmp_gold_dir,
                 dbt_project_dir=dbt_project_dir,
                 summit_names_path=summit_names_path,
+                summit_names_build_id=summit_names_build_id,
                 timeout_seconds=timeout_seconds,
             )
         except RuntimeError:
@@ -208,6 +211,7 @@ def materialize_gold_marts(
                 tmp_gold_dir,
                 dbt_project_dir=dbt_project_dir,
                 summit_names_path=summit_names_path,
+                summit_names_build_id=summit_names_build_id,
                 full_refresh=True,
                 timeout_seconds=timeout_seconds,
             )

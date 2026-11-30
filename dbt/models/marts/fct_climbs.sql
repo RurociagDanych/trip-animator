@@ -1,7 +1,13 @@
 -- depends_on: {{ ref('mart_stage_summary') }}
+{% set build_id = var("summit_names_build_id", "") | replace("'", "''") if var("summit_names_path", "") | length > 0 else "" %}
+{% if is_incremental() %}
+{% set stored_build_ids = adapter.get_columns_in_relation(this) | map(attribute='name') | list %}
+{% set has_build_column = 'summit_names_build_id' in stored_build_ids %}
+{% endif %}
 {{
     config(
         materialized='incremental',
+        on_schema_change='append_new_columns',
         unique_key='stage_id',
         incremental_strategy='delete+insert',
         pre_hook="{% if is_incremental() %} DELETE FROM {{ this }} WHERE stage_id NOT IN (SELECT stage_id FROM {{ ref('mart_stage_summary') }}) OR stage_id IN (SELECT stage_id FROM {{ ref('mart_stage_summary') }} WHERE _dbt_invocation_id = '{{ invocation_id }}'); {% endif %}"
@@ -27,6 +33,16 @@ WITH base AS (
         SELECT stage_id
         FROM {{ ref('mart_stage_summary') }}
         WHERE _dbt_invocation_id = '{{ invocation_id }}'
+        {% if has_build_column %}
+        UNION
+        SELECT stage_id
+        FROM {{ this }}
+        WHERE summit_names_build_id IS DISTINCT FROM NULLIF('{{ build_id }}', '')
+        {% else %}
+        UNION
+        SELECT stage_id
+        FROM {{ ref('mart_stage_summary') }}
+        {% endif %}
     )
     {% endif %}
 ),
@@ -148,8 +164,8 @@ climb_candidates AS (
         f.lon AS f_lon
     FROM scored AS s
     JOIN summit_names AS f
-      ON ABS(f.lat - s.summit_lat)
-             <= {{ var("summit_name_candidate_radius_m") }} / (RADIANS(1.0) * {{ var("earth_radius_m") }}) * 1.01
+      ON f.lat BETWEEN s.summit_lat - {{ var("summit_name_candidate_radius_m") }} / (RADIANS(1.0) * {{ var("earth_radius_m") }}) * 1.01
+                   AND s.summit_lat + {{ var("summit_name_candidate_radius_m") }} / (RADIANS(1.0) * {{ var("earth_radius_m") }}) * 1.01
      AND ABS(f.lon - s.summit_lon)
              <= {{ var("summit_name_candidate_radius_m") }}
                 / (RADIANS(1.0) * {{ var("earth_radius_m") }} * GREATEST(COS(RADIANS(s.summit_lat)), 0.000001)) * 1.01
@@ -260,6 +276,7 @@ SELECT
     ) AS name,
     m.summit_name AS summit_name,
     m.summit_name_kind AS summit_name_kind,
+    NULLIF('{{ build_id }}', '')::VARCHAR AS summit_names_build_id,
     CASE
         WHEN s.fiets_score >= 600.0 THEN 'HC'
         WHEN s.fiets_score >= 300.0 THEN 'Cat 1'

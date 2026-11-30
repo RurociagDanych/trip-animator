@@ -606,9 +606,19 @@ def test_dbt_gold_task_passes_the_summit_names_file_to_dbt(
     )
 
 
+def test_dbt_gold_task_passes_the_summit_names_build_id_to_dbt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _materialize_capturing_dbt_vars(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
+    )
+    assert captured["summit_names_build_id"] == "2026-11-30"
+
+
 def test_dbt_gold_task_without_summit_names_passes_no_file(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.delenv("MARKED_TRAILS_BASE_URL", raising=False)
     captured = _materialize_capturing_dbt_vars(monkeypatch, tmp_path, None)
     assert captured["summit_names_path"] is None
+    assert captured["summit_names_build_id"] is None

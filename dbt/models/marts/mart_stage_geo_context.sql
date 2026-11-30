@@ -6,7 +6,28 @@
         pre_hook="{% if is_incremental() %} DELETE FROM {{ this }} WHERE stage_id NOT IN (SELECT stage_id FROM {{ ref('mart_stage_summary') }}) OR stage_id IN (SELECT stage_id FROM {{ ref('mart_stage_summary') }} WHERE _dbt_invocation_id = '{{ invocation_id }}'); {% endif %}"
     )
 }}
-WITH stage_pts AS (
+WITH target_stages AS (
+    SELECT stage_id
+    FROM {{ ref('mart_stage_summary') }}
+    {% if is_incremental() %}
+    WHERE _dbt_invocation_id = '{{ invocation_id }}'
+    UNION
+    SELECT m.stage_id
+    FROM {{ ref('mart_stage_summary') }} AS m
+    JOIN {{ this }} AS g ON g.stage_id = m.stage_id
+    WHERE g.passes IS DISTINCT FROM COALESCE(
+        (
+            SELECT LIST(DISTINCT c.summit_name ORDER BY c.summit_name ASC)
+            FROM {{ ref('fct_climbs') }} AS c
+            WHERE c.stage_id = m.stage_id
+              AND c.summit_name IS NOT NULL
+              AND c.summit_name_kind IN ('pass', 'saddle')
+        ),
+        CAST([] AS VARCHAR[])
+    )
+    {% endif %}
+),
+stage_pts AS (
     SELECT
         trip_id,
         stage_id,
@@ -15,13 +36,7 @@ WITH stage_pts AS (
         ROW_NUMBER() OVER (PARTITION BY stage_id ORDER BY seq ASC) AS rn,
         COUNT(*) OVER (PARTITION BY stage_id) AS total_n
     FROM {{ ref('stg_telemetry_points') }}
-    {% if is_incremental() %}
-    WHERE stage_id IN (
-        SELECT stage_id
-        FROM {{ ref('mart_stage_summary') }}
-        WHERE _dbt_invocation_id = '{{ invocation_id }}'
-    )
-    {% endif %}
+    WHERE stage_id IN (SELECT stage_id FROM target_stages)
 ),
 sampled AS (
     SELECT trip_id, stage_id, lat, lon
@@ -78,6 +93,4 @@ FROM {{ ref('mart_stage_summary') }} AS m
 LEFT JOIN stage_countries AS sc ON sc.stage_id = m.stage_id
 LEFT JOIN stage_regions AS sr ON sr.stage_id = m.stage_id
 LEFT JOIN stage_passes AS sp ON sp.stage_id = m.stage_id
-{% if is_incremental() %}
-WHERE m._dbt_invocation_id = '{{ invocation_id }}'
-{% endif %}
+WHERE m.stage_id IN (SELECT stage_id FROM target_stages)
