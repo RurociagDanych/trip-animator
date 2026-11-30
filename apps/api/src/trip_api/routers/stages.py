@@ -677,19 +677,22 @@ def split_stage(
 
     persist_or_delete_stage_lod_cache(store, stage, prepared.part1_lod_gz)
     persist_or_delete_stage_chart_cache(store, stage, prepared.part1_chart_gz)
-    if prepared.part1_events_bytes is not None:
-        try:
+    part1_events_key = stage_events_cache_key(stage.project_id, stage.id)
+    try:
+        if prepared.part1_events_bytes is not None:
             store.put_bytes(
-                stage_events_cache_key(stage.project_id, stage.id),
+                part1_events_key,
                 prepared.part1_events_bytes,
                 content_type="application/vnd.apache.parquet",
             )
-        except Exception as exc:
-            logger.warning("Failed to update events sidecar for stage %s: %s", stage.id, exc)
-            try:
-                store.delete(stage_events_cache_key(stage.project_id, stage.id))
-            except Exception:
-                logger.warning("Failed to delete stale events sidecar for stage %s", stage.id)
+        else:
+            store.delete(part1_events_key)
+    except Exception as exc:
+        logger.warning("Failed to update events sidecar for stage %s: %s", stage.id, exc)
+        try:
+            store.delete(part1_events_key)
+        except Exception:
+            logger.warning("Failed to delete stale events sidecar for stage %s", stage.id)
 
     if old_part1_silver_key and old_part1_silver_key != prepared.part1_silver_key:
         try:
