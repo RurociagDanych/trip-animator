@@ -222,9 +222,11 @@ class SummitNamesLoader:
         pin = _make_pin(build_id, sha256, size_bytes)
         if pin is None:
             return SummitNames.empty()
-        started = self._clock()
+        deadline = self._clock() + _FILE_DEADLINE_S
         for attempt in range(_PINNED_ATTEMPTS):
-            loaded = self._load_build(build_id, pin.sha256, pin.size_bytes, retry_now=True)
+            loaded = self._load_build(
+                build_id, pin.sha256, pin.size_bytes, retry_now=True, deadline=deadline
+            )
             if loaded is not None:
                 self._prune(protect=build_id)
                 return loaded
@@ -233,7 +235,7 @@ class SummitNamesLoader:
             if failure is not None and failure.missing:
                 raise SummitNamesMissing(build_id)
             last = attempt == _PINNED_ATTEMPTS - 1
-            if last or self._clock() - started >= _FILE_DEADLINE_S:
+            if last or self._clock() + _PINNED_PAUSES_S[attempt] >= deadline:
                 break
             self._sleep(_PINNED_PAUSES_S[attempt])
         raise SummitNamesUnavailable(build_id)
@@ -250,6 +252,12 @@ class SummitNamesLoader:
         with self._lock:
             if self._current.build_id is not None or not self._cache_dir.is_dir():
                 return
+        # verified.json is trusted only in a private cache directory.
+        try:
+            self._ensure_cache_dir()
+        except OSError:
+            logger.warning("Summit Names cache directory is not private; not adopting local builds")
+            return
         candidates: list[tuple[tuple[int, int, int, int], SummitNamesPin]] = []
         with contextlib.suppress(OSError):
             for entry in self._cache_dir.iterdir():
@@ -404,12 +412,19 @@ class SummitNamesLoader:
         return pin
 
     def _load_build(
-        self, build_id: str, sha256: str, size: int, *, retry_now: bool = False
+        self,
+        build_id: str,
+        sha256: str,
+        size: int,
+        *,
+        retry_now: bool = False,
+        deadline: float | None = None,
     ) -> SummitNames | None:
         """Names of a build, from memory, disk or the store. None means it is not available.
 
         One caller per build id does the work; the others wait for it and share the result.
-        `retry_now` skips the backoff window of a failed (not missing) download.
+        `retry_now` skips the backoff window of a failed (not missing) download. `deadline`
+        (clock time) bounds both the wait for another caller and this caller's download.
         """
         while True:
             with self._lock:
@@ -430,10 +445,15 @@ class SummitNamesLoader:
                     event = threading.Event()
                     self._inflight[build_id] = event
             if not leader:
-                event.wait(_FILE_DEADLINE_S + _POINTER_DEADLINE_S)
+                if deadline is None:
+                    event.wait(_FILE_DEADLINE_S + _POINTER_DEADLINE_S)
+                    continue
+                remaining = deadline - self._clock()
+                if remaining <= 0 or not event.wait(remaining):
+                    return None
                 continue
             try:
-                names = self._obtain(build_id, sha256, size)
+                names = self._obtain(build_id, sha256, size, deadline)
             except _Missing:
                 self._record_failure(build_id, missing=True)
                 names = None
@@ -468,11 +488,13 @@ class SummitNamesLoader:
             delay = min(BACKOFF_START_S * 2 ** (attempts - 1), BACKOFF_CAP_S)
             self._failures[build_id] = _Failure(attempts, self._clock() + delay, missing)
 
-    def _obtain(self, build_id: str, sha256: str, size: int) -> SummitNames:
+    def _obtain(self, build_id: str, sha256: str, size: int, deadline: float | None) -> SummitNames:
         self._ensure_cache_dir()
         path = self._cache_dir / build_id / SUMMIT_NAMES_FILE
         cached = self._read_cached(path, build_id, sha256, size)
-        names = cached if cached is not None else self._download(build_id, path, sha256, size)
+        names = (
+            cached if cached is not None else self._download(build_id, path, sha256, size, deadline)
+        )
         self._write_verified(path.parent, sha256, size)
         return names
 
@@ -517,13 +539,16 @@ class SummitNamesLoader:
         with contextlib.suppress(OSError):
             os.utime(self._cache_dir / build_id / SUMMIT_NAMES_FILE)
 
-    def _download(self, build_id: str, final_path: Path, sha256: str, size: int) -> SummitNames:
+    def _download(
+        self, build_id: str, final_path: Path, sha256: str, size: int, deadline: float | None
+    ) -> SummitNames:
         final_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         tmp_path = final_path.parent / f".{uuid.uuid4().hex}.tmp"
         try:
             digest = hashlib.sha256()
             total = 0
-            deadline = self._clock() + _FILE_DEADLINE_S
+            own_deadline = self._clock() + _FILE_DEADLINE_S
+            deadline = own_deadline if deadline is None else min(deadline, own_deadline)
             with (
                 self._client(_FILE_PHASE_TIMEOUT_S) as client,
                 client.stream("GET", self._url(summit_names_key(build_id))) as response,

@@ -988,3 +988,52 @@ def test_current_does_not_retry_inside_the_loader(
     assert _pausing_loader(store, tmp_path, clock, pauses).current().pending
     assert pauses == []
     assert store.count("summit_names.parquet") == 1
+
+
+@pytest.mark.parametrize(("stall", "attempts"), [(59.0, 2), (119.0, 1)])
+def test_a_pinned_load_stops_trying_at_one_overall_deadline(
+    store: FakeStore, tmp_path: Path, clock: Clock, stall: float, attempts: int
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    store.fail_status = 500
+
+    def slow() -> None:
+        clock.now += stall
+
+    def sleep(seconds: float) -> None:
+        clock.now += seconds
+
+    store.on_file = slow
+    loader = SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=store.transport(),
+        clock=clock,
+        spawn=_inline,
+        sleep=sleep,
+    )
+    start = clock.now
+    with pytest.raises(SummitNamesUnavailable):
+        loader.pinned("2026-11-23", **_checks(store, "2026-11-23"))
+    assert store.count("summit_names.parquet") == attempts
+    assert clock.now - start <= 120.0
+
+
+def test_a_local_build_in_a_cache_dir_of_another_user_is_not_adopted(
+    store: FakeStore, tmp_path: Path, clock: Clock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    assert _loader(store, tmp_path, clock).current().build_id == "2026-11-30"
+    monkeypatch.setattr(os, "getuid", lambda: os.stat(tmp_path).st_uid + 1)
+
+    def down(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    fresh = SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=httpx.MockTransport(down),
+        clock=clock,
+        spawn=lambda task: None,
+    )
+    assert fresh.current().build_id is None
