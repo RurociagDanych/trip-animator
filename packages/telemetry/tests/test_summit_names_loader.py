@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import threading
@@ -86,6 +87,12 @@ class Clock:
 @pytest.fixture
 def store(tmp_path: Path) -> FakeStore:
     return FakeStore(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _no_pauses(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = importlib.import_module("trip_telemetry.summit_names_loader")
+    monkeypatch.setattr(module, "_pause", lambda seconds: None)
 
 
 @pytest.fixture
@@ -547,33 +554,27 @@ def test_cache_directory_of_another_user_is_not_used(
     assert store.count("summit_names.parquet") == 0
 
 
-def test_failed_downloads_back_off_exponentially_per_build(
+def test_failed_downloads_of_the_current_build_back_off_exponentially(
     store: FakeStore, tmp_path: Path, clock: Clock
 ) -> None:
-    store.add_build("2026-11-23", FEATURES, publish=False)
+    store.add_build("2026-11-23", FEATURES)
     store.fail_status = 500
     loader = _loader(store, tmp_path, clock)
-    checks = _checks(store, "2026-11-23")
-
-    def attempt() -> None:
-        with pytest.raises(SummitNamesUnavailable):
-            loader.pinned("2026-11-23", **checks)
-
     for _ in range(5):
-        attempt()
+        loader.current()
     assert store.count("summit_names.parquet") == 1
     clock.now += 61.0
-    attempt()
+    loader.current()
     assert store.count("summit_names.parquet") == 2
     clock.now += 61.0
-    attempt()
+    loader.current()
     assert store.count("summit_names.parquet") == 2
     clock.now += 60.0
-    attempt()
+    loader.current()
     assert store.count("summit_names.parquet") == 3
     store.fail_status = None
     clock.now += 601.0
-    assert len(loader.pinned("2026-11-23", **checks)) == 1
+    assert loader.current().build_id == "2026-11-23"
 
 
 def test_a_failed_download_of_the_current_build_is_retried_after_the_backoff(
@@ -893,3 +894,97 @@ def test_pruning_removes_folders_that_have_no_file(
     _loader(store, tmp_path, clock).current()
     assert not orphan.exists()
     assert _build_dirs(tmp_path) == ["2026-11-30"]
+
+
+class FlakyFile:
+    def __init__(self, store: FakeStore, failures: int, status: int = 500) -> None:
+        self.remaining = failures
+        self.status = status
+        self.store = store
+        store.on_file = self._maybe_fail
+
+    def _maybe_fail(self) -> None:
+        if self.remaining > 0:
+            self.remaining -= 1
+            self.store.fail_status = self.status
+        else:
+            self.store.fail_status = None
+
+
+def _pausing_loader(
+    store: FakeStore, tmp_path: Path, clock: Clock, pauses: list[float]
+) -> SummitNamesLoader:
+    return SummitNamesLoader(
+        BASE,
+        cache_dir=tmp_path / "cache",
+        transport=store.transport(),
+        clock=clock,
+        spawn=_inline,
+        sleep=pauses.append,
+    )
+
+
+def test_a_pinned_load_retries_a_server_error_with_short_pauses(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    FlakyFile(store, failures=2)
+    pauses: list[float] = []
+    names = _pausing_loader(store, tmp_path, clock, pauses).pinned(
+        "2026-11-23", **_checks(store, "2026-11-23")
+    )
+    assert len(names) == 1
+    assert pauses == [1.0, 2.0]
+    assert store.count("summit_names.parquet") == 3
+
+
+def test_a_pinned_load_gives_up_after_three_attempts_with_a_clear_message(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    store.fail_status = 500
+    pauses: list[float] = []
+    loader = _pausing_loader(store, tmp_path, clock, pauses)
+    with pytest.raises(SummitNamesUnavailable) as caught:
+        loader.pinned("2026-11-23", **_checks(store, "2026-11-23"))
+    assert str(caught.value) == "Summit Names data is temporarily unavailable; try the render again"
+    assert store.count("summit_names.parquet") == 3
+    assert pauses == [1.0, 2.0]
+
+
+def test_a_pinned_load_inside_the_backoff_window_still_makes_a_request(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    store.fail_status = 500
+    loader = _pausing_loader(store, tmp_path, clock, [])
+    checks = _checks(store, "2026-11-23")
+    with pytest.raises(SummitNamesUnavailable):
+        loader.pinned("2026-11-23", **checks)
+    store.fail_status = None
+    assert len(loader.pinned("2026-11-23", **checks)) == 1
+
+
+def test_a_missing_pinned_file_is_not_retried(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-23", FEATURES, publish=False)
+    del store.files["builds/2026-11-23/summit_names.parquet"]
+    pauses: list[float] = []
+    with pytest.raises(SummitNamesMissing):
+        _pausing_loader(store, tmp_path, clock, pauses).pinned(
+            "2026-11-23", sha256="a" * 64, size_bytes=10
+        )
+    assert pauses == []
+    assert store.count("summit_names.parquet") == 1
+
+
+def test_current_does_not_retry_inside_the_loader(
+    store: FakeStore, tmp_path: Path, clock: Clock
+) -> None:
+    store.add_build("2026-11-30", FEATURES)
+    store.fail_status = 500
+    pauses: list[float] = []
+    assert _pausing_loader(store, tmp_path, clock, pauses).current().pending
+    assert pauses == []
+    assert store.count("summit_names.parquet") == 1

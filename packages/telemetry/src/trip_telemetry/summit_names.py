@@ -44,7 +44,16 @@ class SummitNamesMissing(LookupError):
 
 
 class SummitNamesUnavailable(RuntimeError):
-    """The file of a pinned build could not be loaded for now; trying again later may work."""
+    """The file of a pinned build could not be loaded for now; trying again later may work.
+
+    The message is safe to show to the user and carries no build id or URL.
+    """
+
+    MESSAGE = "Summit Names data is temporarily unavailable; try the render again"
+
+    def __init__(self, build_id: str = "") -> None:
+        super().__init__(self.MESSAGE)
+        self.build_id = build_id
 
 
 def build_order(build_id: str | None) -> tuple[int, int, int, int] | None:

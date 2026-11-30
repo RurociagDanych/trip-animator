@@ -46,6 +46,8 @@ _FILE_PHASE_TIMEOUT_S = 10.0
 _POINTER_MAX_BYTES = 64 * 1024
 # CloudFront answers 403, not 404, for a key that does not exist in the bucket.
 _GONE_STATUSES = (403, 404)
+_PINNED_ATTEMPTS = 3
+_PINNED_PAUSES_S = (1.0, 2.0)
 
 
 def summit_names_key(build_id: str) -> str:
@@ -94,6 +96,10 @@ def default_cache_dir(service: str = "default") -> Path:
     return Path(root) / "trip-animator" / "summit-names" / service
 
 
+def _pause(seconds: float) -> None:
+    time.sleep(seconds)
+
+
 def _spawn_thread(task: Callable[[], None]) -> None:
     threading.Thread(target=task, name="summit-names-refresh", daemon=True).start()
 
@@ -140,6 +146,7 @@ class SummitNamesLoader:
         clock: Callable[[], float] = time.monotonic,
         reload_interval_s: float = POINTER_RELOAD_INTERVAL_S,
         spawn: Callable[[Callable[[], None]], None] = _spawn_thread,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self._base = base_url
         self._cache_dir = cache_dir
@@ -147,6 +154,7 @@ class SummitNamesLoader:
         self._clock = clock
         self._interval = reload_interval_s
         self._spawn = spawn
+        self._sleep = sleep if sleep is not None else _pause
         self._lock = threading.Lock()
         self._current = SummitNames.empty()
         self._current_pin: SummitNamesPin | None = None
@@ -201,24 +209,31 @@ class SummitNamesLoader:
 
         Does not read the pointer. Waits for the file when it is not local yet, so it is for
         render workers and background loops, not for request threads. Raises
-        `SummitNamesMissing` when the store has no such file and `SummitNamesUnavailable` for
-        any other failure (server error, timeout, checksum mismatch, backoff window), so the
-        caller can retry later instead of using empty names. A pin that is not valid gives no
-        features.
+        `SummitNamesMissing` when the store has no such file (404 or 403) and
+        `SummitNamesUnavailable` for any other failure (server error, timeout, checksum
+        mismatch) after `_PINNED_ATTEMPTS` attempts with short pauses, so the caller can fail
+        the job instead of using empty names. These attempts ignore the backoff window that
+        `current()` keeps. A pin that is not valid gives no features.
         """
         if not self._base:
             return SummitNames.empty()
         pin = _make_pin(build_id, sha256, size_bytes)
         if pin is None:
             return SummitNames.empty()
-        loaded = self._load_build(build_id, pin.sha256, pin.size_bytes)
-        if loaded is not None:
-            self._prune(protect=build_id)
-            return loaded
-        with self._lock:
-            failure = self._failures.get(build_id)
-        if failure is not None and failure.missing:
-            raise SummitNamesMissing(build_id)
+        started = self._clock()
+        for attempt in range(_PINNED_ATTEMPTS):
+            loaded = self._load_build(build_id, pin.sha256, pin.size_bytes, retry_now=True)
+            if loaded is not None:
+                self._prune(protect=build_id)
+                return loaded
+            with self._lock:
+                failure = self._failures.get(build_id)
+            if failure is not None and failure.missing:
+                raise SummitNamesMissing(build_id)
+            last = attempt == _PINNED_ATTEMPTS - 1
+            if last or self._clock() - started >= _FILE_DEADLINE_S:
+                break
+            self._sleep(_PINNED_PAUSES_S[attempt])
         raise SummitNamesUnavailable(build_id)
 
     def _ensure_local(self) -> None:
@@ -386,10 +401,13 @@ class SummitNamesLoader:
             logger.warning("Summit Names pointer has an unusable build id, size or checksum")
         return pin
 
-    def _load_build(self, build_id: str, sha256: str, size: int) -> SummitNames | None:
+    def _load_build(
+        self, build_id: str, sha256: str, size: int, *, retry_now: bool = False
+    ) -> SummitNames | None:
         """Names of a build, from memory, disk or the store. None means it is not available.
 
         One caller per build id does the work; the others wait for it and share the result.
+        `retry_now` skips the backoff window of a failed (not missing) download.
         """
         while True:
             with self._lock:
@@ -398,7 +416,11 @@ class SummitNamesLoader:
                     self._loaded.move_to_end(build_id)
                     break
                 failure = self._failures.get(build_id)
-                if failure is not None and self._clock() < failure.retry_at:
+                if (
+                    failure is not None
+                    and self._clock() < failure.retry_at
+                    and not (retry_now and not failure.missing)
+                ):
                     return None
                 event = self._inflight.get(build_id)
                 leader = event is None

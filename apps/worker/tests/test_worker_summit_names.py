@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -83,6 +84,12 @@ class _TrailStore:
             return httpx.Response(404)
 
         return httpx.MockTransport(handler)
+
+
+@pytest.fixture(autouse=True)
+def _no_pauses(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = importlib.import_module("trip_telemetry.summit_names_loader")
+    monkeypatch.setattr(module, "_pause", lambda seconds: None)
 
 
 @pytest.fixture
@@ -246,3 +253,8 @@ def test_worker_manifest_without_a_base_url_has_no_summit_name(
     monkeypatch.setattr(runner, "summit_names_loader", lambda *_a, **_k: empty)
     assert _summit_name(store, stage, {}) is None
     assert trails.requests == []
+
+
+def test_a_summit_names_outage_gets_a_clear_job_error() -> None:
+    message = runner._sanitize_error_message(SummitNamesUnavailable("2026-11-23"))
+    assert message == "Summit Names data is temporarily unavailable; try the render again"

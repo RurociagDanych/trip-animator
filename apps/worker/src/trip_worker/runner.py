@@ -22,6 +22,7 @@ from trip_object_store import ObjectStore, build_object_store
 from trip_telemetry import (
     DEFAULT_ACTIVITY_TYPE,
     RenderSpecV2,
+    SummitNamesUnavailable,
     normalize_activity_type,
     summit_names_loader,
 )
@@ -520,6 +521,8 @@ def _parse_spec_json(value: Any) -> dict[str, object]:
 def _sanitize_error_message(exc: BaseException) -> str:
     if isinstance(exc, ValidationError):
         return "Invalid render specification"
+    if isinstance(exc, SummitNamesUnavailable):
+        return SummitNamesUnavailable.MESSAGE
     if isinstance(exc, ValueError):
         detail = str(exc).lower()
         if "zero stages" in detail:
