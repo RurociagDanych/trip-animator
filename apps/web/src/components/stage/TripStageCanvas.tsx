@@ -107,7 +107,7 @@ import {
 import { ActivityIcon, ActivityMarkerBadge, ActivitySvgGroup } from "../icons";
 import { buildMapAttributionCredits } from "../../lib/geo/map-attribution";
 import { MapAttribution } from "./MapAttribution";
-import { MAP_CREDIT_STRIP_PX, MapCreditCaption } from "./MapCreditCaption";
+import { creditStripRows, MAP_CREDIT_STRIP_PX, MapCreditCaption } from "./MapCreditCaption";
 import { StatisticsHud } from "./StatisticsHud";
 
 const BUILDINGS_LAYER_ID = "trip-3d-buildings";
@@ -821,6 +821,9 @@ export function TripStageCanvas({
 }: TripStageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
   const shellRef = useRef<HTMLDivElement | null>(null);
+  const creditStripPxRef = useRef(MAP_CREDIT_STRIP_PX);
+  const measureFitRef = useRef<(() => void) | null>(null);
+  const [dockWidth, setDockWidth] = useState<number | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const overlayRef = useRef<MapboxOverlay | null>(null);
@@ -880,9 +883,10 @@ export function TripStageCanvas({
               parent.clientHeight -
               (Number.parseFloat(parentStyle.paddingTop) || 0) -
               (Number.parseFloat(parentStyle.paddingBottom) || 0) -
-              (reserveCreditStrip ? MAP_CREDIT_STRIP_PX : 0),
+              (reserveCreditStrip ? creditStripPxRef.current : 0),
           }
         : null;
+      if (available) setDockWidth(available.width);
       const fit = available ? fitResolutionPreset(spec.resolution, available) : null;
       setContainerFit((prev) =>
         fit && (!prev || prev.width !== fit.width || prev.height !== fit.height) ? fit : prev,
@@ -910,8 +914,12 @@ export function TripStageCanvas({
     if (dock) {
       observer.observe(dock);
     }
+    measureFitRef.current = measure;
     measure();
-    return () => observer.disconnect();
+    return () => {
+      measureFitRef.current = null;
+      observer.disconnect();
+    };
   }, [renderMode, exactSize, spec.resolution, reserveCreditStrip]);
 
   const isCinematicStop = spec.photo_card_style === "cinematic_stop";
@@ -1295,6 +1303,15 @@ export function TripStageCanvas({
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
 
   const showEditorChip = renderMode === "interactive" && !isPreview && !spec.is_preview;
+  const editorChipLabel = showEditorChip ? `${spec.resolution} • ${spec.map_style}` : null;
+  // The strip height depends only on the dock width, never on the fitted frame, so refitting
+  // after a row change cannot loop.
+  const creditStripPx =
+    MAP_CREDIT_STRIP_PX * (dockWidth === null ? 1 : creditStripRows(mapCredits, editorChipLabel, dockWidth));
+  creditStripPxRef.current = creditStripPx;
+  useLayoutEffect(() => {
+    measureFitRef.current?.();
+  }, [creditStripPx]);
   const layout = useMemo(
     () =>
       solveStageLayout({
@@ -2772,7 +2789,7 @@ export function TripStageCanvas({
       <div
         data-testid="map-credit-strip"
         className="flex max-w-full shrink-0 flex-wrap items-start justify-center gap-x-3"
-        style={{ minHeight: `${MAP_CREDIT_STRIP_PX}px`, height: `${MAP_CREDIT_STRIP_PX}px` }}
+        style={{ minHeight: `${creditStripPx}px`, height: `${creditStripPx}px` }}
       >
         {showEditorChip ? (
           <div data-testid="editor-resolution-chip" className="pointer-events-none flex h-4 shrink-0 items-center gap-1.5 rounded border border-border/80 bg-canvas/80 px-2 text-[10px] leading-none text-ink-muted">

@@ -1,6 +1,6 @@
 import { render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MapCreditCaption } from "../components/stage/MapCreditCaption";
+import { creditStripRows, MapCreditCaption } from "../components/stage/MapCreditCaption";
 import { TripStageCanvas } from "../components/stage/TripStageCanvas";
 import { createDefaultRenderSpecV2, type ResolutionPreset } from "../lib/api/types";
 import { buildMapAttributionCredits, formatMapAttributionCredits } from "../lib/geo/map-attribution";
@@ -104,5 +104,41 @@ describe("live map credit line", () => {
     const frame = screen.getByTestId("editor-map-frame");
     expect(frame.style.height).toBe("600px");
     expect(frame.style.width).toBe("337px");
+  });
+
+  it("reserves a second strip row when a narrow dock wraps the chip and the credit", () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(private readonly callback: () => void) {}
+        observe() {
+          this.callback();
+        }
+        disconnect() {}
+        unobserve() {}
+      },
+    );
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(360);
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(616);
+    renderStage("interactive", "1080x1920");
+    expect(screen.getByTestId("map-credit-strip").style.height).toBe("32px");
+    expect(screen.getByTestId("editor-map-frame").style.height).toBe("584px");
+  });
+});
+
+describe("creditStripRows", () => {
+  const credits = buildMapAttributionCredits("satellite-hybrid", "2026-11-30");
+
+  it("fits the chip and the credit on one row in a wide dock", () => {
+    expect(creditStripRows(credits, "1080x1920 • liberty", 1200)).toBe(1);
+  });
+
+  it("puts the chip on its own row and wraps the credit in a phone-wide dock", () => {
+    const textW = formatMapAttributionCredits(credits).length * 5.8;
+    expect(creditStripRows(credits, "1080x1920 • liberty", 360)).toBeGreaterThanOrEqual(1 + Math.ceil(textW / 360));
+  });
+
+  it("needs no chip row when there is no chip", () => {
+    expect(creditStripRows(buildMapAttributionCredits("liberty"), null, 400)).toBe(1);
   });
 });
