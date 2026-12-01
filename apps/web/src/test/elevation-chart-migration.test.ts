@@ -119,6 +119,21 @@ describe("migration of the floating elevation chart", () => {
     expect(chartState(raw).map((panel) => panel.chart)).toEqual([true, false]);
   });
 
+  it.each([
+    [[{ position: "bottom", enabled: false }]],
+    [[{ position: "top", enabled: false }, { position: "bottom", enabled: false }]],
+    [[{ position: "bottom", enabled: false }, { position: "left" }]],
+  ])("drops the chart when no top or bottom panel is enabled (%#)", (panels) => {
+    const raw = {
+      statistics_panels: panels,
+      elevation_chart_overlay: true,
+      elevation_chart_scale: 1.5,
+    } as unknown as LegacyInput;
+    expect(chartState(raw).map((panel) => [panel.chart, panel.scale])).toEqual(
+      panels.map(() => [false, 1]),
+    );
+  });
+
   const emptyMetricsPanelPairs: Array<[Array<Record<string, unknown>>, number]> = [
     [[{ position: "top" }, { position: "bottom", metrics: [] }], 1],
     [[{ position: "top", metrics: [] }, { position: "bottom", enabled: false }], 0],

@@ -1354,10 +1354,6 @@ function normalizeStatisticsPanel(rawPanel: unknown): StatisticsPanelConfig {
   };
 }
 
-function isDrawnPanel(panel: StatisticsPanelConfig): boolean {
-  return panel.enabled && panel.metrics.length > 0;
-}
-
 /** Keeps the chart in the first top or bottom panel that holds it and clears every other panel. */
 function keepOneElevationChart(panels: StatisticsPanelConfig[]): void {
   let holder: StatisticsPanelConfig | null = null;
@@ -1372,16 +1368,15 @@ function keepOneElevationChart(panels: StatisticsPanelConfig[]): void {
 }
 
 /**
- * Moves the removed floating chart into a panel: the bottom panel, else the first top panel,
- * preferring a drawn panel. It does nothing when a panel already holds the chart.
+ * Moves the removed floating chart into a panel: the enabled bottom panel, else the first
+ * enabled top panel. The chart is dropped when no top or bottom panel is enabled, and nothing
+ * changes when a panel already holds the chart.
  */
 function moveFloatingElevationChart(panels: StatisticsPanelConfig[], raw: LegacyRenderSpecInput): void {
   if (raw.elevation_chart_overlay !== true || panels.some((panel) => panel.elevation_chart)) return;
-  const ordered = [
-    ...panels.filter((panel) => panel.position === "bottom"),
-    ...panels.filter((panel) => panel.position === "top"),
-  ];
-  const holder = ordered.find(isDrawnPanel) ?? ordered[0];
+  const holder =
+    panels.find((panel) => panel.enabled && panel.position === "bottom") ??
+    panels.find((panel) => panel.enabled && panel.position === "top");
   if (!holder) return;
   holder.elevation_chart = true;
   holder.elevation_chart_scale = clampFinite(

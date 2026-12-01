@@ -741,10 +741,10 @@ class StageCameraOverride(BaseModel):
 def _move_floating_elevation_chart_into_panel(data: dict[str, Any]) -> dict[str, Any]:
     """Replace the removed floating chart fields by the chart setting of one panel.
 
-    The chart goes to the bottom panel, else the first top panel, preferring an enabled panel
-    over a disabled one. A panel with no metrics counts as drawn, because the editor fills in
-    the default metrics when it loads it. The chart is dropped when only side panels exist or
-    when a panel already holds the chart.
+    The chart goes to the enabled bottom panel, else the first enabled top panel. A panel with
+    no metrics counts as enabled, because the editor fills in the default metrics when it loads
+    it. The chart is dropped when no top or bottom panel is enabled (a disabled panel would hide
+    it, and a side panel cannot hold it) or when a panel already holds the chart.
     """
     if "elevation_chart_overlay" not in data and "elevation_chart_scale" not in data:
         return data
@@ -767,12 +767,14 @@ def _move_floating_elevation_chart_into_panel(data: dict[str, Any]) -> dict[str,
     if any(panel.get("elevation_chart") is True for panel in panels):
         return upgraded
 
-    def candidates(position: str) -> list[int]:
-        return [i for i, panel in enumerate(panels) if panel.get("position", "top") == position]
+    def enabled_at(position: str) -> list[int]:
+        return [
+            i
+            for i, panel in enumerate(panels)
+            if panel.get("position", "top") == position and panel.get("enabled", True) is not False
+        ]
 
-    ordered = candidates("bottom") + candidates("top")
-    drawn = [i for i in ordered if panels[i].get("enabled", True) is not False]
-    preferred = drawn or ordered
+    preferred = enabled_at("bottom") + enabled_at("top")
     if not preferred:
         upgraded["statistics_panels"] = panels
         return upgraded

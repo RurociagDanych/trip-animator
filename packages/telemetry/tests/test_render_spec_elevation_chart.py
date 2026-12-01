@@ -122,6 +122,24 @@ def test_legacy_chart_prefers_a_drawn_panel_over_a_disabled_bottom_panel() -> No
     assert [panel["chart"] for panel in _panels(spec)] == [True, False]
 
 
+@pytest.mark.parametrize(
+    "panels",
+    [
+        [{"position": "bottom", "enabled": False}],
+        [{"position": "top", "enabled": False}, {"position": "bottom", "enabled": False}],
+        [{"position": "bottom", "enabled": False}, {"position": "left"}],
+    ],
+)
+def test_legacy_chart_is_dropped_when_no_top_or_bottom_panel_is_enabled(
+    panels: list[dict[str, Any]],
+) -> None:
+    spec = RenderSpecV2.model_validate(
+        {"elevation_chart_overlay": True, "elevation_chart_scale": 1.5, "statistics_panels": panels}
+    )
+    assert not any(panel.elevation_chart for panel in spec.statistics_panels)
+    assert all(panel.elevation_chart_scale == 1.0 for panel in spec.statistics_panels)
+
+
 _EMPTY_METRICS_PANEL_PAIRS: list[tuple[list[dict[str, Any]], int]] = [
     ([{"position": "top"}, {"position": "bottom", "metrics": []}], 1),
     ([{"position": "top", "metrics": []}, {"position": "bottom", "enabled": False}], 0),
