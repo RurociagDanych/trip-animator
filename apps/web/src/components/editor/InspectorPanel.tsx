@@ -33,6 +33,9 @@ import type {
 import {
   ALL_STATISTIC_METRICS,
   MAX_STATISTICS_PANELS,
+  OVERLAY_SCALE_MAX,
+  OVERLAY_SCALE_MIN,
+  OVERLAY_SCALE_STEP,
   createDefaultStatisticsPanelConfig,
   isWeatherStatisticMetric,
   panelUsesWeatherMetric,
@@ -408,6 +411,33 @@ function StatisticsPanelSection({
   );
 }
 
+interface OverlayScaleSliderProps {
+  label: string;
+  value: number;
+  onChange: (value: number) => void;
+}
+
+function OverlayScaleSlider({ label, value, onChange }: OverlayScaleSliderProps) {
+  return (
+    <label className="block space-y-1 rounded-md border border-border/70 bg-canvas/50 p-2.5">
+      <div className="flex justify-between text-ink-muted">
+        <span>Scale</span>
+        <span className="tabular-telemetry text-ink">{value.toFixed(1)}×</span>
+      </div>
+      <input
+        type="range"
+        aria-label={label}
+        min={OVERLAY_SCALE_MIN}
+        max={OVERLAY_SCALE_MAX}
+        step={OVERLAY_SCALE_STEP}
+        value={value}
+        onChange={(e) => onChange(Number(e.currentTarget.value))}
+        className="w-full accent-sky-accent"
+      />
+    </label>
+  );
+}
+
 export function InspectorPanel({
   projectId,
   section,
@@ -768,18 +798,6 @@ export function InspectorPanel({
               </label>
 
               <label className="flex items-center justify-between cursor-pointer">
-                <span className="text-ink">Elevation mini-chart overlay</span>
-                <input
-                  type="checkbox"
-                  checked={spec.elevation_chart_overlay}
-                  onChange={(e) =>
-                    onUpdateSpec({ elevation_chart_overlay: e.currentTarget.checked })
-                  }
-                  className="accent-sky-accent"
-                />
-              </label>
-
-              <label className="flex items-center justify-between cursor-pointer">
                 <span className="text-ink">Show climb &amp; summit callouts</span>
                 <input
                   type="checkbox"
@@ -845,30 +863,6 @@ export function InspectorPanel({
                   checked={spec.show_transfer_arcs}
                   onChange={(e) =>
                     onUpdateSpec({ show_transfer_arcs: e.currentTarget.checked })
-                  }
-                  className="accent-sky-accent"
-                />
-              </label>
-
-              <label className="flex items-center justify-between cursor-pointer">
-                <span className="text-ink">Show stage chapter cards</span>
-                <input
-                  type="checkbox"
-                  checked={spec.show_chapter_cards}
-                  onChange={(e) =>
-                    onUpdateSpec({ show_chapter_cards: e.currentTarget.checked })
-                  }
-                  className="accent-sky-accent"
-                />
-              </label>
-
-              <label className="flex items-center justify-between cursor-pointer">
-                <span className="text-ink">Show trip finale poster</span>
-                <input
-                  type="checkbox"
-                  checked={spec.show_finale_poster}
-                  onChange={(e) =>
-                    onUpdateSpec({ show_finale_poster: e.currentTarget.checked })
                   }
                   className="accent-sky-accent"
                 />
@@ -1502,6 +1496,57 @@ export function InspectorPanel({
                 Add statistics panel
               </button>
             ) : null}
+            <section
+              role="group"
+              aria-label="Overlays"
+              className="space-y-2 rounded-md border border-border p-3 text-xs"
+            >
+              <h3 className="font-semibold text-ink">Overlays</h3>
+
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-ink">Elevation Chart</span>
+                <input
+                  type="checkbox"
+                  checked={spec.elevation_chart_overlay}
+                  onChange={(e) => onUpdateSpec({ elevation_chart_overlay: e.currentTarget.checked })}
+                  className="accent-sky-accent"
+                />
+              </label>
+              {spec.elevation_chart_overlay ? (
+                <OverlayScaleSlider
+                  label="Elevation Chart scale"
+                  value={spec.elevation_chart_scale}
+                  onChange={(value) => onUpdateSpec({ elevation_chart_scale: value })}
+                />
+              ) : null}
+
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-ink">Stage Chapter Card</span>
+                <input
+                  type="checkbox"
+                  checked={spec.show_chapter_cards}
+                  onChange={(e) => onUpdateSpec({ show_chapter_cards: e.currentTarget.checked })}
+                  className="accent-sky-accent"
+                />
+              </label>
+              {spec.show_chapter_cards ? (
+                <OverlayScaleSlider
+                  label="Stage Chapter Card scale"
+                  value={spec.chapter_card_scale}
+                  onChange={(value) => onUpdateSpec({ chapter_card_scale: value })}
+                />
+              ) : null}
+
+              <label className="flex items-center justify-between cursor-pointer">
+                <span className="text-ink">Trip finale poster</span>
+                <input
+                  type="checkbox"
+                  checked={spec.show_finale_poster}
+                  onChange={(e) => onUpdateSpec({ show_finale_poster: e.currentTarget.checked })}
+                  className="accent-sky-accent"
+                />
+              </label>
+            </section>
           </div>
         ) : null}
 
