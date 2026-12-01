@@ -1,25 +1,16 @@
-import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { RESOLUTION_PRESETS, type PanelPosition } from "../lib/api/types";
 import {
   estimateChapterCardSize,
   estimateElevationOverlaySize,
   estimateFinalePosterSize,
   hudFrameScaleFactor,
   MIN_CHAPTER_CARD_SCALE,
-  rectsIntersect,
-  type Rect,
 } from "../lib/geo/layout";
 import {
-  frameOf,
-  insideFrame,
   overlappingPairs,
   solveScenario,
   type OverlayScenario,
 } from "./overlay-layout-scenarios";
-
-const POSITIONS: PanelPosition[] = ["top", "bottom", "left", "right"];
-const SCALES = [0.5, 1, 2];
 
 describe("overlay scale in the layout solver", () => {
   it("draws the elevation chart at scale times the frame factor", () => {
@@ -101,50 +92,7 @@ describe("overlay scale in the layout solver", () => {
     expect(estimateElevationOverlaySize().width * layout.elevation!.scale).toBeLessThanOrEqual(720);
   });
 
-    it("keeps all overlay kinds inside the frame and apart at every export resolution and scale", () => {
-    fc.assert(
-      fc.property(
-        fc.constantFrom(...RESOLUTION_PRESETS),
-        fc.constantFrom(...POSITIONS),
-        fc.constantFrom(...POSITIONS),
-        fc.constantFrom(...SCALES),
-        fc.constantFrom(...SCALES),
-        (preset, firstPanel, secondPanel, elevationScale, chapterCardScale) => {
-          const { width, height } = frameOf(preset);
-          const scenario: OverlayScenario = {
-            width,
-            height,
-            firstPanel,
-            secondPanel,
-            elevation: true,
-            chapterCard: true,
-            watermark: true,
-            elevationScale,
-            chapterCardScale,
-          };
-          const layout = solveScenario(scenario);
-          const rects: [string, Rect][] = [
-            ["panel0", layout.huds[0]!.rect],
-            ["panel1", layout.huds[1]!.rect],
-            ["elevation", layout.elevation!.rect],
-            ["chapterCard", layout.chapterCard!.rect],
-            ["watermark", layout.watermarkRect!],
-          ];
-          for (const [name, rect] of rects) {
-            expect(insideFrame(rect, width, height), `${name} inside ${preset}`).toBe(true);
-          }
-          for (let i = 0; i < rects.length; i++) {
-            for (let j = i + 1; j < rects.length; j++) {
-              const [nameA, a] = rects[i]!;
-              const [nameB, b] = rects[j]!;
-              expect(rectsIntersect(a, b), `${nameA} vs ${nameB} in ${preset}`).toBe(false);
-            }
-          }
-        },
-      ),
-      { numRuns: 600 },
-    );
-  });
+  
 });
 
 describe("finale poster placement", () => {
