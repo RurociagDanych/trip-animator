@@ -7,6 +7,7 @@ import {
   type ClimbHighlightOut,
 } from "../lib/api/types";
 import {
+  estimateChapterCardSize,
   projectLngLatToScreen,
   rectsIntersect,
   scaleViewportPadding,
@@ -1459,6 +1460,29 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       ]) {
         expectScaledToFrame(id);
       }
+    });
+
+    it("draws the elevation chart at the solved size and scale", () => {
+      const spec = frameSpec("1920x1080", 5);
+      spec.elevation_chart_overlay = true;
+      spec.elevation_chart_scale = 1.5;
+      renderFrame(spec, "deterministic");
+      const chart = screen.getByTestId("canvas-elevation-overlay");
+      expect(scaleOf(chart)).toBe(1.5);
+      expect(parseFloat(chart.style.width) * scaleOf(chart)).toBeCloseTo(Math.round(236 * 1.5), 5);
+    });
+
+    it("draws the chapter card at the solved size and scale", () => {
+      const spec = frameSpec("1080x1920", 5);
+      spec.show_chapter_cards = true;
+      spec.chapter_card_scale = 1.2;
+      renderFrame(spec, "deterministic", 0.01);
+      const card = screen.getByTestId("chapter-card");
+      expect(scaleOf(card)).toBeCloseTo(1.2 * 1.6, 2);
+      expect(parseFloat(card.style.width) * scaleOf(card)).toBeCloseTo(
+        Math.round(estimateChapterCardSize(1080).width * 1.92),
+        2,
+      );
     });
 
     it("draws the chapter card and the finale poster inside the scaled layer", () => {

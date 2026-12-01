@@ -2430,6 +2430,9 @@ export function TripStageCanvas({
           style={{
             left: `${layout.elevation.rect.x}px`,
             top: `${layout.elevation.rect.y}px`,
+            width: `${layout.elevation.rect.width / layout.elevation.scale}px`,
+            transform: layout.elevation.scale === 1 ? undefined : `scale(${layout.elevation.scale})`,
+            transformOrigin: "top left",
           }}
         >
           <div className="mb-1 flex items-center justify-between gap-3 text-[10px] leading-none">
@@ -2612,7 +2615,9 @@ export function TripStageCanvas({
           style={{
             left: `${layout.chapterCard.rect.x}px`,
             top: `${layout.chapterCard.rect.y}px`,
-            width: `${layout.chapterCard.rect.width}px`,
+            width: `${layout.chapterCard.rect.width / layout.chapterCard.scale}px`,
+            transform: layout.chapterCard.scale === 1 ? undefined : `scale(${layout.chapterCard.scale})`,
+            transformOrigin: "top left",
             opacity: evaluated.chapterCard.opacity,
           }}
         >

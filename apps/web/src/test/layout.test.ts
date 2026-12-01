@@ -836,7 +836,7 @@ describe("Climb callout width and placement with summit names", () => {
       "1080x1920": [["a", 256, 532, 136, 32], ["b", 299, 590, 136, 32], ["c", 688, 1108, 136, 32]],
       "720x1280": [["a", 148, 340, 136, 32], ["b", 177, 378, 136, 32], ["c", 436, 782, 136, 32]],
       "720x900": [["a", 148, 226, 136, 32], ["b", 259, 281, 136, 32]],
-      "720x720": [],
+      "720x720": [["a", 66, 200, 136, 32]],
     };
     for (const preset of RESOLUTION_PRESETS) {
       const { width: w, height: h } = parseResolutionPreset(preset);

@@ -1,0 +1,136 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import { RESOLUTION_PRESETS, type PanelPosition } from "../lib/api/types";
+import { parseResolutionPreset } from "../lib/geo/format";
+import {
+  estimateChapterCardSize,
+  estimateElevationOverlaySize,
+  hudFrameScaleFactor,
+  rectsIntersect,
+  type Rect,
+} from "../lib/geo/layout";
+import { solveScenario, type OverlayScenario } from "./overlay-layout-scenarios";
+
+const POSITIONS: PanelPosition[] = ["top", "bottom", "left", "right"];
+const SCALES = [0.5, 1, 2];
+
+function frameOf(preset: (typeof RESOLUTION_PRESETS)[number]): { width: number; height: number } {
+  const parsed = parseResolutionPreset(preset);
+  if (!parsed) throw new Error(`bad preset ${preset}`);
+  return parsed;
+}
+
+function insideFrame(rect: Rect, width: number, height: number): boolean {
+  return rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height;
+}
+
+describe("overlay scale in the layout solver", () => {
+  it("draws the elevation chart at scale times the frame factor", () => {
+    const landscape = solveScenario({
+      width: 1920,
+      height: 1080,
+      firstPanel: "top",
+      secondPanel: null,
+      elevation: true,
+      chapterCard: false,
+      watermark: false,
+      elevationScale: 2,
+    });
+    expect(landscape.elevation?.rect).toMatchObject({ width: 472, height: 168 });
+    expect(landscape.elevation?.scale).toBe(2);
+
+    const portrait = solveScenario({
+      width: 1080,
+      height: 1920,
+      firstPanel: "top",
+      secondPanel: null,
+      elevation: true,
+      chapterCard: false,
+      watermark: false,
+    });
+    expect(hudFrameScaleFactor(1080, 1920)).toBe(1.6);
+    expect(portrait.elevation?.rect).toMatchObject({ width: 378, height: 134 });
+    expect(portrait.elevation?.scale).toBeCloseTo(1.6, 5);
+  });
+
+  it("draws the chapter card at scale times the frame factor", () => {
+    const base = estimateChapterCardSize(1920);
+    const landscape = solveScenario({
+      width: 1920,
+      height: 1080,
+      firstPanel: "top",
+      secondPanel: null,
+      elevation: false,
+      chapterCard: true,
+      watermark: false,
+      chapterCardScale: 1.5,
+    });
+    expect(landscape.chapterCard?.rect).toMatchObject({
+      width: Math.round(base.width * 1.5),
+      height: Math.round(base.height * 1.5),
+    });
+    expect(landscape.chapterCard?.scale).toBe(1.5);
+  });
+
+  it("shrinks an overlay that cannot fit at the requested scale", () => {
+    const layout = solveScenario({
+      width: 720,
+      height: 720,
+      firstPanel: "bottom",
+      secondPanel: "top",
+      elevation: true,
+      chapterCard: true,
+      watermark: true,
+      elevationScale: 2,
+      chapterCardScale: 2,
+    });
+    expect(layout.elevation!.scale).toBeLessThan(2 * 1.6);
+    expect(layout.chapterCard!.scale).toBeLessThan(2 * 1.6);
+    expect(estimateElevationOverlaySize().width * layout.elevation!.scale).toBeLessThanOrEqual(720);
+  });
+
+  it("keeps all overlay kinds inside the frame and apart at every export resolution and scale", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...RESOLUTION_PRESETS),
+        fc.constantFrom(...POSITIONS),
+        fc.constantFrom(...POSITIONS),
+        fc.constantFrom(...SCALES),
+        fc.constantFrom(...SCALES),
+        (preset, firstPanel, secondPanel, elevationScale, chapterCardScale) => {
+          const { width, height } = frameOf(preset);
+          const scenario: OverlayScenario = {
+            width,
+            height,
+            firstPanel,
+            secondPanel,
+            elevation: true,
+            chapterCard: true,
+            watermark: true,
+            elevationScale,
+            chapterCardScale,
+          };
+          const layout = solveScenario(scenario);
+          const rects: [string, Rect][] = [
+            ["panel0", layout.huds[0]!.rect],
+            ["panel1", layout.huds[1]!.rect],
+            ["elevation", layout.elevation!.rect],
+            ["chapterCard", layout.chapterCard!.rect],
+            ["watermark", layout.watermarkRect!],
+          ];
+          for (const [name, rect] of rects) {
+            expect(insideFrame(rect, width, height), `${name} inside ${preset}`).toBe(true);
+          }
+          for (let i = 0; i < rects.length; i++) {
+            for (let j = i + 1; j < rects.length; j++) {
+              const [nameA, a] = rects[i]!;
+              const [nameB, b] = rects[j]!;
+              expect(rectsIntersect(a, b), `${nameA} vs ${nameB} in ${preset}`).toBe(false);
+            }
+          }
+        },
+      ),
+      { numRuns: 600 },
+    );
+  });
+});
