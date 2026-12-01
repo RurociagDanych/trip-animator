@@ -105,6 +105,7 @@ import {
   type TimelineStage,
 } from "../../lib/geo/timeline";
 import { ActivityIcon, ActivityMarkerBadge, ActivitySvgGroup } from "../icons";
+import { buildMapAttributionCredits } from "../../lib/geo/map-attribution";
 import { MapAttribution } from "./MapAttribution";
 import { StatisticsHud } from "./StatisticsHud";
 
@@ -1251,6 +1252,38 @@ export function TripStageCanvas({
     overlayScale,
   ]);
 
+  const markedTrailTypesKey = (spec.marked_trail_types ?? []).join(",");
+  const markedTrailsPmtilesUrl = markedTrailsBuild?.pmtilesUrl ?? null;
+  // Memoized on strings: a new spec object with the same trail types must not reload the style.
+  const markedTrailsOverlay = useMemo<MarkedTrailsStyleOverlay>(
+    () =>
+      resolveMarkedTrailsOverlay(
+        markedTrailTypesKey
+          ? (markedTrailTypesKey.split(",") as MarkedTrailsStyleOverlay["markedTrailTypes"])
+          : [],
+        markedTrailsPmtilesUrl,
+      ),
+    [markedTrailTypesKey, markedTrailsPmtilesUrl],
+  );
+  const markedTrailsOverlayRef = useRef(markedTrailsOverlay);
+  // The build whose PMTiles file could not be read. The trails are not drawn then, so the
+  // credit line must not claim their data date.
+  const [failedMarkedTrailsUrl, setFailedMarkedTrailsUrl] = useState<string | null>(null);
+  useEffect(() => {
+    markedTrailsOverlayRef.current = markedTrailsOverlay;
+  }, [markedTrailsOverlay]);
+
+  const mapCredits = useMemo(
+    () =>
+      buildMapAttributionCredits(
+        spec.map_style,
+        markedTrailsOverlay.pmtilesUrl && markedTrailsOverlay.pmtilesUrl !== failedMarkedTrailsUrl
+          ? markedTrailsDataDate(markedTrailsBuild)
+          : null,
+      ),
+    [spec.map_style, markedTrailsOverlay.pmtilesUrl, failedMarkedTrailsUrl, markedTrailsBuild],
+  );
+
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
 
   const showEditorChip = renderMode === "interactive" && !isPreview && !spec.is_preview;
@@ -1278,8 +1311,10 @@ export function TripStageCanvas({
               }
             : undefined,
         travelDurationS,
+        mapCredits,
       }),
     [
+      mapCredits,
       stages,
       spec,
       evaluated,
@@ -1585,27 +1620,6 @@ export function TripStageCanvas({
     viewportSize.width,
     viewportSize.height,
   ]);
-
-  const markedTrailTypesKey = (spec.marked_trail_types ?? []).join(",");
-  const markedTrailsPmtilesUrl = markedTrailsBuild?.pmtilesUrl ?? null;
-  // Memoized on strings: a new spec object with the same trail types must not reload the style.
-  const markedTrailsOverlay = useMemo<MarkedTrailsStyleOverlay>(
-    () =>
-      resolveMarkedTrailsOverlay(
-        markedTrailTypesKey
-          ? (markedTrailTypesKey.split(",") as MarkedTrailsStyleOverlay["markedTrailTypes"])
-          : [],
-        markedTrailsPmtilesUrl,
-      ),
-    [markedTrailTypesKey, markedTrailsPmtilesUrl],
-  );
-  const markedTrailsOverlayRef = useRef(markedTrailsOverlay);
-  // The build whose PMTiles file could not be read. The trails are not drawn then, so the
-  // credit line must not claim their data date.
-  const [failedMarkedTrailsUrl, setFailedMarkedTrailsUrl] = useState<string | null>(null);
-  useEffect(() => {
-    markedTrailsOverlayRef.current = markedTrailsOverlay;
-  }, [markedTrailsOverlay]);
 
   const is3dActive = is3dCameraActive(spec);
 
@@ -2737,14 +2751,9 @@ export function TripStageCanvas({
           <span>{spec.map_style}</span>
         </div>
       ) : null}
-      <MapAttribution
-        styleId={spec.map_style}
-        markedTrailsDataDate={
-          markedTrailsOverlay.pmtilesUrl && markedTrailsOverlay.pmtilesUrl !== failedMarkedTrailsUrl
-            ? markedTrailsDataDate(markedTrailsBuild)
-            : null
-        }
-      />
+      <FrameLayer frame={frameSize} scale={overlayScale} zClass="z-[70]">
+        <MapAttribution credits={mapCredits} />
+      </FrameLayer>
     </div>
   );
 }

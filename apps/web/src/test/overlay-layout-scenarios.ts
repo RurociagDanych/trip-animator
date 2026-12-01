@@ -6,6 +6,7 @@ import {
   type StatisticMetric,
 } from "../lib/api/types";
 import { parseResolutionPreset } from "../lib/geo/format";
+import { buildMapAttributionCredits } from "../lib/geo/map-attribution";
 import { rectsIntersect, solveStageLayout, type Rect, type StageLayoutSolution } from "../lib/geo/layout";
 import { evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
 
@@ -65,7 +66,11 @@ export interface OverlayScenario {
   finale?: boolean;
   colorLegend?: boolean;
   followCamera?: boolean;
+  mapCredits?: readonly string[];
 }
+
+export const SHORT_MAP_CREDITS = buildMapAttributionCredits("liberty");
+export const LONG_MAP_CREDITS = buildMapAttributionCredits("satellite-hybrid", "2026-11-30");
 
 export function scenarioKey(s: OverlayScenario): string {
   return [
@@ -108,6 +113,7 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
     hasActivePhoto: s.photo ?? false,
     hasActiveChapterCard: s.chapterCard,
     hasActiveFinalePoster: s.finale ?? false,
+    mapCredits: s.mapCredits,
     followCamera: s.followCamera
       ? { center: [0.58, 0.28], zoom: 11, pitch: 30, bearing: 10 }
       : undefined,
@@ -171,6 +177,7 @@ export function drawnRects(layout: StageLayoutSolution): [string, Rect][] {
   add("colorLegend", layout.colorLegend?.rect);
   add("finalePoster", layout.finalePoster?.rect);
   add("watermark", layout.watermarkRect);
+  add("mapCredit", layout.mapCreditRect);
   return rects;
 }
 
@@ -197,5 +204,6 @@ export function scenarioLabel(s: OverlayScenario): string {
     s.colorLegend ? "legend" : "-",
     s.followCamera ? "follow" : "fit",
     s.finale ? "finale" : "-",
+    s.mapCredits === LONG_MAP_CREDITS ? "credit long" : s.mapCredits ? "credit short" : "no credit",
   ].join("|");
 }
