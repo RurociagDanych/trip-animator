@@ -42,6 +42,7 @@ import {
   panelDrawsElevationChart,
   splitMetricsIntoTwoRows,
   weatherCaptionFontPx,
+  weatherCaptionHeightUnscaledPx,
   weatherCaptionMinWidthUnscaledPx,
   weatherCaptionUnit,
 } from "../../lib/geo/layout";
@@ -264,12 +265,16 @@ export function StatisticsHud({
         }px`,
       }
     : {};
-  // The estimator sizes a panel with a chart exactly, so the box is fixed to the placed rect.
+  // A panel with a chart is fixed to the placed rect so the chart and the metrics share the
+  // width the solver reserved. The rect also holds the weather caption slot below the box.
   const chartPlacementSize: React.CSSProperties =
     chartBox && layoutPlacement
       ? {
           width: `${layoutPlacement.rect.width / baseScale}px`,
-          height: `${layoutPlacement.rect.height / baseScale}px`,
+          height: `${
+            layoutPlacement.rect.height / baseScale -
+            (showWeatherCaption ? weatherCaptionHeightUnscaledPx(baseScale) : 0)
+          }px`,
         }
       : {};
   const placementStyle: React.CSSProperties = layoutPlacement

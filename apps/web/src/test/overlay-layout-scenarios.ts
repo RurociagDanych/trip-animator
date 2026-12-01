@@ -25,6 +25,7 @@ export const FIRST_PANEL_METRICS: StatisticMetric[] = [
   "elapsed-time",
 ];
 export const SECOND_PANEL_METRICS: StatisticMetric[] = ["grade", "hr", "distance-remaining"];
+export const CHART_PANEL_WEATHER_METRICS: StatisticMetric[] = ["weather-temperature", "weather-wind"];
 
 function point(lon: number, lat: number, distM: number, elapsedS: number): TimelinePoint {
   return {
@@ -63,6 +64,14 @@ export interface ScenarioChart {
   panel: "first" | "second";
   side: ElevationChartSide;
   scale: number;
+  /** Adds `CHART_PANEL_WEATHER_METRICS` to the panel that holds the chart. */
+  weather?: boolean;
+}
+
+/** Metrics of the first or second scenario panel, including the weather metrics of a chart. */
+export function scenarioPanelMetrics(panel: ScenarioChart["panel"], chart?: ScenarioChart | null): StatisticMetric[] {
+  const metrics = panel === "first" ? FIRST_PANEL_METRICS : SECOND_PANEL_METRICS;
+  return chart?.weather && chart.panel === panel ? [...metrics, ...CHART_PANEL_WEATHER_METRICS] : metrics;
 }
 
 export interface OverlayScenario {
@@ -106,12 +115,12 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
   if (s.chapterCardScale !== undefined) spec.chapter_card_scale = s.chapterCardScale;
   const first = createDefaultStatisticsPanelConfig();
   first.position = s.firstPanel;
-  first.metrics = FIRST_PANEL_METRICS;
+  first.metrics = scenarioPanelMetrics("first", s.chart);
   spec.statistics_panels = [first];
   if (s.secondPanel) {
     const second = createDefaultStatisticsPanelConfig();
     second.position = s.secondPanel;
-    second.metrics = SECOND_PANEL_METRICS;
+    second.metrics = scenarioPanelMetrics("second", s.chart);
     spec.statistics_panels.push(second);
   }
   if (s.chart) {
@@ -214,7 +223,7 @@ export function scenarioLabel(s: OverlayScenario): string {
     `${s.width}x${s.height}`,
     s.firstPanel,
     s.secondPanel ?? "-",
-    s.chart ? `chart ${s.chart.panel} ${s.chart.side} ${s.chart.scale}` : "no chart",
+    s.chart ? `chart ${s.chart.panel} ${s.chart.side} ${s.chart.scale}${s.chart.weather ? " weather" : ""}` : "no chart",
     `chapter ${s.chapterCardScale}`,
     s.watermark ? "wm" : "-",
     s.photo ? "photo" : "-",

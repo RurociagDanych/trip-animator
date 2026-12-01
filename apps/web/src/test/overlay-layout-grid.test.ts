@@ -4,18 +4,24 @@ import {
   createDefaultStatisticsPanelConfig,
   type ElevationChartSide,
   type PanelPosition,
+  type StatisticsPanelConfig,
 } from "../lib/api/types";
-import { MIN_CHAPTER_CARD_SCALE, estimateStatisticsHudSize, hudShrinkCaps } from "../lib/geo/layout";
 import {
-  FIRST_PANEL_METRICS,
+  MIN_CHAPTER_CARD_SCALE,
+  estimateStatisticsHudSize,
+  hudShrinkCaps,
+  weatherCaptionHeightUnscaledPx,
+  type StageLayoutSolution,
+} from "../lib/geo/layout";
+import {
   LONG_MAP_CREDITS,
-  SECOND_PANEL_METRICS,
   SHORT_MAP_CREDITS,
   drawnRects,
   frameOf,
   insideFrame,
   overlappingPairs,
   scenarioLabel,
+  scenarioPanelMetrics,
   solveScenario,
   type OverlayScenario,
   type ScenarioChart,
@@ -77,6 +83,49 @@ function expectedScenarioCount(): number {
   return RESOLUTION_PRESETS.length * pairs * GRID_CHAPTER_SCALES.length * 2 ** 5 * GRID_MAP_CREDITS.length;
 }
 
+interface ChartPanelCheck {
+  offEdge: string[];
+  sizeMismatch: string[];
+  shrunk: boolean;
+  placedScale: number;
+}
+
+/** Checks the placed panel that holds the chart against its edge slot and its size estimate. */
+function checkChartPanel(scenario: OverlayScenario, layout: StageLayoutSolution, label: string): ChartPanelCheck | "missing" {
+  const chart = scenario.chart!;
+  const holderIndex = chart.panel === "first" ? 0 : 1;
+  const placed = layout.huds[holderIndex];
+  if (!placed) return "missing";
+  const { width, height } = scenario;
+  const config: StatisticsPanelConfig = {
+    ...createDefaultStatisticsPanelConfig(),
+    position: chart.panel === "first" ? scenario.firstPanel : (scenario.secondPanel as PanelPosition),
+    metrics: scenarioPanelMetrics(chart.panel, chart),
+    elevation_chart: true,
+    elevation_chart_side: chart.side,
+    elevation_chart_scale: chart.scale,
+  };
+  const chip = holderIndex === 0;
+  const unshrunk = estimateStatisticsHudSize(config, chip, width, height);
+  const matchesEstimate = [Infinity, ...hudShrinkCaps(unshrunk.scale)].some((cap) => {
+    const estimate = estimateStatisticsHudSize(config, chip, width, height, cap);
+    return (
+      placed.rect.width === estimate.width &&
+      placed.rect.height === estimate.height &&
+      placed.scale === estimate.scale &&
+      placed.rows === estimate.rows
+    );
+  });
+  return {
+    offEdge: /^(top|bottom)-/.test(placed.slot) ? [] : [`${label}: ${placed.slot}`],
+    sizeMismatch: matchesEstimate
+      ? []
+      : [`${label}: rect ${placed.rect.width}x${placed.rect.height} scale ${placed.scale} rows ${placed.rows}`],
+    shrunk: placed.scale < unshrunk.scale,
+    placedScale: placed.scale,
+  };
+}
+
 function solveGrid(): GridFindings {
   if (gridFindings) return gridFindings;
   const findings: GridFindings = {
@@ -94,7 +143,6 @@ function solveGrid(): GridFindings {
     hiddenChapterCardsWithChart: 0,
     hiddenChapterCardsWithoutChart: 0,
   };
-  const chipPanelIndex = 0;
   for (const preset of RESOLUTION_PRESETS) {
     const { width, height } = frameOf(preset);
     for (const firstPanel of POSITIONS)
@@ -141,37 +189,12 @@ function solveGrid(): GridFindings {
                         }
                         chapterScales.push(layout.chapterCard?.scale ?? null);
                         if (chart) {
-                          const holderIndex = chart.panel === "first" ? 0 : 1;
-                          const placed = layout.huds[holderIndex];
-                          if (!placed) {
-                            findings.chartPanelMissing.push(label);
-                          } else {
-                            if (!/^(top|bottom)-/.test(placed.slot)) findings.chartPanelOffEdge.push(`${label}: ${placed.slot}`);
-                            const config = {
-                              ...createDefaultStatisticsPanelConfig(),
-                              position: chart.panel === "first" ? firstPanel : (secondPanel as PanelPosition),
-                              metrics: chart.panel === "first" ? FIRST_PANEL_METRICS : SECOND_PANEL_METRICS,
-                              elevation_chart: true,
-                              elevation_chart_side: chart.side,
-                              elevation_chart_scale: chart.scale,
-                            };
-                            const chip = chart.panel === "first" && holderIndex === chipPanelIndex;
-                            const unshrunk = estimateStatisticsHudSize(config, chip, width, height);
-                            const matchesEstimate = [Infinity, ...hudShrinkCaps(unshrunk.scale)].some((cap) => {
-                              const estimate = estimateStatisticsHudSize(config, chip, width, height, cap);
-                              return (
-                                placed.rect.width === estimate.width &&
-                                placed.rect.height === estimate.height &&
-                                placed.scale === estimate.scale &&
-                                placed.rows === estimate.rows
-                              );
-                            });
-                            if (!matchesEstimate) {
-                              findings.panelSizeMismatch.push(
-                                `${label}: rect ${placed.rect.width}x${placed.rect.height} scale ${placed.scale} rows ${placed.rows}`,
-                              );
-                            }
-                            if (placed.scale < unshrunk.scale) findings.shrunkChartPanels++;
+                          const check = checkChartPanel(scenario, layout, label);
+                          if (check === "missing") findings.chartPanelMissing.push(label);
+                          else {
+                            findings.chartPanelOffEdge.push(...check.offEdge);
+                            findings.panelSizeMismatch.push(...check.sizeMismatch);
+                            if (check.shrunk) findings.shrunkChartPanels++;
                           }
                         }
                       }
@@ -262,4 +285,61 @@ describe("exhaustive overlay grid over every export resolution", () => {
   it("keeps the chapter card size when only the photo card changes", () => {
     expectNone(solveGrid().chapterResizedByPhoto);
   });
+});
+
+describe("overlay grid with a weather metric in the panel that holds the chart", () => {
+  function solveWeatherGrid() {
+    const findings = { scenarios: 0, outside: [] as string[], overlaps: [] as string[], panel: [] as string[] };
+    for (const preset of RESOLUTION_PRESETS) {
+      const { width, height } = frameOf(preset);
+      for (const firstPanel of POSITIONS)
+        for (const secondPanel of [null, ...POSITIONS])
+          for (const placement of chartPlacements(firstPanel, secondPanel)) {
+            if (!placement) continue;
+            for (const chapterCardScale of GRID_CHAPTER_SCALES)
+              for (const watermark of [false, true])
+                for (const photo of [false, true])
+                  for (const mapCredits of GRID_MAP_CREDITS) {
+                    const scenario: OverlayScenario = {
+                      width,
+                      height,
+                      firstPanel,
+                      secondPanel,
+                      chart: { ...placement, weather: true },
+                      chapterCard: true,
+                      watermark,
+                      chapterCardScale,
+                      photo,
+                      mapCredits,
+                    };
+                    findings.scenarios++;
+                    const layout = solveScenario(scenario);
+                    const label = scenarioLabel(scenario);
+                    for (const [name, rect] of drawnRects(layout)) {
+                      if (!insideFrame(rect, width, height)) findings.outside.push(`${label}: ${name}`);
+                    }
+                    for (const pair of overlappingPairs(layout)) findings.overlaps.push(`${label}: ${pair}`);
+                    const check = checkChartPanel(scenario, layout, label);
+                    if (check === "missing") {
+                      findings.panel.push(`${label}: missing`);
+                      continue;
+                    }
+                    findings.panel.push(...check.offEdge, ...check.sizeMismatch);
+                    const placed = layout.huds[placement.panel === "first" ? 0 : 1]!;
+                    const boxH = placed.rect.height / check.placedScale - weatherCaptionHeightUnscaledPx(check.placedScale);
+                    const chartH = Math.round(84 * placement.scale) + 2;
+                    if (boxH < chartH) findings.panel.push(`${label}: box ${boxH} below chart ${chartH}`);
+                  }
+          }
+    }
+    return findings;
+  }
+
+  it("keeps the panel, its chart and its caption slot inside the frame and clear of every overlay", () => {
+    const findings = solveWeatherGrid();
+    expect(findings.scenarios).toBeGreaterThan(20_000);
+    expectNone(findings.outside);
+    expectNone(findings.overlaps);
+    expectNone(findings.panel);
+  }, GRID_TIMEOUT_MS);
 });

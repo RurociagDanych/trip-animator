@@ -118,6 +118,38 @@ describe("StatisticsHud with an Elevation Chart", () => {
       }
     }
   });
+
+  it.each(RESOLUTION_PRESETS)(
+    "keeps the weather caption of a chart panel inside the placed rect at %s",
+    (preset) => {
+      const { width, height } = frameOf(preset);
+      for (const chartScale of CHART_SCALES)
+        for (const position of ["top", "bottom"] as const)
+          for (const textSize of [12, 24, 48, 72])
+            for (const panelScale of [0.5, 1, 2]) {
+              const config = chartPanel({
+                position,
+                elevation_chart_scale: chartScale,
+                text_size: textSize,
+                scale: panelScale,
+                metrics: [...createDefaultStatisticsPanelConfig().metrics, "weather-temperature", "weather-wind"],
+              });
+              const view = placeAndRender(config, width, height);
+              const hud = screen.getByTestId("statistics-hud");
+              const caption = screen.getByTestId("hud-weather-caption");
+              const { rect, scale } = view.placement;
+              const label = `${preset} ${position} chart ${chartScale} text ${textSize} scale ${panelScale}`;
+              const boxH = parseFloat(hud.style.height);
+              const captionH = parseFloat(caption.style.marginTop) + parseFloat(caption.style.height);
+              expect(boxH + captionH, label).toBeCloseTo(rect.height / scale, 2);
+              expect(boxH, label).toBeGreaterThanOrEqual(parseFloat(screen.getByTestId("hud-elevation-chart").style.height) + 2);
+              expect(parseFloat(hud.style.width) * scale, label).toBeCloseTo(rect.width, 1);
+              expect(rect.y + rect.height, label).toBeLessThanOrEqual(height);
+              view.unmount();
+            }
+    },
+    30_000,
+  );
 });
 
 describe("elevationChartHeaderFontPx", () => {
