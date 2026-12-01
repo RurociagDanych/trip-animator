@@ -494,9 +494,10 @@ export function estimateFinalePosterSize(
 /**
  * Box reserved for the map credit in the bottom-right corner of the frame, in frame pixels.
  *
- * Sized from the text at 10 px with a per-character width above the widest Chromium fallback
- * font measured (DejaVu Sans, 5.58 px), so the drawn credit always fits inside it. Text wider
- * than the frame wraps, which the estimate counts with slack for words that do not fill a line.
+ * Sized from the text at 10 px with a per-character width above the render worker's font
+ * (Noto Sans, at most 5.22 px measured) and above DejaVu Sans (5.58 px), the widest fallback
+ * measured on a dev host, so the drawn credit always fits inside it. Text wider than the frame
+ * wraps, which the estimate counts with slack for words that do not fill a line.
  */
 export function estimateMapCreditRect(credits: readonly string[], frameW: number, frameH: number): Rect {
   const textW = formatMapAttributionCredits(credits).length * MAP_CREDIT_CHAR_WIDTH_PX;

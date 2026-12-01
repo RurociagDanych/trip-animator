@@ -19,12 +19,14 @@ const GRID_CHAPTER_SCALES = [0.5, 1, 1.5, 2];
 const GRID_TIMEOUT_MS = 30_000;
 const GRID_MAP_CREDITS = [SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
 // The poster never shrinks (owner decision), so on 720x720 and 720x900 with two panels and a
-// reserved map credit it can have no free place. Measured on this grid over both credit texts:
-// 3,816 overlaps with panels, photo cards or the color legend; origin/main had 1,144 on the
-// same grid without a credit (panels and photo cards, 720x720 only).
+// reserved map credit it can have no free place. This grid runs each credit text once; the
+// ceiling is the sum of the two texts. Measured per credit text against the same grid without a
+// credit: 1,864 (short text) and 1,952 (long text) overlaps with panels, photo cards or the
+// color legend, against 1,144 without a credit (panels and photo cards, 720x720 only).
 const MAX_POSTER_OVERLAPS = 3_816;
-// Measured on this grid over both credit texts (origin/main: 4,034 and 7,016 without a credit).
-// A rise means the solver dropped a free position and hides instead.
+// Hidden counts per credit text against the same grid without a credit (4,034 charts and 7,016
+// chapter cards): short text 4,046 and 7,534, long text 4,328 and 8,385. The ceilings below are
+// the sums over both texts. A rise means the solver dropped a free position and hides instead.
 const MAX_HIDDEN_ELEVATIONS = 8_374;
 const MAX_HIDDEN_CHAPTER_CARDS = 15_919;
 
