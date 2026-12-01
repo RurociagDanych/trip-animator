@@ -76,6 +76,7 @@ export type HudRowCount = 1 | 2;
 export interface StageLayoutSolution {
   /** One entry per `spec.statistics_panels` item, in order; null when that panel is not drawn. */
   huds: (HudPlacement | null)[];
+  /** Null when the chart is off, or while a photo card or the finale poster leaves it no free place. */
   elevation: {
     rect: Rect;
     anchorLeft: boolean;
@@ -90,9 +91,13 @@ export interface StageLayoutSolution {
     corner: "top-right" | "bottom-right" | "top-left" | "bottom-left";
     style: PhotoCardStyle;
   } | null;
+  /** Null when no card is active, or when it has no free place at `MIN_CHAPTER_CARD_SCALE` in this frame. */
   chapterCard: {
     rect: Rect;
-    /** Factor applied to the unscaled box: user scale x frame factor, reduced when the box had to be fitted. */
+    /**
+     * Factor applied to the unscaled box: user scale x frame factor, reduced when the box had to be
+     * fitted, never below `MIN_CHAPTER_CARD_SCALE`. Photo cards do not affect it.
+     */
     scale: number;
   } | null;
   finalePoster: {
