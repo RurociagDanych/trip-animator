@@ -4,6 +4,7 @@ import { RESOLUTION_PRESETS, type PanelPosition } from "../lib/api/types";
 import {
   estimateChapterCardSize,
   estimateElevationOverlaySize,
+  estimateFinalePosterSize,
   hudFrameScaleFactor,
   MIN_CHAPTER_CARD_SCALE,
   rectsIntersect,
@@ -143,6 +144,55 @@ describe("overlay scale in the layout solver", () => {
       ),
       { numRuns: 600 },
     );
+  });
+});
+
+describe("finale poster placement", () => {
+  it("keeps the finale poster off the elevation chart on a portrait frame", () => {
+    const layout = solveScenario({
+      width: 720,
+      height: 900,
+      firstPanel: "bottom",
+      secondPanel: null,
+      elevation: true,
+      chapterCard: true,
+      watermark: false,
+      finale: true,
+    });
+    expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 900));
+    expect(overlappingPairs(layout)).toEqual([]);
+  });
+
+  it("keeps the finale poster off the chapter card on a square frame", () => {
+    const layout = solveScenario({
+      width: 720,
+      height: 720,
+      firstPanel: "top",
+      secondPanel: "bottom",
+      elevation: false,
+      chapterCard: true,
+      watermark: true,
+      photo: true,
+      finale: true,
+    });
+    expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 720));
+    expect(overlappingPairs(layout)).toEqual([]);
+  });
+
+  it("hides the elevation chart while a finale poster has no free placement", () => {
+    const scenario: OverlayScenario = {
+      width: 720,
+      height: 720,
+      firstPanel: "left",
+      secondPanel: "right",
+      elevation: true,
+      chapterCard: false,
+      watermark: false,
+    };
+    expect(solveScenario(scenario).elevation).not.toBeNull();
+    const layout = solveScenario({ ...scenario, finale: true });
+    expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 720));
+    expect(layout.elevation).toBeNull();
   });
 });
 

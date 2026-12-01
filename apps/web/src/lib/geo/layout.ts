@@ -1247,6 +1247,21 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     resolvedElevation = fit.clear ? { ...fit.placement, scale: fit.scale } : null;
   }
 
+  /** Boxes of `size` 12 px above, below, left and right of each obstacle, aligned to the frame or the obstacle. */
+  const rectsBeside = (obstacles: readonly Rect[], size: { width: number; height: number }): Rect[] => {
+    const box = (x: number, y: number): Rect => ({ x, y, width: size.width, height: size.height });
+    const columns = [EDGE_MARGIN, Math.round((safeW - size.width) / 2), safeW - EDGE_MARGIN - size.width];
+    const centerY = Math.round((safeH - size.height) / 2);
+    return obstacles.flatMap((obstacle) => [
+      ...[obstacle.y + obstacle.height + 12, obstacle.y - 12 - size.height].flatMap((y) =>
+        columns.map((x) => box(x, y)),
+      ),
+      ...[obstacle.x + obstacle.width + 12, obstacle.x - 12 - size.width].flatMap((x) =>
+        [obstacle.y, obstacle.y + obstacle.height - size.height, centerY].map((y) => box(x, y)),
+      ),
+    ]);
+  };
+
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
   let resolvedChapterCard: StageLayoutSolution["chapterCard"] = null;
   if (activeChapter) {
@@ -1350,22 +1365,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         if (attempt.score < bestChapter.score) bestChapter = attempt;
       }
       if (chapterCollides(bestChapter.rect)) {
-        const rightX = safeW - EDGE_MARGIN - chSize.width;
-        const centerY = Math.round((safeH - chSize.height) / 2);
-        const besideObstacles: Rect[] = obstacles.flatMap((obstacle) => [
-          ...[obstacle.y + obstacle.height + 12, obstacle.y - 12 - chSize.height].flatMap((y) =>
-            [EDGE_MARGIN, centerX, rightX].map((x) => ({ x, y, width: chSize.width, height: chSize.height })),
-          ),
-          ...[obstacle.x + obstacle.width + 12, obstacle.x - 12 - chSize.width].flatMap((x) =>
-            [obstacle.y, obstacle.y + obstacle.height - chSize.height, centerY].map((y) => ({
-              x,
-              y,
-              width: chSize.width,
-              height: chSize.height,
-            })),
-          ),
-        ]);
-        const free = [...chapterCandidates, ...hudRelative, ...besideObstacles]
+        const free = [...chapterCandidates, ...hudRelative, ...rectsBeside(obstacles, chSize)]
           .map((rect) => clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN))
           .filter((rect) => !chapterCollides(rect));
         if (free.length === 0) return null;
@@ -1426,22 +1426,55 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       })),
     ];
 
-    let bestPosterRect = clampRectToViewport(posterCandidates[0]!, safeW, safeH, EDGE_MARGIN);
-    let bestPosterScore = Infinity;
-    for (let i = 0; i < posterCandidates.length; i++) {
-      const clamped = clampRectToViewport(posterCandidates[i]!, safeW, safeH, EDGE_MARGIN);
-      let score = i * 5;
-      for (const obs of obstacles) {
-        if (rectsIntersect(clamped, obs, 8)) {
-          score += 2000 + rectIntersectionArea(clamped, obs);
+    const bestPoster = (candidates: readonly Rect[], against: readonly Rect[]): Rect => {
+      let bestPosterRect = clampRectToViewport(candidates[0]!, safeW, safeH, EDGE_MARGIN);
+      let bestPosterScore = Infinity;
+      for (let i = 0; i < candidates.length; i++) {
+        const clamped = clampRectToViewport(candidates[i]!, safeW, safeH, EDGE_MARGIN);
+        let score = i * 5;
+        for (const obs of against) {
+          if (rectsIntersect(clamped, obs, 8)) {
+            score += 2000 + rectIntersectionArea(clamped, obs);
+          }
+        }
+        if (score < bestPosterScore) {
+          bestPosterScore = score;
+          bestPosterRect = clamped;
         }
       }
-      if (score < bestPosterScore) {
-        bestPosterScore = score;
-        bestPosterRect = clamped;
+      return bestPosterRect;
+    };
+    const hitsAny = (rect: Rect, against: readonly Rect[]): boolean =>
+      against.some((obstacle) => rectsIntersect(rect, obstacle));
+
+    let posterRect = bestPoster(posterCandidates, obstacles);
+    if (hitsAny(posterRect, obstacles)) {
+      const wider = [
+        ...posterCandidates,
+        { x: cx, y: EDGE_MARGIN, width: fpSize.width, height: fpSize.height },
+        { x: cx, y: safeH - EDGE_MARGIN - fpSize.height, width: fpSize.width, height: fpSize.height },
+        ...rectsBeside(obstacles, fpSize),
+      ].map((rect) => clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN));
+      const free = wider.filter((rect) => !hitsAny(rect, obstacles));
+      if (free.length > 0) {
+        posterRect = bestPoster(free, obstacles);
+      } else {
+        // The poster keeps its size and the overlays under it give way: the chart and the
+        // chapter card are not drawn while the poster covers them.
+        const fixedObstacles = obstacles.filter(
+          (obstacle) => obstacle !== resolvedElevation?.rect && obstacle !== resolvedChapterCard?.rect,
+        );
+        const clearOfFixed = wider.filter((rect) => !hitsAny(rect, fixedObstacles));
+        const clearOfWatermark = wider.filter((rect) => !overlayCorner || !rectsIntersect(rect, overlayCorner));
+        posterRect = bestPoster(
+          clearOfFixed.length > 0 ? clearOfFixed : clearOfWatermark.length > 0 ? clearOfWatermark : wider,
+          fixedObstacles,
+        );
+        if (resolvedElevation && rectsIntersect(posterRect, resolvedElevation.rect)) resolvedElevation = null;
+        if (resolvedChapterCard && rectsIntersect(posterRect, resolvedChapterCard.rect)) resolvedChapterCard = null;
       }
     }
-    resolvedFinalePoster = { rect: bestPosterRect };
+    resolvedFinalePoster = { rect: posterRect };
   }
 
   const resolvedClimbCallouts: ClimbCalloutSlot[] = [];
