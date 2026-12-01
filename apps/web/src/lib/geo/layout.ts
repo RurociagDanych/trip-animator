@@ -15,6 +15,7 @@ import type {
 } from "./timeline";
 import { CLIMB_CALLOUT_MIN_W, estimateClimbCalloutWidth } from "./climb-names";
 import { formatElevation } from "./format";
+import { formatMapAttributionCredits } from "./map-attribution";
 import { MAX_WEATHER_LABEL_CHARS } from "./weather";
 
 export interface ClimbCalloutTarget {
@@ -108,6 +109,7 @@ export interface StageLayoutSolution {
   } | null;
   climbCallouts: ClimbCalloutSlot[];
   watermarkRect: Rect | null;
+  mapCreditRect: Rect | null;
   fitPadding: ViewportPadding;
   followPadding: ViewportPadding;
 }
@@ -116,6 +118,13 @@ const EDGE_MARGIN = 12;
 const WATERMARK_MARGIN_RIGHT = 12;
 const WATERMARK_MARGIN_BOTTOM = 28;
 const WATERMARK_PANEL_GAP = 12;
+const MAP_CREDIT_CHAR_WIDTH_PX = 5.8;
+const MAP_CREDIT_PADDING_X_PX = 16;
+const MAP_CREDIT_PADDING_Y_PX = 4;
+const MAP_CREDIT_LINE_HEIGHT_PX = 16;
+const MAP_CREDIT_WRAP_SLACK_PX = 60;
+const MAP_CREDIT_SAFETY_PX = 4;
+const MAP_CREDIT_GAP = 8;
 const DEG2RAD = Math.PI / 180;
 // MapLibre standard vertical FOV ~36.87 deg -> cameraToCenterDistance = 1.5 * H
 const CAMERA_DISTANCE_FACTOR = 1.5;
@@ -482,6 +491,24 @@ export function estimateFinalePosterSize(
   return { width, height };
 }
 
+/**
+ * Box reserved for the map credit in the bottom-right corner of the frame, in frame pixels.
+ *
+ * Sized from the text at 10 px with a per-character width above the widest Chromium fallback
+ * font measured (DejaVu Sans, 5.58 px), so the drawn credit always fits inside it. Text wider
+ * than the frame wraps, which the estimate counts with slack for words that do not fill a line.
+ */
+export function estimateMapCreditRect(credits: readonly string[], frameW: number, frameH: number): Rect {
+  const textW = formatMapAttributionCredits(credits).length * MAP_CREDIT_CHAR_WIDTH_PX;
+  const boxW = Math.min(frameW, Math.ceil(textW + MAP_CREDIT_PADDING_X_PX));
+  const lineW = Math.max(1, frameW - MAP_CREDIT_PADDING_X_PX - MAP_CREDIT_WRAP_SLACK_PX);
+  const lines = Math.max(1, Math.ceil(textW / lineW));
+  const boxH = lines * MAP_CREDIT_LINE_HEIGHT_PX + MAP_CREDIT_PADDING_Y_PX;
+  const width = Math.min(frameW, boxW + MAP_CREDIT_SAFETY_PX);
+  const height = Math.min(frameH, boxH + MAP_CREDIT_SAFETY_PX);
+  return { x: frameW - width, y: frameH - height, width, height };
+}
+
 function positionToNominalSlot(pos: PanelPosition): HudSlotId {
   switch (pos) {
     case "top":
@@ -679,6 +706,8 @@ export interface SolveStageLayoutInput {
     bearing: number;
   };
   travelDurationS?: number;
+  /** Credit lines the stage draws in the bottom-right corner; the solver keeps every overlay clear of them. */
+  mapCredits?: readonly string[];
 }
 
 /**
@@ -716,6 +745,11 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       )
     : null;
   const cornerReserve = defaultWatermarkRect;
+  const mapCreditRect = input.mapCredits ? estimateMapCreditRect(input.mapCredits, safeW, safeH) : null;
+  const liftClearOfCredit = (rect: Rect): Rect =>
+    mapCreditRect && rectsIntersect(rect, mapCreditRect, MAP_CREDIT_GAP)
+      ? { ...rect, y: mapCreditRect.y - MAP_CREDIT_GAP - rect.height }
+      : rect;
 
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
   const hasActivityChip = evaluated.activeStage !== null;
@@ -728,7 +762,12 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       safeH,
     );
     const slot = positionToNominalSlot(panel.position);
-    return { panel, size, slot, rect: slotToRect(slot, size.width, size.height, safeW, safeH) };
+    return {
+      panel,
+      size,
+      slot,
+      rect: liftClearOfCredit(slotToRect(slot, size.width, size.height, safeW, safeH)),
+    };
   });
 
   const basePad = 48;
@@ -894,7 +933,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       for (let sIdx = 0; sIdx < candidateSlots.length; sIdx++) {
         const slot = candidateSlots[sIdx]!;
         const dim = slotDimensions(slot);
-        const rect = slotToRect(slot, dim.width, dim.height, safeW, safeH);
+        const rect = liftClearOfCredit(slotToRect(slot, dim.width, dim.height, safeW, safeH));
 
         let score = markerBlocks(rect) ? 10_000 : 0;
         if (hitsPlaced(rect)) {
@@ -905,6 +944,9 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         }
         if (cornerReserve && rectsIntersect(rect, cornerReserve, 8)) {
           score += 800;
+        }
+        if (mapCreditRect && rectsIntersect(rect, mapCreditRect)) {
+          score += 10_000;
         }
         if (slot !== nominalSlot) {
           const sameEdge = slot.split("-")[0] === nominalSlot.split("-")[0];
@@ -930,8 +972,19 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     placedHudRects.push(resolved.rect);
   }
 
-  const watermarkRect = placeWatermark(defaultWatermarkRect, placedHudRects);
+  const watermarkRect = placeWatermark(
+    defaultWatermarkRect,
+    mapCreditRect ? [...placedHudRects, mapCreditRect] : placedHudRects,
+  );
   const overlayCorner = watermarkRect;
+  const cornerObstacles: Rect[] = [];
+  if (overlayCorner) cornerObstacles.push(overlayCorner);
+  if (mapCreditRect) cornerObstacles.push(mapCreditRect);
+  const bottomRightTop = (gap: number): number =>
+    Math.min(
+      overlayCorner ? overlayCorner.y - gap : safeH - EDGE_MARGIN,
+      mapCreditRect ? mapCreditRect.y - gap : Infinity,
+    );
 
   type ElevationFit = { placement: { rect: Rect; anchorLeft: boolean }; scale: number; clear: boolean };
   const hitsAnyHud = (rect: Rect, gap = 12): boolean =>
@@ -941,12 +994,12 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       ...placedHudRects.filter((hudRect) => rectsIntersect(rect, hudRect, 12)).map((r) => r.y),
     );
   const placeElevation = (size: { width: number; height: number }) => {
-    let elevRect: Rect = {
+    let elevRect: Rect = liftClearOfCredit({
       x: EDGE_MARGIN,
       y: safeH - EDGE_MARGIN - size.height,
       width: size.width,
       height: size.height,
-    };
+    });
     let anchorLeft = true;
 
     if (hitsAnyHud(elevRect)) {
@@ -960,7 +1013,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       } else {
         // Flip to right side above watermark if left/bottom-left is blocked by HUD
         anchorLeft = false;
-        const wmTop = overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN;
+        const wmTop = bottomRightTop(12);
         elevRect = {
           x: safeW - EDGE_MARGIN - size.width,
           y: Math.max(EDGE_MARGIN, wmTop - size.height),
@@ -979,7 +1032,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     return { rect: clampRectToViewport(elevRect, safeW, safeH, EDGE_MARGIN), anchorLeft };
   };
   const elevationCollides = (rect: Rect): boolean =>
-    hitsAnyHud(rect, 0) || (overlayCorner !== null && rectsIntersect(rect, overlayCorner));
+    hitsAnyHud(rect, 0) || cornerObstacles.some((corner) => rectsIntersect(rect, corner));
   /**
    * Largest chart that clears panels, the watermark and `extraObstacles`.
    * With `inPlaceOf`, fitting starts at that earlier placement's scale and first tries the chart
@@ -1021,13 +1074,28 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     resolvedElevation = { ...fit.placement, scale: fit.scale };
   }
 
+  /** Boxes of `size` 12 px above, below, left and right of each obstacle, aligned to the frame or the obstacle. */
+  const rectsBeside = (obstacles: readonly Rect[], size: { width: number; height: number }): Rect[] => {
+    const box = (x: number, y: number): Rect => ({ x, y, width: size.width, height: size.height });
+    const columns = [EDGE_MARGIN, Math.round((safeW - size.width) / 2), safeW - EDGE_MARGIN - size.width];
+    const centerY = Math.round((safeH - size.height) / 2);
+    return obstacles.flatMap((obstacle) => [
+      ...[obstacle.y + obstacle.height + 12, obstacle.y - 12 - size.height].flatMap((y) =>
+        columns.map((x) => box(x, y)),
+      ),
+      ...[obstacle.x + obstacle.width + 12, obstacle.x - 12 - size.width].flatMap((x) =>
+        [obstacle.y, obstacle.y + obstacle.height - size.height, centerY].map((y) => box(x, y)),
+      ),
+    ]);
+  };
+
   const legendSize = estimateColorLegendSize(spec.color_by, evaluated.colorLegendStops, safeW);
   let resolvedColorLegend: StageLayoutSolution["colorLegend"] = null;
   if (legendSize) {
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
-    if (overlayCorner) obstacles.push(overlayCorner);
+    obstacles.push(...cornerObstacles);
 
     const lgW = legendSize.width;
     const lgH = legendSize.height;
@@ -1057,7 +1125,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       ]),
       {
         x: safeW - EDGE_MARGIN - lgW,
-        y: (overlayCorner ? overlayCorner.y - 10 : safeH - EDGE_MARGIN) - lgH,
+        y: bottomRightTop(10) - lgH,
         width: lgW,
         height: lgH,
       },
@@ -1107,23 +1175,14 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         bestLegendRect = clamped;
       }
     }
+    if (mapCreditRect && bestLegendScore >= 2000) {
+      const free = rectsBeside(obstacles, { width: lgW, height: lgH })
+        .map((rect) => clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN))
+        .filter((rect) => !obstacles.some((obstacle) => rectsIntersect(rect, obstacle, 8)));
+      if (free.length > 0) bestLegendRect = free[0]!;
+    }
     resolvedColorLegend = { rect: bestLegendRect };
   }
-
-  /** Boxes of `size` 12 px above, below, left and right of each obstacle, aligned to the frame or the obstacle. */
-  const rectsBeside = (obstacles: readonly Rect[], size: { width: number; height: number }): Rect[] => {
-    const box = (x: number, y: number): Rect => ({ x, y, width: size.width, height: size.height });
-    const columns = [EDGE_MARGIN, Math.round((safeW - size.width) / 2), safeW - EDGE_MARGIN - size.width];
-    const centerY = Math.round((safeH - size.height) / 2);
-    return obstacles.flatMap((obstacle) => [
-      ...[obstacle.y + obstacle.height + 12, obstacle.y - 12 - size.height].flatMap((y) =>
-        columns.map((x) => box(x, y)),
-      ),
-      ...[obstacle.x + obstacle.width + 12, obstacle.x - 12 - size.width].flatMap((x) =>
-        [obstacle.y, obstacle.y + obstacle.height - size.height, centerY].map((y) => box(x, y)),
-      ),
-    ]);
-  };
 
   const photoStyle: PhotoCardStyle = spec.photo_card_style ?? "corner";
   let resolvedPhotoCard: StageLayoutSolution["photoCard"] = null;
@@ -1132,7 +1191,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     obstacles.push(...placedHudRects);
     if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
-    if (overlayCorner) obstacles.push(overlayCorner);
+    obstacles.push(...cornerObstacles);
 
     let markerScreen: { x: number; y: number } | null = null;
     if (followCamera) {
@@ -1169,7 +1228,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         corner: "bottom-right",
         rect: {
           x: safeW - EDGE_MARGIN - card.width,
-          y: (overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN) - card.height,
+          y: bottomRightTop(12) - card.height,
           width: card.width,
           height: card.height,
         },
@@ -1312,7 +1371,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       if (elevation) obstacles.push(elevation.rect);
       if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
       if (photo) obstacles.push(photo.rect);
-      if (overlayCorner) obstacles.push(overlayCorner);
+      obstacles.push(...cornerObstacles);
       return { elevation, obstacles };
     };
     // The size is chosen without the photo card and its effect on the chart, so a photo that
@@ -1369,7 +1428,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         },
         {
           x: safeW - EDGE_MARGIN - chSize.width,
-          y: (overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN) - chSize.height,
+          y: bottomRightTop(12) - chSize.height,
           width: chSize.width,
           height: chSize.height,
         },
@@ -1436,7 +1495,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
     if (resolvedChapterCard) obstacles.push(resolvedChapterCard.rect);
-    if (overlayCorner) obstacles.push(overlayCorner);
+    obstacles.push(...cornerObstacles);
 
     const cx = Math.round((safeW - fpSize.width) / 2);
     const cy = Math.round((safeH - fpSize.height) / 2);
@@ -1501,7 +1560,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           (obstacle) => obstacle !== resolvedElevation?.rect && obstacle !== resolvedChapterCard?.rect,
         );
         const clearOfFixed = wider.filter((rect) => !hitsAny(rect, fixedObstacles));
-        const clearOfWatermark = wider.filter((rect) => !overlayCorner || !rectsIntersect(rect, overlayCorner));
+        const clearOfWatermark = wider.filter((rect) => !cornerObstacles.some((corner) => rectsIntersect(rect, corner)));
         posterRect = bestPoster(
           clearOfFixed.length > 0 ? clearOfFixed : clearOfWatermark.length > 0 ? clearOfWatermark : wider,
           fixedObstacles,
@@ -1565,7 +1624,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (resolvedPhotoCard) staticObstacles.push(resolvedPhotoCard.rect);
     if (resolvedChapterCard) staticObstacles.push(resolvedChapterCard.rect);
     if (resolvedFinalePoster) staticObstacles.push(resolvedFinalePoster.rect);
-    if (overlayCorner) staticObstacles.push(overlayCorner);
+    staticObstacles.push(...cornerObstacles);
 
     for (const target of calloutTargets) {
       const pillW = target.summitName
@@ -1630,6 +1689,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     finalePoster: resolvedFinalePoster,
     climbCallouts: resolvedClimbCallouts,
     watermarkRect,
+    mapCreditRect,
     fitPadding,
     followPadding,
   };

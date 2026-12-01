@@ -28,3 +28,8 @@ export function buildMapAttributionCredits(
   }
   return credits;
 }
+
+/** Joins credit lines into the single text line the stage draws and the layout solver measures. */
+export function formatMapAttributionCredits(credits: readonly string[]): string {
+  return credits.join(" · ");
+}

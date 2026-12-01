@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import { RESOLUTION_PRESETS, type PanelPosition } from "../lib/api/types";
 import { MIN_CHAPTER_CARD_SCALE } from "../lib/geo/layout";
 import {
+  LONG_MAP_CREDITS,
+  SHORT_MAP_CREDITS,
   drawnRects,
   frameOf,
   insideFrame,
@@ -14,18 +16,23 @@ import {
 const POSITIONS: PanelPosition[] = ["top", "bottom", "left", "right"];
 const GRID_ELEVATION_SCALES = [0.5, 1, 1.5, 1.7, 2];
 const GRID_CHAPTER_SCALES = [0.5, 1, 1.5, 2];
-// The poster never shrinks (owner decision), so on 720x720 with two 1.6x panels it can have no
-// free place. Measured on this grid: 1,144 overlaps with panels or photo cards; origin/main had
-// 12,160 on 720x720, 720x900 and 720x1280.
-const MAX_POSTER_OVERLAPS = 1_144;
-// Measured on this grid. A rise means the solver dropped a free position and hides instead.
-const MAX_HIDDEN_ELEVATIONS = 4_034;
-const MAX_HIDDEN_CHAPTER_CARDS = 7_016;
+const GRID_TIMEOUT_MS = 30_000;
+const GRID_MAP_CREDITS = [SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
+// The poster never shrinks (owner decision), so on 720x720 and 720x900 with two panels and a
+// reserved map credit it can have no free place. Measured on this grid over both credit texts:
+// 3,816 overlaps with panels, photo cards or the color legend; origin/main had 1,144 on the
+// same grid without a credit (panels and photo cards, 720x720 only).
+const MAX_POSTER_OVERLAPS = 3_816;
+// Measured on this grid over both credit texts (origin/main: 4,034 and 7,016 without a credit).
+// A rise means the solver dropped a free position and hides instead.
+const MAX_HIDDEN_ELEVATIONS = 8_374;
+const MAX_HIDDEN_CHAPTER_CARDS = 15_919;
 
 interface GridFindings {
   scenarios: number;
   outside: string[];
   overlaps: string[];
+  mapCreditMissing: string[];
   chapterBelowFloor: string[];
   chapterResizedByPhoto: string[];
   elevationHiddenWithoutPoster: string[];
@@ -45,6 +52,7 @@ function solveGrid(): GridFindings {
     scenarios: 0,
     outside: [],
     overlaps: [],
+    mapCreditMissing: [],
     chapterBelowFloor: [],
     chapterResizedByPhoto: [],
     elevationHiddenWithoutPoster: [],
@@ -60,7 +68,8 @@ function solveGrid(): GridFindings {
             for (const watermark of [false, true])
               for (const colorLegend of [false, true])
                 for (const followCamera of [false, true])
-                  for (const finale of [false, true]) {
+                  for (const finale of [false, true])
+                    for (const mapCredits of GRID_MAP_CREDITS) {
                     const chapterScales: (number | null)[] = [];
                     for (const photo of [false, true]) {
                       const scenario: OverlayScenario = {
@@ -77,6 +86,7 @@ function solveGrid(): GridFindings {
                         finale,
                         colorLegend,
                         followCamera,
+                        mapCredits,
                       };
                       findings.scenarios++;
                       const layout = solveScenario(scenario);
@@ -84,6 +94,7 @@ function solveGrid(): GridFindings {
                       for (const [name, rect] of drawnRects(layout)) {
                         if (!insideFrame(rect, width, height)) findings.outside.push(`${label}: ${name}`);
                       }
+                      if (!layout.mapCreditRect) findings.mapCreditMissing.push(label);
                       for (const pair of overlappingPairs(layout)) findings.overlaps.push(`${label}: ${pair}`);
                       if (layout.chapterCard && layout.chapterCard.scale < MIN_CHAPTER_CARD_SCALE) {
                         findings.chapterBelowFloor.push(`${label}: ${layout.chapterCard.scale}`);
@@ -110,9 +121,9 @@ function solveGrid(): GridFindings {
 describe("exhaustive overlay grid over every export resolution", () => {
   it("solves every combination of the grid", () => {
     expect(solveGrid().scenarios).toBe(
-      RESOLUTION_PRESETS.length * 4 * 5 * GRID_ELEVATION_SCALES.length * GRID_CHAPTER_SCALES.length * 2 ** 5,
+      RESOLUTION_PRESETS.length * 4 * 5 * GRID_ELEVATION_SCALES.length * GRID_CHAPTER_SCALES.length * 2 ** 5 * GRID_MAP_CREDITS.length,
     );
-  });
+  }, GRID_TIMEOUT_MS);
 
   it("keeps every drawn overlay inside the frame", () => {
     expectNone(solveGrid().outside);
@@ -126,14 +137,23 @@ describe("exhaustive overlay grid over every export resolution", () => {
     expectNone(solveGrid().overlaps.filter((overlap) => !overlap.includes("finalePoster")));
   });
 
-  it("lets a finale poster without a free place overlap only panels or photo cards on 720x720", () => {
+  it("lets a finale poster without a free place overlap only panels, photo cards or the legend on 720x720 and 720x900", () => {
     const posterOverlaps = solveGrid().overlaps.filter((overlap) => overlap.includes("finalePoster"));
     expectNone(
       posterOverlaps.filter(
-        (overlap) => !overlap.startsWith("720x720|") || !/: (panel\d|photoCard) x finalePoster$/.test(overlap),
+        (overlap) =>
+          !/^720x(720|900)\|/.test(overlap) || !/: (panel\d|photoCard|colorLegend) x finalePoster$/.test(overlap),
       ),
     );
     expect(posterOverlaps.length).toBeLessThanOrEqual(MAX_POSTER_OVERLAPS);
+  });
+
+  it("reserves the map credit in every scenario", () => {
+    expectNone(solveGrid().mapCreditMissing);
+  });
+
+  it("never lets any drawn overlay touch the map credit", () => {
+    expectNone(solveGrid().overlaps.filter((overlap) => overlap.includes("mapCredit")));
   });
 
   it("never draws the chapter card below 0.6", () => {
