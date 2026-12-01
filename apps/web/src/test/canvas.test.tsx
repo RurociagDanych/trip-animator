@@ -1482,6 +1482,15 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       expect(chart.style.transformOrigin).toBe("");
     });
 
+    it("draws the chapter card at landscape scale 1.0 without a transform", () => {
+      const spec = frameSpec("1920x1080", 5);
+      spec.show_chapter_cards = true;
+      renderFrame(spec, "deterministic", 0.01);
+      const card = screen.getByTestId("chapter-card");
+      expect(card.style.transform).toBe("");
+      expect(card.style.transformOrigin).toBe("");
+    });
+
     it("draws the chapter card at the solved size and scale", () => {
       const spec = frameSpec("1080x1920", 5);
       spec.show_chapter_cards = true;

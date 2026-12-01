@@ -91,7 +91,10 @@ export interface StageLayoutSolution {
     corner: "top-right" | "bottom-right" | "top-left" | "bottom-left";
     style: PhotoCardStyle;
   } | null;
-  /** Null when no card is active, or when it has no free place at `MIN_CHAPTER_CARD_SCALE` in this frame. */
+  /**
+   * Null when no card is active, when it has no free place at its chosen scale (photo cards can
+   * hide it but never resize it), or while the finale poster covers it.
+   */
   chapterCard: {
     rect: Rect;
     /**

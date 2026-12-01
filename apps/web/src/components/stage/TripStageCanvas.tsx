@@ -2616,7 +2616,7 @@ export function TripStageCanvas({
             top: `${layout.chapterCard.rect.y}px`,
             width: `${layout.chapterCard.rect.width / layout.chapterCard.scale}px`,
             transform: layout.chapterCard.scale === 1 ? undefined : `scale(${layout.chapterCard.scale})`,
-            transformOrigin: "top left",
+            transformOrigin: layout.chapterCard.scale === 1 ? undefined : "top left",
             opacity: evaluated.chapterCard.opacity,
           }}
         >
