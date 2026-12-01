@@ -31,6 +31,9 @@ describe("Inspector overlay controls", () => {
     expect(screen.queryByLabelText(/Elevation mini-chart overlay/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/Show stage chapter cards/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/Show trip finale poster/i)).not.toBeInTheDocument();
+    for (const name of OVERLAY_TOGGLES) {
+      expect(screen.queryByRole("checkbox", { name })).not.toBeInTheDocument();
+    }
     expect(screen.getByLabelText(/Show climb & summit callouts/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Show transfer arcs/i)).toBeInTheDocument();
   });
