@@ -898,6 +898,7 @@ describe("Route tests: DashboardPage, LoginPage, ForgotPasswordPage, ResetPasswo
                 id: "c-1",
                 stage_id: "s-1",
                 name: "Fictional Meridian Climb",
+                summit_name: "Fictional Meridia\u0301n Pass",
                 category: "HC",
                 start_dist_m: 1000,
                 end_dist_m: 20_000,
@@ -912,6 +913,26 @@ describe("Route tests: DashboardPage, LoginPage, ForgotPasswordPage, ResetPasswo
                 avg_grade_pct: 7.4,
                 max_grade_pct: 12.1,
                 fiets_score: 12.5,
+              },
+              {
+                id: "c-2",
+                stage_id: "s-1",
+                name: "Generated Unnamed Climb",
+                summit_name: null,
+                category: "Cat 3",
+                start_dist_m: 21_000,
+                end_dist_m: 23_000,
+                start_progress: 0.91,
+                end_progress: 0.95,
+                summit_progress: 0.95,
+                summit_lat: 0.13,
+                summit_lon: 0.19,
+                summit_elev_m: 1234,
+                distance_m: 2000,
+                elevation_gain_m: 150,
+                avg_grade_pct: 6.1,
+                max_grade_pct: 8.2,
+                fiets_score: 3.5,
               },
             ],
             splits: [],
@@ -982,8 +1003,14 @@ describe("Route tests: DashboardPage, LoginPage, ForgotPasswordPage, ResetPasswo
 
       renderAtRoute("/share/embed-slug");
       expect(await screen.findByTestId("share-hero-kpis")).toHaveTextContent("25.0 km");
-      expect(await screen.findByText("Fictional Meridian Climb")).toBeInTheDocument();
-      expect(screen.getByText("HC")).toBeInTheDocument();
+      expect(await screen.findByText("Fictional Meridi\u00e1n Pass")).toBeInTheDocument();
+      expect(screen.queryByText("Fictional Meridian Climb")).not.toBeInTheDocument();
+      expect(screen.queryByText("HC")).not.toBeInTheDocument();
+      expect(screen.queryByText("Cat 3")).not.toBeInTheDocument();
+      expect(screen.queryByText("Generated Unnamed Climb")).not.toBeInTheDocument();
+      expect(screen.getByText("2758 m summit")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /1234 m summit/ })).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: /Fictional Meridi\u00e1n Pass/ })).toBeInTheDocument();
 
       fireEvent.click(screen.getByRole("button", { name: /Copy embed/i }));
       expect(await screen.findByText(/Copied embed/i)).toBeInTheDocument();

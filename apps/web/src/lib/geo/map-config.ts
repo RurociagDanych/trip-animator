@@ -751,7 +751,7 @@ export function buildDeckOverlayProps(
   }
 
   if (options?.showClimbCallouts !== false && options?.climbPins && options.climbPins.length > 0) {
-    const reachedClimbs = options.climbPins.filter((c) => c.reached);
+    const reachedClimbs = options.climbPins.filter((c) => c.reached && c.summitName);
     if (reachedClimbs.length > 0) {
       layers.push(
         new ScatterplotLayer<ClimbProgressMarker>({

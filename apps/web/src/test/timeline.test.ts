@@ -625,6 +625,7 @@ describe("Timeline math and formatting", () => {
         id: "c1",
         stage_id: "s-1",
         name: "Fictional Hill",
+        summit_name: "Fictional Hill Pass",
         category: "HC",
         start_dist_m: 200,
         end_dist_m: 800,
@@ -695,6 +696,18 @@ describe("Timeline math and formatting", () => {
     expect(layerIds).toContain("trip-elevation-ridge");
     expect(layerIds).toContain("trip-transfer-arcs");
     expect(layerIds).toContain("trip-climb-pins");
+
+    const unnamedOverlay = buildDeckOverlayProps(evaluated.visiblePaths, evaluated.markerPosition, {
+      climbPins: mapClimbsToTimelineProgress(
+        climbs.map((c) => ({ ...c, summit_name: null })),
+        stages,
+        manifest.spec,
+        0.9,
+      ),
+    });
+    expect((unnamedOverlay.layers ?? []).map((l) => (l as { id?: string }).id)).not.toContain(
+      "trip-climb-pins",
+    );
 
     const plotData = buildTelemetryPlotData(
       [

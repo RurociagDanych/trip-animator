@@ -13,7 +13,18 @@ import type {
   EvaluatedTimelineState,
   TimelineStage,
 } from "./timeline";
+import { CLIMB_CALLOUT_MIN_W, estimateClimbCalloutWidth } from "./climb-names";
+import { formatElevation } from "./format";
 import { MAX_WEATHER_LABEL_CHARS } from "./weather";
+
+export interface ClimbCalloutTarget {
+  id: string;
+  screenX: number;
+  screenY: number;
+  /** Text drawn in the callout; its width sizes the slot. Missing means the minimum width. */
+  summitName?: string | null;
+  elevLabel?: string;
+}
 
 export interface Rect {
   x: number;
@@ -628,7 +639,7 @@ export interface SolveStageLayoutInput {
   hasActivePhoto: boolean;
   hasActiveChapterCard?: boolean;
   hasActiveFinalePoster?: boolean;
-  climbCalloutTargets?: readonly { id: string; screenX: number; screenY: number }[];
+  climbCalloutTargets?: readonly ClimbCalloutTarget[];
   climbMarkers?: readonly ClimbProgressMarker[];
   followCamera?: {
     center: [number, number];
@@ -1292,7 +1303,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
 
   const resolvedClimbCallouts: ClimbCalloutSlot[] = [];
-  const calloutTargets: { id: string; screenX: number; screenY: number }[] = [];
+  const calloutTargets: ClimbCalloutTarget[] = [];
   const isCalloutAnchorOnScreen = (screenX: number, screenY: number) =>
     Number.isFinite(screenX) &&
     Number.isFinite(screenY) &&
@@ -1310,7 +1321,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       }
     } else if (input.climbMarkers && followCamera) {
       for (const c of input.climbMarkers) {
-        if (!c.reached) continue;
+        if (!c.reached || !c.summitName) continue;
         const scr = projectLngLatToScreen(
           c.summitPosition,
           followCamera.center,
@@ -1322,14 +1333,19 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           followPadding,
         );
         if (scr.visible && isCalloutAnchorOnScreen(scr.x, scr.y)) {
-          calloutTargets.push({ id: c.id, screenX: scr.x, screenY: scr.y });
+          calloutTargets.push({
+            id: c.id,
+            screenX: scr.x,
+            screenY: scr.y,
+            summitName: c.summitName,
+            elevLabel: formatElevation(c.summitElevM, spec.units),
+          });
         }
       }
     }
   }
 
   if (calloutTargets.length > 0) {
-    const pillW = 136;
     const pillH = 32;
     const staticObstacles: Rect[] = [];
     staticObstacles.push(...placedHudRects);
@@ -1341,6 +1357,9 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (overlayCorner) staticObstacles.push(overlayCorner);
 
     for (const target of calloutTargets) {
+      const pillW = target.summitName
+        ? estimateClimbCalloutWidth(target.summitName, target.elevLabel ?? "")
+        : CLIMB_CALLOUT_MIN_W;
       const offsets: [number, number][] = [
         [-pillW / 2, -pillH - 12],
         [14, -pillH / 2],

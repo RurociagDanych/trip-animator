@@ -724,6 +724,7 @@ export interface ClimbHighlightOut {
   id: string;
   stage_id: string;
   name: string;
+  summit_name?: string | null;
   category: ClimbCategory;
   start_dist_m: number;
   end_dist_m: number;
@@ -1022,6 +1023,7 @@ export interface ManifestClimb {
   id: string;
   stage_id: string;
   name: string;
+  summit_name?: string | null;
   category: ClimbCategory;
   start_dist_m: number;
   end_dist_m: number;

@@ -54,8 +54,16 @@ import {
   projectLngLatToScreen,
   solveStageLayout,
   scaleViewportPadding,
+  type ClimbCalloutTarget,
   type ViewportPadding,
 } from "../../lib/geo/layout";
+import {
+  DOM_PIN_LABEL_METRICS,
+  PIN_LABEL_RISE_PX,
+  type PinLabelObstacle,
+  resolveClimbPinLabels,
+  truncatePinLabel,
+} from "../../lib/geo/climb-names";
 import {
   TERRAIN_SOURCE_ID,
   type MarkedTrailsStyleOverlay,
@@ -454,6 +462,22 @@ function SvgFallbackLayer({
     return [x, y];
   };
 
+  const namedPins = reachedClimbs
+    .filter((climb) => Boolean(climb.summitName))
+    .map((climb) => {
+      const [cx, cy] = project(climb.summitPosition[0], climb.summitPosition[1]);
+      return { climb, cx, cy };
+    });
+  const labelledPinIds = resolveClimbPinLabels(
+    namedPins.map(({ climb, cx, cy }) => ({
+      id: climb.id,
+      category: climb.category,
+      x: cx,
+      y: cy,
+      label: truncatePinLabel(climb.summitName!),
+    })),
+  );
+
   const toPolyline = (coords: [number, number][]) =>
     coords
       .map((c, idx) => {
@@ -545,11 +569,10 @@ function SvgFallbackLayer({
           })}
 
         {spec.show_climb_callouts !== false &&
-          reachedClimbs.map((climb) => {
-            const [cx, cy] = project(climb.summitPosition[0], climb.summitPosition[1]);
-            return (
-              <g key={climb.id} data-testid={`svg-climb-pin-${climb.id}`}>
-                <circle cx={cx} cy={cy} r="5.5" fill="#f97316" stroke="#ffffff" strokeWidth="1.5" />
+          namedPins.map(({ climb, cx, cy }) => (
+            <g key={climb.id} data-testid={`svg-climb-pin-${climb.id}`}>
+              <circle cx={cx} cy={cy} r="5.5" fill="#f97316" stroke="#ffffff" strokeWidth="1.5" />
+              {labelledPinIds.has(climb.id) ? (
                 <text
                   x={cx}
                   y={cy - 8}
@@ -558,11 +581,11 @@ function SvgFallbackLayer({
                   fontSize="7"
                   fontWeight="700"
                 >
-                  {climb.category}
+                  {truncatePinLabel(climb.summitName!)}
                 </text>
-              </g>
-            );
-          })}
+              ) : null}
+            </g>
+          ))}
 
         {reachedPhotos
           .filter((p) => p.pinPosition !== null)
@@ -967,10 +990,15 @@ export function TripStageCanvas({
     );
   }, [spec.show_climb_callouts, spec.visibility_mode, mappedClimbs]);
 
-  const { activeClimbs, climbOpacityById } = useMemo(() => {
+  const { activeClimbs, climbOpacityById, climbFadingOutIds } = useMemo(() => {
     const opacities = new Map<string, number>();
+    const fadingOut = new Set<string>();
     if (!spec.show_climb_callouts || reachedClimbs.length === 0) {
-      return { activeClimbs: [] as ClimbProgressMarker[], climbOpacityById: opacities };
+      return {
+        activeClimbs: [] as ClimbProgressMarker[],
+        climbOpacityById: opacities,
+        climbFadingOutIds: fadingOut,
+      };
     }
     const dur = Number.isFinite(spec.climb_callout_duration_s)
       ? spec.climb_callout_duration_s
@@ -979,7 +1007,7 @@ export function TripStageCanvas({
       for (const c of reachedClimbs) {
         opacities.set(c.id, 1);
       }
-      return { activeClimbs: reachedClimbs, climbOpacityById: opacities };
+      return { activeClimbs: reachedClimbs, climbOpacityById: opacities, climbFadingOutIds: fadingOut };
     }
 
     const totalDurationS =
@@ -1024,13 +1052,14 @@ export function TripStageCanvas({
         opacity = 0.25 + 0.75 * smoothstep01(clampedElapsed / fadeIn);
       } else if (fadeOut > 1e-6 && clampedElapsed > dur - fadeOut) {
         opacity = smoothstep01((dur - clampedElapsed) / fadeOut);
+        fadingOut.add(climb.id);
       }
       if (opacity > 0.01) {
         visible.push(climb);
         opacities.set(climb.id, opacity);
       }
     }
-    return { activeClimbs: visible, climbOpacityById: opacities };
+    return { activeClimbs: visible, climbOpacityById: opacities, climbFadingOutIds: fadingOut };
   }, [
     spec,
     reachedClimbs,
@@ -1181,9 +1210,10 @@ export function TripStageCanvas({
     ) {
       return undefined;
     }
-    const targets: { id: string; screenX: number; screenY: number }[] = [];
+    const targets: ClimbCalloutTarget[] = [];
     for (const climb of activeClimbs) {
       if (
+        !climb.summitName ||
         !Number.isFinite(climb.summitPosition[0]) ||
         !Number.isFinite(climb.summitPosition[1]) ||
         Math.abs(climb.summitPosition[1]) > 90
@@ -1200,13 +1230,20 @@ export function TripStageCanvas({
         viewportSize.height,
       );
       if (scr.visible) {
-        targets.push({ id: climb.id, screenX: scr.x / overlayScale, screenY: scr.y / overlayScale });
+        targets.push({
+          id: climb.id,
+          screenX: scr.x / overlayScale,
+          screenY: scr.y / overlayScale,
+          summitName: climb.summitName,
+          elevLabel: formatElevation(climb.summitElevM, spec.units),
+        });
       }
     }
     return targets.length > 0 ? targets : undefined;
   }, [
     spec.camera_mode,
     spec.show_climb_callouts,
+    spec.units,
     blendedFitCamera,
     activeClimbs,
     viewportSize.width,
@@ -1263,6 +1300,14 @@ export function TripStageCanvas({
       cameraFrame.bearing,
       travelDurationS,
     ],
+  );
+
+  const renderedCalloutSlots = useMemo(
+    () =>
+      webglAvailable && spec.show_climb_callouts !== false
+        ? layout.climbCallouts.filter((slot) => activeClimbs.some((c) => c.id === slot.id))
+        : [],
+    [webglAvailable, spec.show_climb_callouts, layout.climbCallouts, activeClimbs],
   );
   const fitPadding = useMemo(() => scaleViewportPadding(layout.fitPadding, overlayScale), [layout.fitPadding, overlayScale]);
   const followPadding = useMemo(
@@ -1420,6 +1465,94 @@ export function TripStageCanvas({
     reachedPhotos,
     viewportSize.width,
     viewportSize.height,
+  ]);
+
+  const projectedClimbPins = useMemo(() => {
+    if (!webglAvailable || !projectionCamera || spec.show_climb_callouts === false) return [];
+    const result: { climb: ClimbProgressMarker; x: number; y: number }[] = [];
+    for (const climb of reachedClimbs) {
+      if (
+        !climb.summitName ||
+        !Number.isFinite(climb.summitPosition[0]) ||
+        !Number.isFinite(climb.summitPosition[1]) ||
+        Math.abs(climb.summitPosition[1]) > 90
+      ) {
+        continue;
+      }
+      const scr = projectLngLatToScreen(
+        climb.summitPosition,
+        projectionCamera.center,
+        projectionCamera.zoom,
+        projectionCamera.pitch,
+        projectionCamera.bearing,
+        viewportSize.width,
+        viewportSize.height,
+        projectionCamera.padding,
+      );
+      if (scr.visible) result.push({ climb, x: scr.x, y: scr.y });
+    }
+    return result;
+  }, [
+    webglAvailable,
+    projectionCamera,
+    spec.show_climb_callouts,
+    reachedClimbs,
+    viewportSize.width,
+    viewportSize.height,
+  ]);
+
+  const climbPinLabels = useMemo(() => {
+    const candidates = projectedClimbPins.map(({ climb, x, y }) => {
+      const hasCallout = renderedCalloutSlots.some((slot) => slot.id === climb.id);
+      const calloutOpacity = climbOpacityById.get(climb.id) ?? 1;
+      const opacity = !hasCallout
+        ? 1
+        : climbFadingOutIds.has(climb.id)
+          ? Math.min(1, Math.max(0, 1 - calloutOpacity))
+          : 0;
+      return {
+        climb,
+        opacity,
+        x: x / overlayScale,
+        y: y / overlayScale,
+      };
+    });
+    const visible = candidates.filter((c) => c.opacity > 0.01);
+    const obstacles: PinLabelObstacle[] = [
+      ...renderedCalloutSlots.map((slot) => ({ ...slot.rect, ownerId: slot.id })),
+      ...layout.huds.map((hud) => hud?.rect),
+      layout.elevation?.rect,
+      layout.colorLegend?.rect,
+      layout.photoCard?.rect,
+      layout.chapterCard?.rect,
+      layout.finalePoster?.rect,
+      layout.watermarkRect,
+    ].filter((rect): rect is PinLabelObstacle => Boolean(rect));
+    const kept = resolveClimbPinLabels(
+      visible.map(({ climb, x, y }) => ({
+        id: climb.id,
+        category: climb.category,
+        x,
+        y,
+        label: truncatePinLabel(climb.summitName!),
+      })),
+      DOM_PIN_LABEL_METRICS,
+      obstacles,
+    );
+    return visible.filter(({ climb }) => kept.has(climb.id));
+  }, [
+    projectedClimbPins,
+    renderedCalloutSlots,
+    climbOpacityById,
+    climbFadingOutIds,
+    overlayScale,
+    layout.huds,
+    layout.elevation,
+    layout.colorLegend,
+    layout.photoCard,
+    layout.chapterCard,
+    layout.finalePoster,
+    layout.watermarkRect,
   ]);
 
   const projectedMarker = useMemo<ProjectedPoint | null>(() => {
@@ -2103,6 +2236,7 @@ export function TripStageCanvas({
       {webglAvailable &&
       (projectedStops.length > 0 ||
         layout.climbCallouts.length > 0 ||
+        climbPinLabels.length > 0 ||
         projectedPhotos.length > 0 ||
         (projectedMarker && evaluated.activeStage)) ? (
         <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
@@ -2121,7 +2255,7 @@ export function TripStageCanvas({
           {spec.show_climb_callouts !== false && layout.climbCallouts.length > 0
             ? (() => {
                 const climbById = new Map(activeClimbs.map((c) => [c.id, c]));
-                const renderedSlots = layout.climbCallouts.filter((slot) => climbById.has(slot.id));
+                const renderedSlots = renderedCalloutSlots;
                 if (renderedSlots.length === 0) return null;
                 return (
                   <FrameLayer frame={frameSize} scale={overlayScale} testId="climb-overlay-layer">
@@ -2176,8 +2310,7 @@ export function TripStageCanvas({
                               className="h-2.5 w-2.5 shrink-0 text-orange-400"
                               aria-hidden="true"
                             />
-                            <span className="shrink-0 text-orange-300">{climb.category}</span>
-                            <span className="min-w-0 flex-1 truncate">{climb.name}</span>
+                            <span className="min-w-0 flex-1 truncate">{climb.summitName}</span>
                             <span className="tabular-telemetry shrink-0 text-ink-muted">
                               {formatElevation(climb.summitElevM, spec.units)}
                             </span>
@@ -2189,6 +2322,25 @@ export function TripStageCanvas({
                 );
               })()
             : null}
+
+          {climbPinLabels.length > 0 ? (
+            <FrameLayer frame={frameSize} scale={overlayScale} testId="climb-pin-label-layer">
+              {climbPinLabels.map(({ climb, x, y, opacity }) => (
+                <div
+                  key={climb.id}
+                  data-testid={`climb-pin-label-${climb.id}`}
+                  className="absolute -translate-x-1/2 whitespace-nowrap text-[10px] font-bold leading-3 text-amber-100 [text-shadow:0_1px_2px_rgba(0,0,0,0.9)]"
+                  style={{
+                    left: `${x}px`,
+                    top: `${y - PIN_LABEL_RISE_PX}px`,
+                    opacity: Number(opacity.toFixed(3)),
+                  }}
+                >
+                  {truncatePinLabel(climb.summitName!)}
+                </div>
+              ))}
+            </FrameLayer>
+          ) : null}
 
           {projectedPhotos.map(({ photo, x, y }) => (
             <div
