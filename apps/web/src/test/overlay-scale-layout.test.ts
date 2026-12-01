@@ -171,6 +171,7 @@ describe("chapter card fitting", () => {
 
   it.each([
     ["720x900 top and bottom panels, default scales", 720, 900, "bottom", 1, 1, false],
+    ["1080x1080 top panel, color legend, chart 0.5, card 2.0", 1080, 1080, null, 0.5, 2, true],
   ] as const)(
     "keeps the chapter card size when a photo card appears: %s",
     (_name, width, height, secondPanel, elevationScale, chapterCardScale, colorLegend) => {
