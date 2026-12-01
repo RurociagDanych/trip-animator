@@ -31,6 +31,7 @@ from trip_api.services import (
     get_owned_project,
     get_project_stages,
 )
+from trip_api.summit_names import current_summit_names
 
 router = APIRouter(tags=["analytics"])
 logger = logging.getLogger(__name__)
@@ -382,10 +383,13 @@ def get_project_analytics_highlights(
     auth: CurrentAuth,
     db: DbSession,
     store: StoreDep,
+    settings: AppSettings,
 ) -> ProjectHighlightsOut:
     project = get_owned_project(db, project_id, auth.user.id)
     stages = get_project_stages(db, project.id)
-    return build_project_highlights(store, project.id, stages)
+    return build_project_highlights(
+        store, project.id, stages, summit_names=current_summit_names(settings)
+    )
 
 
 @router.get("/api/v1/analytics/career", response_model=CareerAnalyticsOut)

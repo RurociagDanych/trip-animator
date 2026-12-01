@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import socket
@@ -45,7 +46,12 @@ from trip_api.db import (
 )
 from trip_api.security import SsrfBlockedError, decrypt_secret, encrypt_secret
 from trip_api.services import stage_lod_cache_key
-from trip_telemetry import build_silver_dataframe, parse_gpx_bytes, write_silver_parquet
+from trip_telemetry import (
+    SummitNamesLoader,
+    build_silver_dataframe,
+    parse_gpx_bytes,
+    write_silver_parquet,
+)
 
 if TYPE_CHECKING:
     from conftest import AirflowTaskHarness
@@ -526,3 +532,169 @@ def test_maintenance_reaper_reconciliation_and_parquet_audit(
     with airflow_harness.session_factory() as db:
         with pytest.raises(ReconciliationError, match="missing required object"):
             reconcile_postgres_and_object_store(db, airflow_harness.store, fail_on_missing=True)
+
+
+class _CapturedDbtCall(Exception):
+    pass
+
+
+def _summit_names_loader(tmp_path: Path) -> SummitNamesLoader:
+    names_file = tmp_path / "published" / "summit_names.parquet"
+    names_file.parent.mkdir()
+    pq.write_table(
+        pa.table(
+            {
+                "osm_id": pa.array([1], type=pa.int64()),
+                "name": ["Colle Esempio"],
+                "kind": ["pass"],
+                "lat": [46.0],
+                "lon": [10.0],
+                "ele_m": pa.array([None], type=pa.float64()),
+            }
+        ),
+        names_file,
+    )
+    data = names_file.read_bytes()
+    pointer = {
+        "schema_version": 1,
+        "current_build_id": "2026-11-30",
+        "pmtiles_key": "builds/2026-11-30/marked-trails.pmtiles",
+        "summit_names_key": "builds/2026-11-30/summit_names.parquet",
+        "summit_names_size_bytes": len(data),
+        "summit_names_sha256": hashlib.sha256(data).hexdigest(),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/current.json"):
+            return httpx.Response(200, content=json.dumps(pointer).encode())
+        return httpx.Response(200, content=data)
+
+    return SummitNamesLoader(
+        "https://trails.example.test/marked-trails",
+        cache_dir=tmp_path / "names-cache",
+        transport=httpx.MockTransport(handler),
+    )
+
+
+def _materialize_capturing_dbt_vars(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, summit_names: SummitNamesLoader | None
+) -> dict[str, Any]:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    captured: dict[str, Any] = {}
+
+    def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured.update(kwargs)
+        raise _CapturedDbtCall
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    with pytest.raises(_CapturedDbtCall):
+        materialize_gold_marts(fake_store, gold_dir=tmp_path / "gold", summit_names=summit_names)
+    return captured
+
+
+def test_dbt_gold_task_passes_the_summit_names_file_to_dbt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _materialize_capturing_dbt_vars(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
+    )
+    assert captured["summit_names_path"] == (
+        tmp_path / "names-cache" / "2026-11-30" / "summit_names.parquet"
+    )
+
+
+def test_dbt_gold_task_passes_the_summit_names_build_id_to_dbt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _materialize_capturing_dbt_vars(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
+    )
+    assert captured["summit_names_build_id"] == "2026-11-30"
+
+
+def test_dbt_gold_task_without_summit_names_passes_no_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("MARKED_TRAILS_BASE_URL", raising=False)
+    captured = _materialize_capturing_dbt_vars(monkeypatch, tmp_path, None)
+    assert captured["summit_names_path"] is None
+    assert captured["summit_names_build_id"] is None
+
+
+def _unreachable_summit_names_loader(tmp_path: Path) -> SummitNamesLoader:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("down", request=request)
+
+    return SummitNamesLoader(
+        "https://trails.example.test/marked-trails",
+        cache_dir=tmp_path / "names-cache",
+        transport=httpx.MockTransport(refuse),
+    )
+
+
+def test_dbt_gold_task_keeps_the_stored_names_when_no_build_can_be_loaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    captured = _materialize_capturing_dbt_vars(
+        monkeypatch, tmp_path, _unreachable_summit_names_loader(tmp_path)
+    )
+    assert captured["summit_names_keep_stored"] is True
+    assert captured["summit_names_path"] is None
+    assert any(
+        r.levelname == "WARNING" and "Summit Names" in r.getMessage() for r in caplog.records
+    )
+
+
+def test_dbt_gold_task_replaces_the_stored_names_when_a_build_is_loaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured = _materialize_capturing_dbt_vars(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
+    )
+    assert captured["summit_names_keep_stored"] is False
+
+
+def _materialize_with_failing_incremental(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, summit_names: SummitNamesLoader
+) -> list[dict[str, Any]]:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+    (gold_dir / "trip_analytics.duckdb").write_bytes(b"existing")
+    calls: list[dict[str, Any]] = []
+
+    def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        if not kwargs.get("full_refresh"):
+            raise RuntimeError("incremental failed")
+        duckdb.connect(str(Path(args[1]) / "trip_analytics.duckdb")).close()
+        return {}
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    materialize_gold_marts(fake_store, gold_dir=gold_dir, summit_names=summit_names)
+    return calls
+
+
+def test_dbt_gold_task_reraises_a_failed_incremental_run_while_names_are_kept(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pytest.raises(RuntimeError, match="incremental failed"):
+        _materialize_with_failing_incremental(
+            monkeypatch, tmp_path, _unreachable_summit_names_loader(tmp_path)
+        )
+    assert (tmp_path / "gold" / "trip_analytics.duckdb").read_bytes() == b"existing"
+
+
+def test_dbt_gold_task_still_falls_back_to_a_full_refresh_when_a_build_is_loaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _materialize_with_failing_incremental(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
+    )
+    assert [bool(call.get("full_refresh")) for call in calls] == [False, True]

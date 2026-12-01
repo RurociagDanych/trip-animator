@@ -1984,12 +1984,14 @@ version = "0.1.0"
 source = { editable = "packages/marked-trails" }
 dependencies = [
     { name = "httpx" },
+    { name = "pyarrow" },
     { name = "trip-object-store" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.28.0" },
+    { name = "pyarrow", specifier = ">=18.1.0" },
     { name = "trip-object-store", editable = "packages/object-store" },
 ]
 
@@ -2012,6 +2014,7 @@ dependencies = [
     { name = "defusedxml" },
     { name = "duckdb" },
     { name = "fitdecode" },
+    { name = "httpx" },
     { name = "numpy" },
     { name = "polars" },
     { name = "pyarrow" },
@@ -2023,6 +2026,7 @@ requires-dist = [
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "duckdb", specifier = ">=1.1.3" },
     { name = "fitdecode", specifier = ">=0.10.0" },
+    { name = "httpx", specifier = ">=0.28.0" },
     { name = "numpy", specifier = ">=1.26.0" },
     { name = "polars", specifier = ">=1.20.0" },
     { name = "pyarrow", specifier = ">=18.1.0" },

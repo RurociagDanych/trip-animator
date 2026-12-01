@@ -10,11 +10,11 @@ from pathlib import Path
 
 import httpx
 
+from trip_marked_trails.errors import BuildToolError
 from trip_marked_trails.pipeline import (
     GEOFABRIK_BASE_URL,
     PLANETILER_TMP_NAME,
     BuildArtifact,
-    BuildToolError,
     BuildTools,
     Downloader,
     SubprocessToolRunner,
@@ -26,6 +26,11 @@ from trip_marked_trails.pipeline import (
     remove_build_scratch,
     run_build,
     validate_region,
+)
+from trip_marked_trails.summit_names import (
+    SUMMIT_NAMES_NAME,
+    extract_summit_names,
+    merge_summit_names,
 )
 
 GEOFABRIK_INDEX_URL = f"{GEOFABRIK_BASE_URL}/index-v1.json"
@@ -45,6 +50,7 @@ logger = logging.getLogger(__name__)
 class _FilteredChild:
     path: Path
     data_date: str | None
+    summit_names: Path
 
 
 def _oldest_date(region: str, fetched: list[_FilteredChild]) -> str | None:
@@ -171,10 +177,12 @@ def run_regional_build(
 ) -> BuildArtifact:
     """Build `region`, processing each Geofabrik child extract on its own when it has children.
 
-    For a parent region every child is downloaded (md5 verified), filtered with osmium and its
-    extract deleted before the next child starts, so the disk holds one extract plus the small
-    filtered files. The filtered files are then merged and built with one Planetiler run. A
-    failure in any child raises and leaves nothing to publish. A leaf region is built directly.
+    For a parent region every child is downloaded (md5 verified), filtered with osmium twice
+    (trails and Summit Names) and its extract deleted before the next child starts, so the disk
+    holds one extract plus the small filtered files. The filtered files are then merged and
+    built with one Planetiler run, and the per-child Summit Names files are merged into one
+    file with a row per OSM node id. A failure in any child raises and leaves nothing to
+    publish. A leaf region is built directly.
 
     Children are downloaded at different times, so two extracts can hold different versions of
     the same relation. The filtered files are merged with `osmium merge --with-history`, at
@@ -186,8 +194,8 @@ def run_regional_build(
     malformed one is logged and ignored. `osm_data_date` is the oldest valid one, and a spread
     of more than `MAX_SNAPSHOT_SPREAD` is only logged as a warning. Scratch files and
     Planetiler's temporary files live under `work_dir` and are removed on success and on
-    failure, and stale ones of a killed run are removed at the start; only the PMTiles file of
-    the result stays.
+    failure, and stale ones of a killed run are removed at the start; only the PMTiles and
+    Summit Names files of the result stay.
     """
     validate_region(region)
     runner = runner or SubprocessToolRunner(tools)
@@ -207,18 +215,22 @@ def run_regional_build(
         logger.info("Processing %s (%d of %d)", child, position + 1, len(children))
         extract = scratch / f"{position + 1:03d}-extract.osm.pbf"
         filtered = scratch / f"{position + 1:03d}-filtered.osm.pbf"
+        summit_names = scratch / f"{position + 1:03d}-summit-names.parquet"
         download(child, extract)
         try:
             date = _valid_date(child, filter_extract(extract, filtered, tools, runner))
+            extract_summit_names(extract, summit_names, scratch, tools, runner)
         finally:
             extract.unlink(missing_ok=True)
         logger.info("%s has data date %s", child, date)
         log_disk_usage(work_dir, f"filter of {child}")
-        return _FilteredChild(filtered, date)
+        return _FilteredChild(filtered, date, summit_names)
 
     succeeded = False
     try:
         fetched = [fetch(position) for position in range(len(children))]
+        summit_names = work_dir / SUMMIT_NAMES_NAME
+        merge_summit_names([child.summit_names for child in fetched], summit_names)
         history = scratch / MERGED_HISTORY_NAME
         _merge_history([child.path for child in fetched], history, scratch, tools, runner)
         log_disk_usage(work_dir, "merge")
@@ -226,7 +238,9 @@ def run_regional_build(
         runner.run([tools.osmium, "time-filter", "--overwrite", "-o", str(merged), str(history)])
         history.unlink()
         log_disk_usage(work_dir, "time-filter")
-        artifact = build_tiles(merged, work_dir, _oldest_date(region, fetched), tools, runner)
+        artifact = build_tiles(
+            merged, work_dir, _oldest_date(region, fetched), summit_names, tools, runner
+        )
         succeeded = True
         return artifact
     finally:

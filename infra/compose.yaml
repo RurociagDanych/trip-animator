@@ -164,6 +164,7 @@ services:
     environment:
       <<: *app-env
       UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
+      TRIP_SUMMIT_NAMES_CACHE_DIR: /data/summit-names/api
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1,::1,172.30.0.10}
       OPERATIONAL_EVENTS_HOST: alloy
       GOLD_OUTPUT_DIR: /data/gold
@@ -175,6 +176,7 @@ services:
     volumes:
       - object_data:/data/objects
       - gold_data:/data/gold:ro
+      - summit_names_cache:/data/summit-names
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -216,9 +218,11 @@ services:
       OPERATIONAL_EVENTS_HOST: alloy
       VISUAL_CROSSING_API_KEY: ${VISUAL_CROSSING_API_KEY:-}
       WEATHER_SYNC_BUDGET_S: ${WEATHER_SYNC_BUDGET_S:-20}
+      TRIP_SUMMIT_NAMES_CACHE_DIR: /data/summit-names/ingest
     command: ["python", "-m", "trip_api.cli", "process-ingest-jobs", "--loop", "--poll-interval-s", "5", "--reap-interval-s", "3600"]
     volumes:
       - object_data:/data/objects
+      - summit_names_cache:/data/summit-names
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -252,9 +256,11 @@ services:
       WORKER_GPU_ENABLED: ${WORKER_GPU_ENABLED:-false}
       WORKER_CPU_RENDERER: ${WORKER_CPU_RENDERER:-lavapipe}
       TILE_CACHE_DIR: ${TILE_CACHE_DIR:-/data/tile_cache}
+      TRIP_SUMMIT_NAMES_CACHE_DIR: /data/summit-names/worker
     volumes:
       - object_data:/data/objects
       - tile_cache:/data/tile_cache
+      - summit_names_cache:/data/summit-names
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -437,6 +443,7 @@ services:
       AIRFLOW_HOME: /opt/airflow
       GOLD_OUTPUT_DIR: /data/gold
       MARKED_TRAILS_WORK_DIR: /work/marked-trails
+      TRIP_SUMMIT_NAMES_CACHE_DIR: /data/summit-names/airflow
       TRIP_DBT_PROJECT_DIR: /app/dbt
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       # A Marked Trails build holds one slot for hours; two more keep the minutely Strava sync and the hourly dbt run going.
@@ -459,6 +466,7 @@ services:
       - gold_data:/data/gold
       - airflow_logs:/opt/airflow/logs
       - marked_trails_work:/work/marked-trails
+      - summit_names_cache:/data/summit-names
       - ../airflow/dags:/app/airflow/dags:ro
     depends_on:
       airflow-init:
@@ -489,6 +497,7 @@ volumes:
   tile_cache:
   airflow_logs:
   marked_trails_work:
+  summit_names_cache:
   caddy_data:
   caddy_config:
 

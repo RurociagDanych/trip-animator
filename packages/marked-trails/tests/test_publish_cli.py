@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
+from summit_helpers import write_summit_parquet
 from trip_marked_trails import cli
 from trip_marked_trails.cli import main
 from trip_marked_trails.pipeline import BuildArtifact
@@ -43,8 +44,12 @@ def fake_build(region: str, work_dir: Path) -> BuildArtifact:
     work_dir.mkdir(parents=True, exist_ok=True)
     pmtiles = work_dir / "fake.pmtiles"
     pmtiles.write_bytes(BUILD_PAYLOAD)
+    summits = write_summit_parquet(work_dir / "fake-summits.parquet", [1, 2, 3])
     return BuildArtifact(
-        pmtiles_path=pmtiles, osm_data_date="2026-11-26T20:21:03Z", marked_trail_count=3
+        pmtiles_path=pmtiles,
+        osm_data_date="2026-11-26T20:21:03Z",
+        marked_trail_count=3,
+        summit_names_path=summits,
     )
 
 

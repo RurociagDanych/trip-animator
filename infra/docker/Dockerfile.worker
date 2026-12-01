@@ -53,8 +53,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 RUN groupadd --system --gid 10001 appgroup \
     && useradd --system --uid 10001 --gid appgroup --create-home --home-dir /home/appuser --shell /usr/sbin/nologin appuser \
-    && mkdir -p /data/objects /data/tile_cache \
-    && chown -R 10001:10001 /home/appuser /data/objects /data/tile_cache
+    && mkdir -p /data/objects /data/tile_cache /data/summit-names \
+    && chown -R 10001:10001 /home/appuser /data/objects /data/tile_cache /data/summit-names
 
 # Chromium writes crash/cache/config state into $HOME and XDG dirs; map to tmpfs /tmp when read_only: true
 ENV HOME=/tmp \

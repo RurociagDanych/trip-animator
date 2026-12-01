@@ -17,6 +17,14 @@ from typing import Protocol
 
 import httpx
 
+from trip_marked_trails.errors import BuildToolError
+from trip_marked_trails.summit_names import (
+    SUMMIT_EXPORT_NAME,
+    SUMMIT_FILTERED_NAME,
+    SUMMIT_NAMES_NAME,
+    extract_summit_names,
+)
+
 GEOFABRIK_BASE_URL = "https://download.geofabrik.de"
 FILTER_EXPRESSION = "r/route=hiking,foot,bicycle,mtb"
 PLANETILER_MAIN_CLASS = "com.tripanimator.markedtrails.MarkedTrailsMain"
@@ -52,17 +60,14 @@ _OUTPUT_TAIL_LINES = 40
 logger = logging.getLogger(__name__)
 
 
-class BuildToolError(RuntimeError):
-    """A download or build tool failed; the message carries the tail of its output."""
-
-
 @dataclass(frozen=True, slots=True)
 class BuildArtifact:
-    """Result of a build step: the PMTiles file to publish and what it was built from."""
+    """Result of a build step: the PMTiles and Summit Names files to publish and their source."""
 
     pmtiles_path: Path
     osm_data_date: str | None
     marked_trail_count: int
+    summit_names_path: Path
 
 
 @dataclass(frozen=True, slots=True)
@@ -272,9 +277,11 @@ def run_build(
 
     Without `extract_path` the latest Geofabrik extract is downloaded into `work_dir` and
     deleted after filtering. A given `extract_path` is read in place and never deleted.
-    The filter must not omit referenced objects, so osmium reads the input from disk. After a
-    failure only the files of the caller remain: no PMTiles output, count file or temporary
-    file is left in `work_dir`. Files of a killed earlier run are removed at the start.
+    The filter must not omit referenced objects, so osmium reads the input from disk. A second
+    filter on the same extract writes the Summit Names file `summit_names.parquet`. After a
+    failure only the files of the caller remain: no PMTiles output, Summit Names file, count
+    file or temporary file is left in `work_dir`. Files of a killed earlier run are removed at
+    the start.
     """
     validate_region(region)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -292,10 +299,12 @@ def run_build(
             (downloader or download_extract)(region, extract)
             log_disk_usage(work_dir, "download")
         osm_data_date = filter_extract(extract, filtered, tools, runner)
+        summit_names = work_dir / SUMMIT_NAMES_NAME
+        extract_summit_names(extract, summit_names, work_dir, tools, runner)
         if owns_extract:
             extract.unlink()
         log_disk_usage(work_dir, "filter")
-        artifact = build_tiles(filtered, work_dir, osm_data_date, tools, runner)
+        artifact = build_tiles(filtered, work_dir, osm_data_date, summit_names, tools, runner)
         succeeded = True
         return artifact
     finally:
@@ -306,11 +315,14 @@ def run_build(
 
 
 def remove_build_scratch(work_dir: Path, *, keep_outputs: bool) -> None:
-    """Delete Planetiler's temporary files in `work_dir`, and its outputs unless `keep_outputs`."""
+    """Delete the temporary files in `work_dir`, and the build outputs unless `keep_outputs`."""
     shutil.rmtree(work_dir / PLANETILER_TMP_NAME, ignore_errors=True)
+    (work_dir / SUMMIT_FILTERED_NAME).unlink(missing_ok=True)
+    (work_dir / SUMMIT_EXPORT_NAME).unlink(missing_ok=True)
     if not keep_outputs:
         (work_dir / PMTILES_NAME).unlink(missing_ok=True)
         (work_dir / MARKED_TRAIL_COUNT_NAME).unlink(missing_ok=True)
+        (work_dir / SUMMIT_NAMES_NAME).unlink(missing_ok=True)
 
 
 def filter_extract(
@@ -336,10 +348,14 @@ def build_tiles(
     filtered: Path,
     work_dir: Path,
     osm_data_date: str | None,
+    summit_names_path: Path,
     tools: BuildTools,
     runner: ToolRunner,
 ) -> BuildArtifact:
-    """Run Planetiler on a filtered file and delete it; the PMTiles file lands in `work_dir`."""
+    """Run Planetiler on a filtered file and delete it; the PMTiles file lands in `work_dir`.
+
+    `summit_names_path` is the Summit Names file already written for the same build.
+    """
     pmtiles = work_dir / PMTILES_NAME
     count_file = work_dir / MARKED_TRAIL_COUNT_NAME
     tmp_dir = work_dir / PLANETILER_TMP_NAME
@@ -378,6 +394,7 @@ def build_tiles(
         pmtiles_path=pmtiles,
         osm_data_date=osm_data_date,
         marked_trail_count=marked_trail_count,
+        summit_names_path=summit_names_path,
     )
 
 

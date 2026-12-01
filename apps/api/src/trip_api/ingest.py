@@ -42,8 +42,10 @@ from trip_api.services import (
     stage_events_cache_key,
     stage_lod_cache_key,
     stage_timeline_cache_key,
+    store_stage_events,
     write_audit_event,
 )
+from trip_api.summit_names import current_summit_names
 from trip_api.vault_sync import (
     PreparedStageVaultGeometry,
     apply_strava_track_geometry,
@@ -935,18 +937,16 @@ def _rewrite_stage_from_parsed(
             content_type="application/vnd.apache.parquet",
         )
         events_path = tmp_path / f"{stage.id}_events.parquet"
+        names = current_summit_names()
         build_stage_events_parquet(
             pq_path,
             events_path,
             stage_id=str(stage.id),
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
+            summit_names=names,
         )
-        store.put_bytes(
-            stage_events_cache_key(stage.project_id, stage.id),
-            events_path.read_bytes(),
-            content_type="application/vnd.apache.parquet",
-        )
+        store_stage_events(store, stage.project_id, stage.id, events_path.read_bytes(), names)
         chart_bytes = build_stage_chart_cache_bytes(
             pq_path,
             trim_start_s=stage.trim_start_s,

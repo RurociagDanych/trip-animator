@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -756,16 +757,30 @@ def _resolve_dbt_executable() -> str:
     raise FileNotFoundError("dbt executable not found in active environment or PATH")
 
 
+_DBT_BUILD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
 def run_dbt_gold_build(
     silver_glob: str | Path,
     gold_dir: str | Path,
     *,
     dbt_project_dir: Path | None = None,
     ref_data_dir: Path | None = None,
+    summit_names_path: Path | None = None,
+    summit_names_build_id: str | None = None,
+    summit_names_keep_stored: bool = False,
     full_refresh: bool = False,
     timeout_seconds: float = 120.0,
 ) -> dict[str, Any]:
-    """Execute `dbt build` (run + test) against live Silver Parquet files into gold_dir."""
+    """Execute `dbt build` (run + test) against live Silver Parquet files into gold_dir.
+
+    `summit_names_path` is the local `summit_names.parquet` of a Marked Trails build, as returned
+    by the Summit Names loader, and `summit_names_build_id` is the build it came from. Without
+    them the Climb models give no Summit Names. Climbs of stages that an incremental run does not
+    touch are renamed when the build id differs from the one stored in `fct_climbs`.
+    `summit_names_keep_stored` is for a run that could not load any build: stages the run does
+    not touch keep their stored names and build id, whatever the build id of this run.
+    """
     silver_glob_str = str(silver_glob).strip()
     if not silver_glob_str or any(tok in silver_glob_str for tok in ("'", ";", "--", "\x00")):
         raise ValueError("Invalid silver_glob path pattern")
@@ -784,6 +799,14 @@ def run_dbt_gold_build(
     if any(tok in ref_dir_str for tok in ("'", ";", "--", "\x00")):
         raise ValueError("Invalid ref_data_dir path")
 
+    summit_names_str = str(Path(summit_names_path).resolve()) if summit_names_path else ""
+    if any(tok in summit_names_str for tok in ("'", ";", "--", "\x00")):
+        raise ValueError("Invalid summit_names_path")
+
+    build_id_str = summit_names_build_id or ""
+    if build_id_str and not _DBT_BUILD_ID_RE.fullmatch(build_id_str):
+        raise ValueError("Invalid summit_names_build_id")
+
     env = os.environ.copy()
     env["DBT_DUCKDB_PATH"] = str(duckdb_path)
 
@@ -791,6 +814,9 @@ def run_dbt_gold_build(
         {
             "silver_parquet_glob": silver_glob_str,
             "ref_data_dir": ref_dir_str,
+            "summit_names_path": summit_names_str,
+            "summit_names_build_id": build_id_str if summit_names_str else "",
+            "summit_names_keep_stored": summit_names_keep_stored,
         }
     )
     cmd = [

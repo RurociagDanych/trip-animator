@@ -8,6 +8,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from summit_helpers import geojsonseq, node_feature, summit_rows
 from trip_marked_trails import regional
 from trip_marked_trails.cli import main
 from trip_marked_trails.pipeline import (
@@ -19,6 +20,7 @@ from trip_marked_trails.pipeline import (
     limited_command,
 )
 from trip_marked_trails.regional import list_child_regions, run_regional_build
+from trip_marked_trails.summit_names import SUMMIT_FILTER_EXPRESSIONS
 
 GIB = 1024**3
 
@@ -166,12 +168,14 @@ class Recorder:
         fail_filter_for: str | None = None,
         fail_download_for: str | None = None,
         fail_planetiler: bool = False,
+        fail_summit_filter_for: str | None = None,
     ) -> None:
         self.work_dir = work_dir
         self.events: list[tuple[str, ...]] = []
         self.fail_filter_for = fail_filter_for
         self.fail_download_for = fail_download_for
         self.fail_planetiler = fail_planetiler
+        self.fail_summit_filter_for = fail_summit_filter_for
         self.extracts: list[Path] = []
         self.merged_inputs: list[Path] = []
         self.merge_sizes: list[int] = []
@@ -179,6 +183,11 @@ class Recorder:
             "europe/andorra": "2026-11-26T21:21:01Z",
             "europe/germany": "2026-11-25T20:00:00Z",
             "europe/poland": "2026-11-27T01:00:00Z",
+        }
+        self.summit_features = {
+            "europe/andorra": [node_feature(1, "Coll d'Ordino"), node_feature(2, "Pic Border")],
+            "europe/germany": [node_feature(2, "Pic Border"), node_feature(3, "Zugspitze")],
+            "europe/poland": [node_feature(4, "Rysy", ele="2499")],
         }
         self.download_counts: dict[str, int] = {}
         self._by_extract: dict[str, str] = {}
@@ -204,7 +213,21 @@ class Recorder:
 
     def run(self, args: Sequence[str]) -> None:
         command = args[1] if args[0] == "osmium" else "planetiler"
-        if command == "tags-filter":
+        if command == "tags-filter" and SUMMIT_FILTER_EXPRESSIONS[0] in args:
+            output = Path(args[args.index("-o") + 1])
+            source = Path(args[args.index("-o") + 2])
+            region = self._by_extract[str(source)]
+            assert source.is_file()
+            if region == self.fail_summit_filter_for:
+                raise BuildToolError(f"osmium summit filter failed on {region}")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(b"summits-" + region.encode())
+            self.events.append(("summit-filter", region))
+        elif command == "export":
+            output, source = Path(args[args.index("-o") + 1]), Path(args[-1])
+            region = source.read_bytes().decode().removeprefix("summits-")
+            output.write_text(geojsonseq(self.summit_features.get(region, [])), encoding="utf-8")
+        elif command == "tags-filter":
             output, source = Path(args[args.index("-o") + 1]), Path(args[-2])
             region = self._by_extract[str(source)]
             assert source.is_file()
@@ -258,13 +281,16 @@ def test_each_country_is_downloaded_filtered_and_deleted_before_the_next(tmp_pat
 
     regional_build(tmp_path, recorder)
 
-    assert recorder.events[:6] == [
+    assert recorder.events[:9] == [
         ("download", "europe/andorra"),
         ("filter", "europe/andorra"),
+        ("summit-filter", "europe/andorra"),
         ("download", "europe/germany"),
         ("filter", "europe/germany"),
+        ("summit-filter", "europe/germany"),
         ("download", "europe/poland"),
         ("filter", "europe/poland"),
+        ("summit-filter", "europe/poland"),
     ]
     assert not any(path.exists() for path in recorder.extracts)
 
@@ -279,13 +305,95 @@ def test_filtered_files_are_merged_then_built_in_one_planetiler_run(tmp_path: Pa
         "filtered-europe/germany",
         "filtered-europe/poland",
     )
-    assert recorder.events[6:] == [
+    assert recorder.events[9:] == [
         ("merge", *merged),
         ("time-filter",),
         ("planetiler", "".join(merged)),
     ]
     assert artifact.pmtiles_path.read_bytes() == b"PMTiles-fake"
     assert artifact.marked_trail_count == 9
+
+
+def test_the_summit_filter_runs_once_per_country_on_the_extract_that_is_on_disk(
+    tmp_path: Path,
+) -> None:
+    recorder = Recorder(tmp_path / "work")
+
+    regional_build(tmp_path, recorder)
+
+    assert [e for e in recorder.events if e[0] == "summit-filter"] == [
+        ("summit-filter", "europe/andorra"),
+        ("summit-filter", "europe/germany"),
+        ("summit-filter", "europe/poland"),
+    ]
+    assert recorder.download_counts == {
+        "europe/andorra": 1,
+        "europe/germany": 1,
+        "europe/poland": 1,
+    }
+
+
+def test_a_node_in_two_countries_becomes_one_summit_name_row(tmp_path: Path) -> None:
+    recorder = Recorder(tmp_path / "work")
+
+    artifact = regional_build(tmp_path, recorder)
+
+    rows = summit_rows(artifact.summit_names_path)
+    assert [row["osm_id"] for row in rows] == [1, 2, 3, 4]
+    assert artifact.summit_names_path.name == "summit_names.parquet"
+
+
+def test_leaf_region_writes_its_summit_names(tmp_path: Path) -> None:
+    artifact = regional_build(tmp_path, Recorder(tmp_path / "work"), region="europe/andorra")
+
+    assert [row["osm_id"] for row in summit_rows(artifact.summit_names_path)] == [1, 2]
+    assert sorted(p.name for p in (tmp_path / "work").iterdir()) == [
+        "marked-trails.pmtiles",
+        "summit_names.parquet",
+    ]
+
+
+def test_failing_summit_filter_fails_the_build_and_cleans_the_work_directory(
+    tmp_path: Path,
+) -> None:
+    recorder = Recorder(tmp_path / "work", fail_summit_filter_for="europe/germany")
+
+    with pytest.raises(BuildToolError, match="summit filter"):
+        regional_build(tmp_path, recorder)
+
+    assert all(event[0] != "planetiler" for event in recorder.events)
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_failing_leaf_summit_filter_leaves_no_files_in_the_work_directory(tmp_path: Path) -> None:
+    recorder = Recorder(tmp_path / "work", fail_summit_filter_for="europe/andorra")
+
+    with pytest.raises(BuildToolError, match="summit filter"):
+        regional_build(tmp_path, recorder, region="europe/andorra")
+
+    assert list((tmp_path / "work").iterdir()) == []
+
+
+def test_summit_names_of_a_killed_earlier_run_are_removed_at_the_start(tmp_path: Path) -> None:
+    work = tmp_path / "work"
+    work.mkdir()
+    stale = [
+        work / "summit_names.parquet",
+        work / "summit-names.geojsonseq",
+        work / "summit-names-filtered.osm.pbf",
+    ]
+    for path in stale:
+        path.write_bytes(b"x")
+
+    class Failing(Recorder):
+        def download(self, region: str, dest: Path) -> None:
+            assert not any(path.exists() for path in stale)
+            raise BuildToolError("stop")
+
+    with pytest.raises(BuildToolError, match="stop"):
+        regional_build(tmp_path, Failing(work), region="europe/andorra")
+
+    assert list(work.iterdir()) == []
 
 
 def many_children(monkeypatch: pytest.MonkeyPatch, recorder: Recorder, count: int) -> list[str]:
@@ -345,7 +453,7 @@ def test_only_the_final_build_file_is_left_in_the_work_directory(tmp_path: Path)
     artifact = regional_build(tmp_path, recorder)
 
     leftovers = sorted(p.name for p in (tmp_path / "work").iterdir())
-    assert leftovers == [artifact.pmtiles_path.name]
+    assert leftovers == sorted([artifact.pmtiles_path.name, artifact.summit_names_path.name])
 
 
 def test_extracts_with_different_replication_sequence_numbers_are_built_without_a_second_download(
@@ -448,6 +556,7 @@ def test_leaf_region_skips_the_per_country_loop(tmp_path: Path) -> None:
     assert recorder.events == [
         ("download", "europe/andorra"),
         ("filter", "europe/andorra"),
+        ("summit-filter", "europe/andorra"),
         ("planetiler", "filtered-europe/andorra"),
     ]
 
@@ -458,7 +567,12 @@ def test_failing_country_stops_the_build_and_cleans_the_work_directory(tmp_path:
     with pytest.raises(BuildToolError, match="europe/germany"):
         regional_build(tmp_path, recorder)
 
-    assert [event[0] for event in recorder.events] == ["download", "filter", "download"]
+    assert [event[0] for event in recorder.events] == [
+        "download",
+        "filter",
+        "summit-filter",
+        "download",
+    ]
     assert list((tmp_path / "work").iterdir()) == []
 
 
@@ -528,6 +642,8 @@ def test_successful_regional_build_publishes_the_pointer(tmp_path: Path) -> None
     assert pointer["current_build_id"] == "2026-11-28"
     assert pointer["marked_trail_count"] == 9
     assert pointer["osm_data_date"] == "2026-11-25T20:00:00Z"
+    assert pointer["summit_name_count"] == 4
+    assert (tmp_path / "store" / "builds/2026-11-28/summit_names.parquet").is_file()
 
 
 def test_failing_country_fails_the_run_and_publishes_nothing(tmp_path: Path) -> None:

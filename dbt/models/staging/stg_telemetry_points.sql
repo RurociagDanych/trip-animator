@@ -22,3 +22,5 @@ FROM read_parquet('{{ var("silver_parquet_glob", "../data/silver/**/*.parquet") 
 WHERE NOT COALESCE(is_trimmed, FALSE)
   AND lat BETWEEN -90.0 AND 90.0
   AND lon BETWEEN -180.0 AND 180.0
+  AND ISFINITE(lat)
+  AND ISFINITE(lon)

@@ -32,6 +32,7 @@ from trip_api.render_backends import (
     sanitize_remote_error,
 )
 from trip_api.services import get_project_photos, get_project_stages, write_audit_event
+from trip_api.summit_names import summit_names_source
 
 logger = logging.getLogger(__name__)
 
@@ -610,6 +611,7 @@ def process_remote_renders_once(
                 stages=claimed.stages,
                 store=store,
                 photos=claimed.photos,
+                summit_names=summit_names_source(settings),
             )
             ref = backend.submit(
                 RemoteSubmitRequest(

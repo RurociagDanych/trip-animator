@@ -63,6 +63,7 @@ from trip_api.services import (
     stage_to_out,
     write_audit_event,
 )
+from trip_api.summit_names import current_summit_names
 from trip_api.vault_sync import (
     mirror_stage_to_vault,
     prepare_vault_geometry_from_parsed_track,
@@ -407,14 +408,16 @@ def update_stage(
                         trim_end_s=next_end,
                     )
                     events_path = Path(tmpdir) / f"{stage.id}_events.parquet"
+                    names = current_summit_names()
                     build_stage_events_parquet(
                         tmp_parquet,
                         events_path,
                         stage_id=str(stage.id),
                         trim_start_s=next_start,
                         trim_end_s=next_end,
+                        summit_names=names,
                     )
-                    if events_path.exists():
+                    if events_path.exists() and not names.pending:
                         staged_events_bytes = events_path.read_bytes()
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -674,19 +677,22 @@ def split_stage(
 
     persist_or_delete_stage_lod_cache(store, stage, prepared.part1_lod_gz)
     persist_or_delete_stage_chart_cache(store, stage, prepared.part1_chart_gz)
-    if prepared.part1_events_bytes is not None:
-        try:
+    part1_events_key = stage_events_cache_key(stage.project_id, stage.id)
+    try:
+        if prepared.part1_events_bytes is not None:
             store.put_bytes(
-                stage_events_cache_key(stage.project_id, stage.id),
+                part1_events_key,
                 prepared.part1_events_bytes,
                 content_type="application/vnd.apache.parquet",
             )
-        except Exception as exc:
-            logger.warning("Failed to update events sidecar for stage %s: %s", stage.id, exc)
-            try:
-                store.delete(stage_events_cache_key(stage.project_id, stage.id))
-            except Exception:
-                logger.warning("Failed to delete stale events sidecar for stage %s", stage.id)
+        else:
+            store.delete(part1_events_key)
+    except Exception as exc:
+        logger.warning("Failed to update events sidecar for stage %s: %s", stage.id, exc)
+        try:
+            store.delete(part1_events_key)
+        except Exception:
+            logger.warning("Failed to delete stale events sidecar for stage %s", stage.id)
 
     if old_part1_silver_key and old_part1_silver_key != prepared.part1_silver_key:
         try:

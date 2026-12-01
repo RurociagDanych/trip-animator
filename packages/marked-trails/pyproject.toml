@@ -9,6 +9,7 @@ description = "Build-and-publish CLI for the Marked Trails PMTiles overlay from 
 requires-python = ">=3.12,<3.14"
 dependencies = [
   "httpx>=0.28.0",
+  "pyarrow>=18.1.0",
   "trip-object-store",
 ]
 

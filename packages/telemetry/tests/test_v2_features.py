@@ -20,6 +20,8 @@ from trip_telemetry import (
     StageCameraOverride,
     StageFocusMode,
     StageTrackInput,
+    SummitFeature,
+    SummitNames,
     TerrariumDemProvider,
     TrackParseError,
     TrackPoint,
@@ -27,6 +29,7 @@ from trip_telemetry import (
     backfill_track_elevation,
     bin_track_color_segments,
     build_chart_cache_from_parquet,
+    build_reference_parquets,
     build_silver_dataframe,
     build_stage_events_parquet,
     compute_color_legend_stops,
@@ -445,11 +448,16 @@ def test_analytics_climbs_splits_dwells_peaks_geo_and_color_bins(tmp_path: Path)
     ref_dir = resolve_ref_data_dir()
     assert (ref_dir / "countries.parquet").is_file()
     assert (ref_dir / "admin_regions.parquet").is_file()
-    assert (ref_dir / "mountain_passes.parquet").is_file()
+    assert sorted(p.name for p in build_reference_parquets(tmp_path / "fresh_ref").glob("*")) == [
+        "admin_regions.parquet",
+        "countries.parquet",
+    ]
     total_ref_bytes = sum(p.stat().st_size for p in ref_dir.glob("*.parquet"))
     assert total_ref_bytes < 2 * 1024 * 1024
 
-    # Reference-data lookup contract: intentionally use the real Passo Giau location.
+    giau_names = SummitNames.from_features(
+        [SummitFeature(1, "Passo Giau", "pass", 46.4828, 12.0542, 2236.0)], "2026-11-30"
+    )
     t0 = datetime(2001, 7, 15, 12, 0, 0, tzinfo=UTC)
     pts: list[TrackPoint] = []
     # Synthetic straight-line ascent to a public reference landmark, not a recorded activity.
@@ -486,9 +494,12 @@ def test_analytics_climbs_splits_dwells_peaks_geo_and_color_bins(tmp_path: Path)
     df, _ = build_silver_dataframe(track, trip_id="trip-giau", stage_id="stage-giau")
     pq_path = write_silver_parquet(df, tmp_path / "giau.parquet")
 
-    bundle = extract_stage_highlights(pq_path, stage_id="stage-giau", ref_dir=ref_dir)
+    bundle = extract_stage_highlights(
+        pq_path, stage_id="stage-giau", ref_dir=ref_dir, summit_names=giau_names
+    )
     assert len(bundle.climbs) >= 1
-    assert "Passo Giau" in bundle.climbs[0].name
+    assert bundle.climbs[0].name == "Passo Giau"
+    assert bundle.climbs[0].summit_name == "Passo Giau"
     assert len(bundle.splits) >= 3
     assert len(bundle.dwell_stops) == 1
     assert bundle.dwell_stops[0].duration_s >= 180.0
@@ -498,7 +509,9 @@ def test_analytics_climbs_splits_dwells_peaks_geo_and_color_bins(tmp_path: Path)
     assert "Passo Giau" in bundle.geo_context.passes
 
     events_path = tmp_path / "giau_events.parquet"
-    build_stage_events_parquet(pq_path, events_path, stage_id="stage-giau", ref_dir=ref_dir)
+    build_stage_events_parquet(
+        pq_path, events_path, stage_id="stage-giau", ref_dir=ref_dir, summit_names=giau_names
+    )
     loaded = read_stage_events_parquet(events_path)
     assert loaded is not None and loaded.climbs[0].name == bundle.climbs[0].name
     assert read_stage_events_parquet(events_path, trim_start_s=10.0) is None
@@ -675,7 +688,6 @@ def test_resolve_ref_data_dir_readonly_falls_back_to_tmp(
     assert resolved == tmp_root / "trip_ref"
     assert (resolved / "countries.parquet").is_file()
     assert (resolved / "admin_regions.parquet").is_file()
-    assert (resolved / "mountain_passes.parquet").is_file()
 
 
 def test_split_silver_dataframe_by_distance_elapsed_trimmed_and_untimed() -> None:

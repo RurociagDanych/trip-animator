@@ -16,7 +16,12 @@ from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from trip_object_store import ObjectStore
-from trip_telemetry import MarkedTrailsPin, calculate_render_credit_quote, spec_uses_weather_metric
+from trip_telemetry import (
+    MarkedTrailsPin,
+    SummitNamesPin,
+    calculate_render_credit_quote,
+    spec_uses_weather_metric,
+)
 from trip_telemetry.schemas import RenderSpecV2
 
 from trip_api.activity_weather import (
@@ -58,6 +63,7 @@ from trip_api.services import (
     stream_video_response,
     write_audit_event,
 )
+from trip_api.summit_names import current_summit_names_pin, spec_json_with_summit_names_pin
 
 router = APIRouter(tags=["renders"])
 logger = logging.getLogger(__name__)
@@ -97,6 +103,7 @@ def _compute_content_hash(
     pin: MarkedTrailsPin | None = None,
     trails_base_url: str = "",
     activity_weather: dict[str, object] | None = None,
+    summit_pin: SummitNamesPin | None = None,
 ) -> str:
     stage_payload = [
         {
@@ -137,6 +144,13 @@ def _compute_content_hash(
             {"build_id": pin.build_id, "pmtiles_key": pin.pmtiles_key} if pin is not None else None
         )
         payload["marked_trails_base_url"] = trails_base_url
+    if spec.show_climb_callouts and summit_pin is not None:
+        # The film names climbs from the pinned build, so a new build must not reuse an old
+        # film. Specs without climb callouts, and projects before the first build, keep their hash.
+        payload["summit_names"] = {
+            "build_id": summit_pin.build_id,
+            "sha256": summit_pin.sha256,
+        }
     if spec_uses_weather_metric(spec):
         # A later sync can change the weather of the same spec, so a film with weather is only
         # reused for the same pinned samples. The stage state depends on the clock and is left
@@ -234,9 +248,10 @@ def quote_render_job(
 
     photos = get_project_photos(db, project.id, only_enabled=True)
     pin = get_marked_trails_pin(settings) if spec.marked_trail_types else None
+    summit_pin = current_summit_names_pin(settings) if spec.show_climb_callouts else None
     weather_pin = resolve_weather_pin(db, project.id, stages, spec)
     content_hash = _compute_content_hash(
-        spec, stages, photos, pin, configured_base(settings), weather_pin
+        spec, stages, photos, pin, configured_base(settings), weather_pin, summit_pin
     )
     now = datetime.now(UTC)
     cached_hit = db.scalar(
@@ -333,6 +348,7 @@ def create_render_job(
     # Network read before the content hash and before any row lock (see AGENTS.md code
     # invariants). The hash includes the pinned build, so the reuse lookup needs it first.
     pin = get_marked_trails_pin(settings) if spec.marked_trail_types else None
+    summit_pin = current_summit_names_pin(settings) if spec.show_climb_callouts else None
     if spec_uses_weather_metric(spec):
         reject_enqueue_during_weather_sync(db, project.id)
     weather_pin = resolve_weather_pin(db, project.id, stages, spec, enforce_cap=True)
@@ -341,7 +357,7 @@ def create_render_job(
         # each query sees fresh data under READ COMMITTED, so checking again narrows the window.
         reject_enqueue_during_weather_sync(db, project.id)
     content_hash = _compute_content_hash(
-        spec, stages, photos, pin, configured_base(settings), weather_pin
+        spec, stages, photos, pin, configured_base(settings), weather_pin, summit_pin
     )
     now = datetime.now(UTC)
 
@@ -373,7 +389,10 @@ def create_render_job(
             idempotency_hash=payload_hash,
             content_hash=content_hash,
             spec_json=spec_json_with_weather_pin(
-                spec_json_with_pin(spec.model_dump(mode="json"), pin), weather_pin
+                spec_json_with_summit_names_pin(
+                    spec_json_with_pin(spec.model_dump(mode="json"), pin), summit_pin
+                ),
+                weather_pin,
             ),
             status="succeeded",
             progress_pct=100,
@@ -444,7 +463,10 @@ def create_render_job(
             idempotency_hash=payload_hash,
             content_hash=content_hash,
             spec_json=spec_json_with_weather_pin(
-                spec_json_with_pin(spec.model_dump(mode="json"), pin), weather_pin
+                spec_json_with_summit_names_pin(
+                    spec_json_with_pin(spec.model_dump(mode="json"), pin), summit_pin
+                ),
+                weather_pin,
             ),
             status="queued",
             progress_pct=0,

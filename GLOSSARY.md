@@ -45,6 +45,18 @@ _Avoid_: Forecast, weather history (implies a location's archive, not the route'
 A retrieval of Activity Weather for the stages of one trip, started automatically when a weather metric is selected in a Statistics Panel, with visible progress.
 _Avoid_: Weather backfill, weather import
 
+**Climb**:
+A continuous uphill section of a stage, detected from its elevation profile and rated with a climb category (HC, Cat 1 to Cat 4).
+_Avoid_: Ascent, segment
+
+**Climb Summit**:
+The highest point of a Climb, a position on the route with no name of its own.
+_Avoid_: Peak (a named mountain, not a route point), top
+
+**Summit Name**:
+The name of the mapped peak, mountain pass or saddle that a Climb Summit reaches; a Climb without one has no Summit Name.
+_Avoid_: Climb name (the generated "Climb 3 (1234m)" fallback), peak name
+
 ## Render Execution
 
 **Render Backend**:

@@ -1,4 +1,4 @@
-"""Compact static GeoParquet reference tables (countries, admin regions, mountain passes)."""
+"""Compact static GeoParquet reference tables (countries, admin regions)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,6 @@ from pathlib import Path
 
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
-
-
-def _wkb_point(lon: float, lat: float) -> bytes:
-    return struct.pack("<BIdd", 1, 1, float(lon), float(lat))
 
 
 def _wkb_polygon(ring: list[tuple[float, float]]) -> bytes:
@@ -192,106 +188,6 @@ _ADMIN_REGIONS: list[tuple[str, str, str, str, float, float, float, float]] = [
     ("NP-GA", "Gandaki", "NPL", "Nepal", 82.88, 27.45, 85.20, 29.33),
 ]
 
-# (pass_id, name, elev_m, country_iso, region_name, lat, lon)
-_MOUNTAIN_PASSES: list[tuple[str, str, float, str, str, float, float]] = [
-    ("pass-stelvio", "Passo dello Stelvio", 2758.0, "ITA", "Lombardy", 46.5286, 10.4531),
-    ("pass-giau", "Passo Giau", 2236.0, "ITA", "Veneto", 46.4828, 12.0542),
-    ("pass-pordoi", "Passo Pordoi", 2239.0, "ITA", "Trentino-Alto Adige", 46.4875, 11.8125),
-    ("pass-gardena", "Passo Gardena", 2121.0, "ITA", "Trentino-Alto Adige", 46.5494, 11.8086),
-    ("pass-sella", "Passo Sella", 2218.0, "ITA", "Trentino-Alto Adige", 46.5089, 11.7586),
-    ("pass-campolongo", "Passo Campolongo", 1875.0, "ITA", "Veneto", 46.5169, 11.8742),
-    ("pass-falzarego", "Passo Falzarego", 2105.0, "ITA", "Veneto", 46.5194, 12.0094),
-    ("pass-valparola", "Passo Valparola", 2192.0, "ITA", "Veneto", 46.5356, 11.9886),
-    ("pass-fedaia", "Passo Fedaia", 2057.0, "ITA", "Trentino-Alto Adige", 46.4539, 11.8889),
-    ("pass-tre-cime", "Rifugio Auronzo (Tre Cime)", 2320.0, "ITA", "Veneto", 46.6122, 12.2958),
-    ("pass-gavia", "Passo Gavia", 2621.0, "ITA", "Lombardy", 46.3436, 10.4875),
-    ("pass-mortirolo", "Passo del Mortirolo", 1852.0, "ITA", "Lombardy", 46.2481, 10.2994),
-    ("pass-bernina", "Passo del Bernina", 2328.0, "CHE", "Graubunden", 46.4108, 10.0278),
-    ("pass-spluga", "Passo dello Spluga", 2114.0, "CHE", "Graubunden", 46.5056, 9.3303),
-    ("pass-maloja", "Malojapass", 1815.0, "CHE", "Graubunden", 46.4000, 9.6956),
-    ("pass-julier", "Julierpass", 2284.0, "CHE", "Graubunden", 46.4722, 9.7278),
-    ("pass-albula", "Albulapass", 2312.0, "CHE", "Graubunden", 46.5825, 9.8375),
-    ("pass-fluela", "Fluelapass", 2383.0, "CHE", "Graubunden", 46.7503, 9.9475),
-    ("pass-oberalp", "Oberalppass", 2044.0, "CHE", "Graubunden", 46.6589, 8.6714),
-    ("pass-furka", "Furkapass", 2429.0, "CHE", "Valais", 46.5725, 8.4153),
-    ("pass-grimsel", "Grimselpass", 2164.0, "CHE", "Bernese Oberland", 46.5614, 8.3389),
-    ("pass-susten", "Sustenpass", 2224.0, "CHE", "Bernese Oberland", 46.7297, 8.4481),
-    ("pass-gotthard", "Gotthardpass", 2106.0, "CHE", "Ticino", 46.5592, 8.5611),
-    ("pass-nufenen", "Nufenenpass", 2478.0, "CHE", "Valais", 46.4781, 8.3872),
-    ("pass-kl-scheidegg", "Kleine Scheidegg", 2061.0, "CHE", "Bernese Oberland", 46.5853, 7.9611),
-    (
-        "pass-grosse-scheidegg",
-        "Grosse Scheidegg",
-        1962.0,
-        "CHE",
-        "Bernese Oberland",
-        46.6558,
-        8.1019,
-    ),
-    ("pass-lauterbrunnen-alps", "Mannlichen", 2225.0, "CHE", "Bernese Oberland", 46.6131, 7.9414),
-    ("pass-col-croix", "Col de la Croix", 1776.0, "CHE", "Valais", 46.3228, 7.1275),
-    ("pass-gr-st-bernard", "Col du Grand-Saint-Bernard", 2469.0, "CHE", "Valais", 45.8689, 7.1706),
-    ("pass-finestre", "Colle delle Finestre", 2178.0, "ITA", "Piedmont", 45.0722, 7.0531),
-    ("pass-agnello", "Colle dell'Agnello", 2744.0, "ITA", "Piedmont", 44.6836, 6.9794),
-    ("pass-fauniera", "Colle Fauniera", 2481.0, "ITA", "Piedmont", 44.3858, 7.1219),
-    ("pass-nivolet", "Colle del Nivolet", 2612.0, "ITA", "Piedmont", 45.4792, 7.1436),
-    ("pass-galibier", "Col du Galibier", 2642.0, "FRA", "Savoie", 45.0642, 6.4078),
-    ("pass-alpe-dhuez", "Alpe d'Huez", 1850.0, "FRA", "Isere", 45.0919, 6.0706),
-    ("pass-croix-fer", "Col de la Croix de Fer", 2067.0, "FRA", "Savoie", 45.2275, 6.2033),
-    ("pass-glandon", "Col du Glandon", 1924.0, "FRA", "Savoie", 45.2397, 6.1756),
-    ("pass-telegraphe", "Col du Telegraphe", 1566.0, "FRA", "Savoie", 45.2025, 6.4444),
-    ("pass-madeleine", "Col de la Madeleine", 1993.0, "FRA", "Savoie", 45.4347, 6.3750),
-    ("pass-iseran", "Col de l'Iseran", 2770.0, "FRA", "Savoie", 45.4169, 7.0308),
-    ("pass-zoard", "Col d'Izoard", 2360.0, "FRA", "Hautes-Alpes", 44.8200, 6.7350),
-    ("pass-vars", "Col de Vars", 2108.0, "FRA", "Hautes-Alpes", 44.5389, 6.7028),
-    ("pass-bonette", "Col de la Bonette", 2802.0, "FRA", "Hautes-Alpes", 44.3267, 6.8075),
-    ("pass-ventoux", "Mont Ventoux", 1909.0, "FRA", "Vaucluse", 44.1742, 5.2789),
-    ("pass-colombiere", "Col de la Colombiere", 1613.0, "FRA", "Haute-Savoie", 45.9922, 6.4758),
-    ("pass-joux-plane", "Col de Joux Plane", 1691.0, "FRA", "Haute-Savoie", 46.1306, 6.7108),
-    ("pass-tourmalet", "Col du Tourmalet", 2115.0, "FRA", "Hautes-Pyrenees", 42.9083, 0.1453),
-    ("pass-aubisque", "Col d'Aubisque", 1709.0, "FRA", "Hautes-Pyrenees", 42.9767, -0.3394),
-    ("pass-aspin", "Col d'Aspin", 1489.0, "FRA", "Hautes-Pyrenees", 42.9422, 0.3269),
-    ("pass-peyresourde", "Col de Peyresourde", 1569.0, "FRA", "Hautes-Pyrenees", 42.7967, 0.4458),
-    ("pass-grossglockner", "Hochtor (Grossglockner)", 2504.0, "AUT", "Carinthia", 47.0825, 12.8425),
-    ("pass-timmelsjoch", "Timmelsjoch", 2474.0, "AUT", "Tyrol", 46.9053, 11.0972),
-    ("pass-retbach", "Rettenbachferner", 2796.0, "AUT", "Tyrol", 46.9258, 10.9464),
-    ("pass-kaunertal", "Kaunertal Glacier", 2750.0, "AUT", "Tyrol", 46.8639, 10.7131),
-    ("pass-vrsic", "Vrsic Pass", 1611.0, "SVN", "Julian Alps", 46.4339, 13.7436),
-    ("pass-mangart", "Mangart Saddle", 2055.0, "SVN", "Julian Alps", 46.4408, 13.6431),
-    ("pass-kasprowy", "Kasprowy Wierch", 1987.0, "POL", "Lesser Poland", 49.2317, 19.9817),
-    (
-        "pass-morskie-oko",
-        "Rysy / Czarny Staw Ridge",
-        1583.0,
-        "POL",
-        "Lesser Poland",
-        49.1886,
-        20.0758,
-    ),
-    ("pass-karkonoska", "Przelecz Karkonoska", 1198.0, "POL", "Lower Silesia", 50.7594, 15.6392),
-    ("pass-angliru", "Alto de l'Angliru", 1570.0, "ESP", "Asturias", 43.2214, -5.9419),
-    ("pass-lagos", "Lagos de Covadonga", 1134.0, "ESP", "Asturias", 43.2708, -4.9875),
-    (
-        "pass-sa-calobra",
-        "Coll dels Reis (Sa Calobra)",
-        682.0,
-        "ESP",
-        "Balearic Islands",
-        39.8322,
-        2.8150,
-    ),
-    ("pass-veleta", "Pico del Veleta", 3396.0, "ESP", "Andalusia", 37.0561, -3.3656),
-    ("pass-rocacorba", "Rocacorba", 985.0, "ESP", "Catalonia", 42.0689, 2.6875),
-    ("pass-bealach", "Bealach na Ba", 626.0, "GBR", "Scottish Highlands", 57.4125, -5.7022),
-    ("pass-trollstigen", "Trollstigen", 850.0, "NOR", "Innlandet", 62.4536, 7.6639),
-    ("pass-evans", "Mount Blue Sky", 4307.0, "USA", "Colorado", 39.5883, -105.6438),
-    ("pass-independence", "Independence Pass", 3687.0, "USA", "Colorado", 39.1086, -106.5642),
-    ("pass-tioga", "Tioga Pass", 3031.0, "USA", "California", 37.9108, -119.2578),
-    ("pass-whitney-portal", "Whitney Portal", 2548.0, "USA", "California", 36.5872, -118.2397),
-    ("pass-fuji", "Mount Fuji 5th Station", 2305.0, "JPN", "Shizuoka", 35.3944, 138.7322),
-    ("pass-thorong-la", "Thorong La Pass", 5416.0, "NPL", "Gandaki", 28.7936, 83.9372),
-]
-
 
 def _write_geoparquet(table: pa.Table, path: Path, geom_type: str, bbox: list[float]) -> Path:
     geo_meta = {
@@ -400,49 +296,10 @@ def build_reference_parquets(ref_dir: Path) -> Path:
         [min(r_min_lon), min(r_min_lat), max(r_max_lon), max(r_max_lat)],
     )
 
-    p_id, p_name, p_elev, p_ciso, p_reg, p_lat, p_lon, p_geom = (
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-    )
-    for pid, name, elev_m, c_iso, reg, lat, lon in _MOUNTAIN_PASSES:
-        p_id.append(pid)
-        p_name.append(name)
-        p_elev.append(elev_m)
-        p_ciso.append(c_iso)
-        p_reg.append(reg)
-        p_lat.append(lat)
-        p_lon.append(lon)
-        p_geom.append(_wkb_point(lon, lat))
-
-    passes_table = pa.table(
-        {
-            "pass_id": pa.array(p_id, type=pa.string()),
-            "name": pa.array(p_name, type=pa.string()),
-            "elev_m": pa.array(p_elev, type=pa.float64()),
-            "country_iso": pa.array(p_ciso, type=pa.string()),
-            "region_name": pa.array(p_reg, type=pa.string()),
-            "lat": pa.array(p_lat, type=pa.float64()),
-            "lon": pa.array(p_lon, type=pa.float64()),
-            "geometry": pa.array(p_geom, type=pa.binary()),
-        }
-    )
-    _write_geoparquet(
-        passes_table,
-        ref_dir / "mountain_passes.parquet",
-        "Point",
-        [min(p_lon), min(p_lat), max(p_lon), max(p_lat)],
-    )
-
     return ref_dir
 
 
-_REF_FILES = ("countries.parquet", "admin_regions.parquet", "mountain_passes.parquet")
+_REF_FILES = ("countries.parquet", "admin_regions.parquet")
 
 
 def _has_ref_files(ref_dir: Path) -> bool:
