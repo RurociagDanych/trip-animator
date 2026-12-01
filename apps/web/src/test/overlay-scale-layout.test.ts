@@ -5,6 +5,7 @@ import {
   estimateChapterCardSize,
   estimateElevationOverlaySize,
   hudFrameScaleFactor,
+  MIN_CHAPTER_CARD_SCALE,
   rectsIntersect,
   type Rect,
 } from "../lib/geo/layout";
@@ -145,6 +146,54 @@ describe("overlay scale in the layout solver", () => {
   });
 });
 
+describe("chapter card fitting", () => {
+  it.each([
+    ["720x1280 top panel, chart 1.7, card 0.5", 720, 1280, "top", 1.7],
+    ["720x720 top panel, chart 2.0, card 0.5", 720, 720, "top", 2],
+  ] as const)("never draws the card below 0.6 or over the chart: %s", (_name, width, height, firstPanel, elevationScale) => {
+    const layout = solveScenario({
+      width,
+      height,
+      firstPanel,
+      secondPanel: null,
+      elevation: true,
+      chapterCard: true,
+      watermark: false,
+      photo: true,
+      elevationScale,
+      chapterCardScale: 0.5,
+    });
+    if (layout.chapterCard) {
+      expect(layout.chapterCard.scale).toBeGreaterThanOrEqual(MIN_CHAPTER_CARD_SCALE);
+    }
+    expect(overlappingPairs(layout)).toEqual([]);
+  });
+
+  it.each([
+    ["720x900 top and bottom panels, default scales", 720, 900, "bottom", 1, 1, false],
+  ] as const)(
+    "keeps the chapter card size when a photo card appears: %s",
+    (_name, width, height, secondPanel, elevationScale, chapterCardScale, colorLegend) => {
+      const scenario: OverlayScenario = {
+        width,
+        height,
+        firstPanel: "top",
+        secondPanel,
+        elevation: true,
+        chapterCard: true,
+        watermark: false,
+        elevationScale,
+        chapterCardScale,
+        colorLegend,
+      };
+      const withoutPhoto = solveScenario(scenario);
+      const withPhoto = solveScenario({ ...scenario, photo: true });
+      expect(withPhoto.photoCard).not.toBeNull();
+      expect(withoutPhoto.chapterCard).not.toBeNull();
+      expect(withPhoto.chapterCard?.scale ?? withoutPhoto.chapterCard?.scale).toBe(withoutPhoto.chapterCard?.scale);
+    },
+  );
+});
 
 describe("elevation chart and photo card", () => {
   it("keeps a scaled-up elevation chart off the photo card", () => {

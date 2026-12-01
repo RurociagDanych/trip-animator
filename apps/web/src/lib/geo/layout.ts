@@ -412,8 +412,14 @@ export function estimateColorLegendSize(
   };
 }
 
-/** Smallest factor the solver shrinks an elevation chart or chapter card to when it does not fit. */
+/** Smallest factor the solver shrinks an elevation chart to when it does not fit. */
 export const MIN_FITTED_OVERLAY_SCALE = 0.3;
+
+/**
+ * Smallest factor a chapter card is drawn at, also when the user scale asks for less.
+ * Below it the card text is unreadable, so a card that does not fit at this factor is not drawn.
+ */
+export const MIN_CHAPTER_CARD_SCALE = 0.6;
 
 /** Unscaled elevation chart box; the solver scales it with `scaleOverlaySize`. */
 export function estimateElevationOverlaySize(): { width: number; height: number } {
@@ -1269,7 +1275,9 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       }
       return best;
     };
-    const placeChapterCard = (chSize: { width: number; height: number }): Rect => {
+    const chapterCollides = (rect: Rect): boolean =>
+      obstacles.some((obstacle) => rectsIntersect(rect, obstacle));
+    const placeChapterCard = (chSize: { width: number; height: number }): Rect | null => {
       const chapterCandidates: Rect[] = [
         {
           x: EDGE_MARGIN,
@@ -1311,32 +1319,40 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           height: chSize.height,
         },
       ];
-      let bestChapter = scoreChapterCandidates(chapterCandidates);
-      if (placedHudRects.length > 1 && placedHudRects.some((hudRect) => rectsIntersect(bestChapter.rect, hudRect, 8))) {
-        const hudRelative: Rect[] = [];
-        const centerX = Math.round((safeW - chSize.width) / 2);
-        for (const hudRect of placedHudRects) {
-          for (const y of [hudRect.y + hudRect.height + 12, hudRect.y - 12 - chSize.height]) {
-            for (const x of [EDGE_MARGIN, centerX, safeW - EDGE_MARGIN - chSize.width]) {
-              hudRelative.push({ x, y, width: chSize.width, height: chSize.height });
-            }
+      const hudRelative: Rect[] = [];
+      const centerX = Math.round((safeW - chSize.width) / 2);
+      for (const hudRect of placedHudRects) {
+        for (const y of [hudRect.y + hudRect.height + 12, hudRect.y - 12 - chSize.height]) {
+          for (const x of [EDGE_MARGIN, centerX, safeW - EDGE_MARGIN - chSize.width]) {
+            hudRelative.push({ x, y, width: chSize.width, height: chSize.height });
           }
         }
+      }
+      let bestChapter = scoreChapterCandidates(chapterCandidates);
+      if (placedHudRects.length > 1 && placedHudRects.some((hudRect) => rectsIntersect(bestChapter.rect, hudRect, 8))) {
         const attempt = scoreChapterCandidates([...chapterCandidates, ...hudRelative]);
         if (attempt.score < bestChapter.score) bestChapter = attempt;
       }
+      if (chapterCollides(bestChapter.rect)) {
+        const free = [...chapterCandidates, ...hudRelative]
+          .map((rect) => clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN))
+          .filter((rect) => !chapterCollides(rect));
+        if (free.length === 0) return null;
+        bestChapter = scoreChapterCandidates(free);
+      }
       return bestChapter.rect;
     };
-    const chapterCollides = (rect: Rect): boolean =>
-      obstacles.some((obstacle) => rectsIntersect(rect, obstacle));
 
-    let chapterScale = largestOverlayScale(chBase, spec.chapter_card_scale * frameFactor);
+    let chapterScale = Math.max(
+      MIN_CHAPTER_CARD_SCALE,
+      largestOverlayScale(chBase, spec.chapter_card_scale * frameFactor),
+    );
     let chapterRect = placeChapterCard(scaleOverlaySize(chBase, chapterScale));
-    while (chapterCollides(chapterRect) && chapterScale > MIN_FITTED_OVERLAY_SCALE) {
-      chapterScale = Math.max(MIN_FITTED_OVERLAY_SCALE, roundScale(chapterScale * 0.9));
+    while (!chapterRect && chapterScale > MIN_CHAPTER_CARD_SCALE) {
+      chapterScale = Math.max(MIN_CHAPTER_CARD_SCALE, roundScale(chapterScale * 0.9));
       chapterRect = placeChapterCard(scaleOverlaySize(chBase, chapterScale));
     }
-    resolvedChapterCard = { rect: chapterRect, scale: chapterScale };
+    resolvedChapterCard = chapterRect ? { rect: chapterRect, scale: chapterScale } : null;
   }
 
   const activeFinale =
