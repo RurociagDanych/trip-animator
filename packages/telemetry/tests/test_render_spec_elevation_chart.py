@@ -122,6 +122,43 @@ def test_legacy_chart_prefers_a_drawn_panel_over_a_disabled_bottom_panel() -> No
     assert [panel["chart"] for panel in _panels(spec)] == [True, False]
 
 
+_EMPTY_METRICS_PANEL_PAIRS: list[tuple[list[dict[str, Any]], int]] = [
+    ([{"position": "top"}, {"position": "bottom", "metrics": []}], 1),
+    ([{"position": "top", "metrics": []}, {"position": "bottom", "enabled": False}], 0),
+    (
+        [
+            {"position": "top", "metrics": []},
+            {"position": "bottom", "enabled": False, "metrics": []},
+        ],
+        0,
+    ),
+    ([{"position": "bottom", "enabled": False}, {"position": "top", "metrics": []}], 1),
+    ([{"position": "bottom", "metrics": []}, {"position": "top"}], 0),
+    (
+        [
+            {"position": "bottom", "enabled": False, "metrics": []},
+            {"position": "top", "metrics": []},
+        ],
+        1,
+    ),
+]
+
+
+@pytest.mark.parametrize("legacy_scale", [None, 0.5, 1.7])
+@pytest.mark.parametrize(("panels", "holder"), _EMPTY_METRICS_PANEL_PAIRS)
+def test_legacy_chart_counts_a_panel_with_no_metrics_as_drawn(
+    panels: list[dict[str, Any]], holder: int, legacy_scale: float | None
+) -> None:
+    payload: dict[str, Any] = {"statistics_panels": panels, "elevation_chart_overlay": True}
+    if legacy_scale is not None:
+        payload["elevation_chart_scale"] = legacy_scale
+    spec = RenderSpecV2.model_validate(payload)
+    assert [panel.elevation_chart for panel in spec.statistics_panels] == [
+        index == holder for index in range(len(panels))
+    ]
+    assert spec.statistics_panels[holder].elevation_chart_scale == (legacy_scale or 1.0)
+
+
 def test_legacy_scale_without_the_overlay_flag_is_discarded() -> None:
     spec = RenderSpecV2.model_validate({"elevation_chart_scale": 1.8})
     assert not spec.statistics_panels[0].elevation_chart

@@ -119,6 +119,32 @@ describe("migration of the floating elevation chart", () => {
     expect(chartState(raw).map((panel) => panel.chart)).toEqual([true, false]);
   });
 
+  const emptyMetricsPanelPairs: Array<[Array<Record<string, unknown>>, number]> = [
+    [[{ position: "top" }, { position: "bottom", metrics: [] }], 1],
+    [[{ position: "top", metrics: [] }, { position: "bottom", enabled: false }], 0],
+    [[{ position: "top", metrics: [] }, { position: "bottom", enabled: false, metrics: [] }], 0],
+    [[{ position: "bottom", enabled: false }, { position: "top", metrics: [] }], 1],
+    [[{ position: "bottom", metrics: [] }, { position: "top" }], 0],
+    [[{ position: "bottom", enabled: false, metrics: [] }, { position: "top", metrics: [] }], 1],
+  ];
+  const emptyMetricsCases = emptyMetricsPanelPairs.flatMap(([panels, holder]) =>
+    [undefined, 0.5, 1.7].map((legacyScale) => ({ panels, holder, legacyScale })),
+  );
+
+  it.each(emptyMetricsCases)(
+    "counts a panel with no metrics as drawn, like the API (%#)",
+    ({ panels, holder, legacyScale }) => {
+      const raw = {
+        statistics_panels: panels,
+        elevation_chart_overlay: true,
+        ...(legacyScale === undefined ? {} : { elevation_chart_scale: legacyScale }),
+      } as unknown as LegacyInput;
+      const state = chartState(raw);
+      expect(state.map((panel) => panel.chart)).toEqual(panels.map((_, index) => index === holder));
+      expect(state[holder]!.scale).toBe(legacyScale ?? 1);
+    },
+  );
+
   it("discards the legacy scale while the legacy flag is off", () => {
     const raw = legacySpec({ elevation_chart_overlay: false, elevation_chart_scale: 1.8 }, "bottom");
     expect(chartState(raw)).toEqual([{ position: "bottom", chart: false, scale: 1, side: "right" }]);
