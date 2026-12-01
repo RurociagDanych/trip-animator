@@ -1,6 +1,7 @@
 import { render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { creditStripRows, MapCreditCaption } from "../components/stage/MapCreditCaption";
+import { MapCreditCaption } from "../components/stage/MapCreditCaption";
+import { creditStripRows } from "../lib/geo/layout";
 import { TripStageCanvas } from "../components/stage/TripStageCanvas";
 import { createDefaultRenderSpecV2, type ResolutionPreset } from "../lib/api/types";
 import { buildMapAttributionCredits, formatMapAttributionCredits } from "../lib/geo/map-attribution";

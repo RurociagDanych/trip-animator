@@ -56,6 +56,7 @@ import {
   scaleViewportPadding,
   type ClimbCalloutTarget,
   type ViewportPadding,
+  creditStripRows,
 } from "../../lib/geo/layout";
 import {
   DOM_PIN_LABEL_METRICS,
@@ -107,7 +108,7 @@ import {
 import { ActivityIcon, ActivityMarkerBadge, ActivitySvgGroup } from "../icons";
 import { buildMapAttributionCredits } from "../../lib/geo/map-attribution";
 import { MapAttribution } from "./MapAttribution";
-import { creditStripRows, MAP_CREDIT_STRIP_PX, MapCreditCaption } from "./MapCreditCaption";
+import { MAP_CREDIT_STRIP_PX, MapCreditCaption } from "./MapCreditCaption";
 import { StatisticsHud } from "./StatisticsHud";
 
 const BUILDINGS_LAYER_ID = "trip-3d-buildings";
@@ -1308,8 +1309,8 @@ export function TripStageCanvas({
   // after a row change cannot loop.
   const creditStripPx =
     MAP_CREDIT_STRIP_PX * (dockWidth === null ? 1 : creditStripRows(mapCredits, editorChipLabel, dockWidth));
-  creditStripPxRef.current = creditStripPx;
   useLayoutEffect(() => {
+    creditStripPxRef.current = creditStripPx;
     measureFitRef.current?.();
   }, [creditStripPx]);
   const layout = useMemo(

@@ -118,11 +118,11 @@ const EDGE_MARGIN = 12;
 const WATERMARK_MARGIN_RIGHT = 12;
 const WATERMARK_MARGIN_BOTTOM = 28;
 const WATERMARK_PANEL_GAP = 12;
-export const MAP_CREDIT_CHAR_WIDTH_PX = 5.8;
+const MAP_CREDIT_CHAR_WIDTH_PX = 5.8;
 const MAP_CREDIT_PADDING_X_PX = 16;
 const MAP_CREDIT_PADDING_Y_PX = 4;
 const MAP_CREDIT_LINE_HEIGHT_PX = 16;
-export const MAP_CREDIT_WRAP_SLACK_PX = 60;
+const MAP_CREDIT_WRAP_SLACK_PX = 60;
 const MAP_CREDIT_SAFETY_PX = 4;
 const MAP_CREDIT_GAP = 8;
 const DEG2RAD = Math.PI / 180;
@@ -508,6 +508,28 @@ export function estimateMapCreditRect(credits: readonly string[], frameW: number
   const width = Math.min(frameW, boxW + MAP_CREDIT_SAFETY_PX);
   const height = Math.min(frameH, boxH + MAP_CREDIT_SAFETY_PX);
   return { x: frameW - width, y: frameH - height, width, height };
+}
+
+// The chip's 10 px tabular text is a little wider per character than the credit; padding and
+// border add 18 px, and the strip's gap-x-3 adds 12 px between the chip and the credit.
+const CHIP_CHAR_WIDTH_PX = 6.2;
+const CHIP_CHROME_PX = 18;
+const STRIP_GAP_PX = 12;
+
+/**
+ * Rows the live credit strip needs at `dockWidth`: the chip and the credit share a row when both
+ * fit, otherwise the chip takes its own row and the credit wraps over as many as it needs.
+ */
+export function creditStripRows(credits: readonly string[], chipLabel: string | null, dockWidth: number): number {
+  const width = Math.max(1, dockWidth);
+  const textW = formatMapAttributionCredits(credits).length * MAP_CREDIT_CHAR_WIDTH_PX;
+  const chipW = chipLabel === null ? 0 : chipLabel.length * CHIP_CHAR_WIDTH_PX + CHIP_CHROME_PX;
+  // Word wrapping leaves lines short of the full width, as in the in-frame credit estimate.
+  const lines = textW <= width ? 1 : Math.ceil(textW / Math.max(1, width - MAP_CREDIT_WRAP_SLACK_PX));
+  if (chipLabel === null || chipW + STRIP_GAP_PX + textW <= width) {
+    return lines;
+  }
+  return 1 + lines;
 }
 
 function positionToNominalSlot(pos: PanelPosition): HudSlotId {
