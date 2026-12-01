@@ -2766,13 +2766,12 @@ export function TripStageCanvas({
     <div
       ref={shellRef}
       data-testid="stage-live-shell"
-      className="flex flex-col"
-      style={containerFit ? { width: `${containerFit.width}px` } : undefined}
+      className="flex max-w-full flex-col items-center"
     >
       {frame}
       <div
         data-testid="map-credit-strip"
-        className="flex shrink-0 items-start justify-between gap-2"
+        className="flex max-w-full shrink-0 flex-wrap items-start justify-center gap-x-3"
         style={{ minHeight: `${MAP_CREDIT_STRIP_PX}px`, height: `${MAP_CREDIT_STRIP_PX}px` }}
       >
         {showEditorChip ? (
@@ -2782,7 +2781,7 @@ export function TripStageCanvas({
             <span>{spec.map_style}</span>
           </div>
         ) : null}
-        <MapCreditCaption credits={mapCredits} className="ml-auto" />
+        <MapCreditCaption credits={mapCredits} className="text-center" />
       </div>
     </div>
   );

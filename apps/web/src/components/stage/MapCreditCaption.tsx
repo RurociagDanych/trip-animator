@@ -12,13 +12,13 @@ const LINKED_WORD = "OpenStreetMap";
  * page show this line as well. It carries the link to the OpenStreetMap copyright page, which the
  * in-frame credit cannot have.
  */
-export function MapCreditCaption({ credits, className = "" }: { credits: readonly string[]; className?: string }) {
+export function MapCreditCaption({ credits, className = "text-right" }: { credits: readonly string[]; className?: string }) {
   const text = formatMapAttributionCredits(credits);
   const at = text.indexOf(LINKED_WORD);
   return (
     <p
       data-testid="map-credit-caption"
-      className={`min-w-0 text-right text-[10px] leading-4 text-ink-muted ${className}`}
+      className={`min-w-0 text-[10px] leading-4 text-ink-muted ${className}`}
     >
       {at < 0 ? (
         text
