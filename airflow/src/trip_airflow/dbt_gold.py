@@ -15,7 +15,7 @@ from typing import Any
 
 import duckdb
 from trip_object_store import ObjectStore, S3ObjectStore
-from trip_telemetry import run_dbt_gold_build
+from trip_telemetry import SummitNamesLoader, run_dbt_gold_build, summit_names_loader
 
 from trip_airflow.runtime import resolve_gold_output_dir
 from trip_airflow.storage_helpers import list_object_keys
@@ -129,14 +129,29 @@ def _sync_silver_cache_deltas(
     return downloaded, reused
 
 
+def _summit_names_from_env() -> SummitNamesLoader:
+    return summit_names_loader(
+        os.environ.get("MARKED_TRAILS_BASE_URL", ""),
+        render_origin=os.environ.get("RENDER_BASE_URL", ""),
+        service="airflow",
+    )
+
+
 def materialize_gold_marts(
     store: ObjectStore,
     *,
     gold_dir: Path | str | None = None,
     dbt_project_dir: Path | None = None,
     timeout_seconds: float = 120.0,
+    summit_names: SummitNamesLoader | None = None,
 ) -> dict[str, Any]:
-    """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and atomically swap DB."""
+    """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and atomically swap DB.
+
+    The Climb models read the Summit Names file of the current Marked Trails build; the task
+    waits for the loader to download it once into its local cache. Without
+    `MARKED_TRAILS_BASE_URL`, a published build or a file in it, Climbs get no Summit Names and
+    the run still succeeds.
+    """
     refs = _list_silver_parquet_refs(store)
     if not refs:
         raise ValueError("No Silver Parquet objects found under 'silver/'")
@@ -173,15 +188,26 @@ def materialize_gold_marts(
                 seeded_existing = False
 
         silver_glob = str(silver_cache_dir / "*" / "*.parquet")
+        source = summit_names if summit_names is not None else _summit_names_from_env()
+        names = source.warm()
+        summit_names_path = names.source_path
+        summit_names_build_id = names.build_id
+        if names.pending:
+            logger.warning(
+                "No Summit Names build could be loaded; the stored Summit Names stay as they are"
+            )
         try:
             run_dbt_gold_build(
                 silver_glob,
                 tmp_gold_dir,
                 dbt_project_dir=dbt_project_dir,
+                summit_names_path=summit_names_path,
+                summit_names_build_id=summit_names_build_id,
+                summit_names_keep_stored=names.pending,
                 timeout_seconds=timeout_seconds,
             )
         except RuntimeError:
-            if not seeded_existing:
+            if not seeded_existing or names.pending:
                 raise
             # Schema drift or WAL mismatch on pre-existing DB: retry clean full refresh
             (tmp_gold_dir / "trip_analytics.duckdb").unlink(missing_ok=True)
@@ -189,6 +215,9 @@ def materialize_gold_marts(
                 silver_glob,
                 tmp_gold_dir,
                 dbt_project_dir=dbt_project_dir,
+                summit_names_path=summit_names_path,
+                summit_names_build_id=summit_names_build_id,
+                summit_names_keep_stored=names.pending,
                 full_refresh=True,
                 timeout_seconds=timeout_seconds,
             )

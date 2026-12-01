@@ -35,6 +35,7 @@ from trip_api.services import (
     public_project_to_out,
     stream_video_response,
 )
+from trip_api.summit_names import current_summit_names
 
 _SHARE_NOT_FOUND = "Shared trip not found"
 
@@ -220,7 +221,9 @@ def get_public_shared_highlights(
     _rate_limit_share(request, db, settings)
     project = _get_shared_project(db, slug)
     stages = get_project_stages(db, project.id)
-    return build_project_highlights(store, project.id, stages)
+    return build_project_highlights(
+        store, project.id, stages, summit_names=current_summit_names(settings)
+    )
 
 
 @router.get("/render/video")

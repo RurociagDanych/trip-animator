@@ -31,6 +31,13 @@ from trip_telemetry.schemas import (
     StageGeoContext,
     TransitionIcon,
 )
+from trip_telemetry.summit_names import (
+    SUMMIT_NAME_TRACK_TAIL_M,
+    SummitKind,
+    SummitNames,
+    build_is_older,
+    match_summit_name,
+)
 
 EVENTS_SIDECAR_VERSION = 1
 
@@ -111,46 +118,48 @@ def _categorize_fiets(fiets_score: float) -> ClimbCategory:
     return "Cat 4"
 
 
-def _match_nearest_pass(
-    con: duckdb.DuckDBPyConnection,
-    passes_path: Path,
-    lat: float,
-    lon: float,
-    max_dist_m: float = 2500.0,
-) -> str | None:
-    rows = con.execute(
-        """
-        SELECT name, elev_m, lat, lon
-        FROM read_parquet(?)
-        WHERE ABS(lat - ?) <= 0.05 AND ABS(lon - ?) <= 0.08
-        """,
-        [str(passes_path), lat, lon],
-    ).fetchall()
-    best_name: str | None = None
-    best_dist = max_dist_m
-    for name, _elev, p_lat, p_lon in rows:
-        d = haversine_distance_m(lat, lon, float(p_lat), float(p_lon))
-        if d <= best_dist:
-            best_dist = d
-            best_name = str(name)
-    return best_name
+def _track_with_tail(
+    s_idx: int,
+    e_idx: int,
+    lat_arr: np.ndarray,
+    lon_arr: np.ndarray,
+    dist_arr: np.ndarray,
+    seg_arr: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Track of a Climb plus the first `SUMMIT_NAME_TRACK_TAIL_M` after it.
+
+    The segment that crosses the limit is cut at exactly the limit, so a sparse track does not
+    reach further than the tail.
+    """
+    limit = dist_arr[e_idx] + SUMMIT_NAME_TRACK_TAIL_M
+    last = int(np.searchsorted(dist_arr, limit))
+    if last >= len(dist_arr):
+        return lat_arr[s_idx:], lon_arr[s_idx:], seg_arr[s_idx:]
+    lat = lat_arr[s_idx : last + 1].copy()
+    lon = lon_arr[s_idx : last + 1].copy()
+    seg = seg_arr[s_idx : last + 1]
+    span = dist_arr[last] - dist_arr[last - 1]
+    if dist_arr[last] > limit and seg_arr[last] == seg_arr[last - 1] and span > 0.0:
+        frac = (limit - dist_arr[last - 1]) / span
+        lat[-1] = lat_arr[last - 1] + frac * (lat_arr[last] - lat_arr[last - 1])
+        lon[-1] = lon_arr[last - 1] + frac * (lon_arr[last] - lon_arr[last - 1])
+    return lat, lon, seg
 
 
 def _detect_climbs(
-    con: duckdb.DuckDBPyConnection,
     *,
     stage_id: str,
-    passes_path: Path,
+    summit_names: SummitNames,
     lat_arr: np.ndarray,
     lon_arr: np.ndarray,
     elev_arr: np.ndarray,
     dist_arr: np.ndarray,
     grade_arr: np.ndarray,
     seg_arr: np.ndarray,
-) -> list[ClimbHighlight]:
+) -> tuple[list[ClimbHighlight], list[SummitKind | None]]:
     n = len(lat_arr)
     if n < 3 or np.all(np.isnan(elev_arr)):
-        return []
+        return [], []
 
     base_dist = float(dist_arr[0])
     total_dist = max(float(dist_arr[-1]) - base_dist, 1.0)
@@ -202,6 +211,7 @@ def _detect_climbs(
         spans.append((climb_start, last_climb_idx))
 
     climbs: list[ClimbHighlight] = []
+    summit_kinds: list[SummitKind | None] = []
     for s_idx, e_idx in spans:
         if e_idx <= s_idx:
             continue
@@ -235,15 +245,29 @@ def _detect_climbs(
 
         fiets = (climb_dist / 1000.0) * (avg_grade**2)
         category = _categorize_fiets(fiets)
-        matched_pass = _match_nearest_pass(con, passes_path, summit_lat, summit_lon)
+        track_lat, track_lon, track_seg = _track_with_tail(
+            s_idx, e_idx, lat_arr, lon_arr, dist_arr, seg_arr
+        )
+        matched = match_summit_name(
+            summit_names,
+            summit_lat=summit_lat,
+            summit_lon=summit_lon,
+            summit_elev_m=summit_elev,
+            track_lat=track_lat,
+            track_lon=track_lon,
+            track_segment=track_seg,
+        )
+        summit_name = matched.name if matched is not None else None
+        summit_kinds.append(matched.kind if matched is not None else None)
         climb_num = len(climbs) + 1
-        name = matched_pass or f"Climb {climb_num} ({round(summit_elev)}m)"
+        name = summit_name or f"Climb {climb_num} ({round(summit_elev)}m)"
 
         climbs.append(
             ClimbHighlight(
                 id=f"{stage_id}:climb:{climb_num}",
                 stage_id=stage_id,
                 name=name,
+                summit_name=summit_name,
                 category=category,
                 start_dist_m=round(start_d, 1),
                 end_dist_m=round(end_d, 1),
@@ -261,7 +285,7 @@ def _detect_climbs(
             )
         )
 
-    return climbs
+    return climbs, summit_kinds
 
 
 def _detect_splits(
@@ -529,10 +553,10 @@ def _resolve_stage_geo_context(
     *,
     stage_id: str,
     ref_dir: Path,
+    passes: list[str],
 ) -> StageGeoContext:
     countries_path = ref_dir / "countries.parquet"
     regions_path = ref_dir / "admin_regions.parquet"
-    passes_path = ref_dir / "mountain_passes.parquet"
 
     # Sample up to ~200 evenly spaced points along stage for fast spatial lookup
     sample_rows = con.execute(
@@ -547,7 +571,7 @@ def _resolve_stage_geo_context(
         """
     ).fetchall()
     if not sample_rows:
-        return StageGeoContext(stage_id=stage_id)
+        return StageGeoContext(stage_id=stage_id, passes=passes)
 
     con.execute("CREATE OR REPLACE TEMP TABLE _geo_samples (lat DOUBLE, lon DOUBLE)")
     con.executemany("INSERT INTO _geo_samples VALUES (?, ?)", sample_rows)
@@ -584,28 +608,11 @@ def _resolve_stage_geo_context(
         ).fetchall()
     ]
 
-    candidate_passes = con.execute(
-        """
-        SELECT DISTINCT p.name, p.lat, p.lon
-        FROM read_parquet(?) AS p
-        JOIN _geo_samples AS s
-          ON ABS(p.lat - s.lat) <= 0.04 AND ABS(p.lon - s.lon) <= 0.06
-        """,
-        [str(passes_path)],
-    ).fetchall()
-    passes_near: list[str] = []
-    for p_name, p_lat, p_lon in candidate_passes:
-        if any(
-            haversine_distance_m(float(s_lat), float(s_lon), float(p_lat), float(p_lon)) <= 2000.0
-            for s_lat, s_lon in sample_rows
-        ):
-            passes_near.append(str(p_name))
-
     return StageGeoContext(
         stage_id=stage_id,
         countries=countries,
         regions=regions,
-        passes=sorted(dict.fromkeys(passes_near)),
+        passes=passes,
     )
 
 
@@ -617,8 +624,14 @@ def extract_stage_highlights(
     trim_end_s: float | None = None,
     ref_dir: Path | None = None,
     split_distance_m: float = 1000.0,
+    summit_names: SummitNames | None = None,
 ) -> StageEventsBundle:
-    """Compute climbs, metric splits, dwell stops, peak efforts, and geo context for a stage."""
+    """Compute climbs, metric splits, dwell stops, peak efforts, and geo context for a stage.
+
+    `summit_names` names the Climbs; without it no Climb has a Summit Name. The bundle records
+    its build id so that a cached bundle can be recomputed after a new build.
+    """
+    names = summit_names if summit_names is not None else SummitNames.empty()
     resolved_ref = resolve_ref_data_dir(ref_dir, ensure_exists=True)
     con = _connect_duckdb_with_spatial()
     try:
@@ -664,13 +677,13 @@ def extract_stage_highlights(
                 stage_id=stage_id,
                 trim_start_s=trim_start_s,
                 trim_end_s=trim_end_s,
+                summit_names_build_id=names.build_id,
                 geo_context=StageGeoContext(stage_id=stage_id),
             )
 
-        climbs = _detect_climbs(
-            con,
+        climbs, summit_kinds = _detect_climbs(
             stage_id=stage_id,
-            passes_path=resolved_ref / "mountain_passes.parquet",
+            summit_names=names,
             lat_arr=lat_arr,
             lon_arr=lon_arr,
             elev_arr=elev_arr,
@@ -696,7 +709,16 @@ def extract_stage_highlights(
             speed_arr=speed_arr,
             hr_arr=hr_arr,
         )
-        geo_context = _resolve_stage_geo_context(con, stage_id=stage_id, ref_dir=resolved_ref)
+        road_names = sorted(
+            {
+                c.summit_name
+                for c, kind in zip(climbs, summit_kinds, strict=True)
+                if c.summit_name is not None and kind in ("pass", "saddle")
+            }
+        )
+        geo_context = _resolve_stage_geo_context(
+            con, stage_id=stage_id, ref_dir=resolved_ref, passes=road_names
+        )
     finally:
         con.close()
 
@@ -704,6 +726,7 @@ def extract_stage_highlights(
         stage_id=stage_id,
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
+        summit_names_build_id=names.build_id,
         climbs=climbs,
         splits=splits,
         dwell_stops=dwells,
@@ -764,6 +787,7 @@ def build_stage_events_parquet(
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
     ref_dir: Path | None = None,
+    summit_names: SummitNames | None = None,
 ) -> StageEventsBundle:
     """Compute stage analytics and write `_events.parquet` sidecar to disk."""
     bundle = extract_stage_highlights(
@@ -772,6 +796,7 @@ def build_stage_events_parquet(
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
         ref_dir=ref_dir,
+        summit_names=summit_names,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(serialize_stage_events_parquet_bytes(bundle))
@@ -794,8 +819,15 @@ def parse_stage_events_parquet_bytes(
     *,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
+    summit_names: SummitNames | None = None,
 ) -> StageEventsBundle | None:
-    """Read and validate a `_events.parquet` sidecar payload against expected trim bounds."""
+    """Read and validate a `_events.parquet` sidecar payload against expected trim bounds.
+
+    When `summit_names` has a build, a bundle computed with an older build, or with none, is
+    rejected so that the caller recomputes it. A bundle of the same or of a newer build is
+    accepted, so processes that see different builds never undo each other. Without a build the
+    bundle is accepted as is.
+    """
     import io
 
     try:
@@ -815,7 +847,14 @@ def parse_stage_events_parquet_bytes(
         payloads = table.column("payload_json").to_pylist()
         for etype, payload in zip(types, payloads, strict=True):
             if etype == "bundle":
-                return StageEventsBundle.model_validate_json(payload)
+                bundle = StageEventsBundle.model_validate_json(payload)
+                if (
+                    summit_names is not None
+                    and summit_names.build_id is not None
+                    and build_is_older(bundle.summit_names_build_id, summit_names.build_id)
+                ):
+                    return None
+                return bundle
     except Exception:
         return None
     return None
@@ -826,6 +865,7 @@ def read_stage_events_parquet(
     *,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
+    summit_names: SummitNames | None = None,
 ) -> StageEventsBundle | None:
     """Read and validate a `_events.parquet` sidecar file from disk."""
     if not events_path.is_file():
@@ -834,6 +874,7 @@ def read_stage_events_parquet(
         events_path.read_bytes(),
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
+        summit_names=summit_names,
     )
 
 

@@ -63,9 +63,10 @@ from trip_api.services import (
     build_stage_chart_cache_bytes,
     current_etl_version,
     stage_chart_cache_key,
-    stage_events_cache_key,
     stage_lod_cache_key,
+    store_stage_events,
 )
+from trip_api.summit_names import current_summit_names
 from trip_api.weather_provider import (
     VisualCrossingProvider,
     WeatherProvider,
@@ -220,18 +221,18 @@ def run_replay_silver(
                             content_type="application/gzip",
                         )
                         ev_path = Path(tmpdir) / f"{stage.id}_events.parquet"
+                        names = current_summit_names()
                         build_stage_events_parquet(
                             p_path,
                             ev_path,
                             stage_id=str(stage.id),
                             trim_start_s=stage.trim_start_s,
                             trim_end_s=stage.trim_end_s,
+                            summit_names=names,
                         )
                         if ev_path.exists():
-                            store.put_bytes(
-                                stage_events_cache_key(stage.project_id, stage.id),
-                                ev_path.read_bytes(),
-                                content_type="application/vnd.apache.parquet",
+                            store_stage_events(
+                                store, stage.project_id, stage.id, ev_path.read_bytes(), names
                             )
                     lod_gz = build_lod_cache_payload(
                         parsed.points,

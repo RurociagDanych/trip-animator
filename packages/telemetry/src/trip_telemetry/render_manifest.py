@@ -37,6 +37,12 @@ from trip_telemetry.stage_timeline import (
 from trip_telemetry.stage_timeline import (
     query_stage_telemetry_rows,
 )
+from trip_telemetry.summit_names import (
+    SummitNames,
+    SummitNamesMissing,
+    SummitNamesPin,
+    SummitNamesUnavailable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +138,7 @@ class ManifestClimb(BaseModel):
     id: str
     stage_id: str
     name: str
+    summit_name: str | None = None
     category: Literal["HC", "Cat 1", "Cat 2", "Cat 3", "Cat 4"]
     start_dist_m: float
     end_dist_m: float
@@ -243,8 +250,28 @@ def marked_trails_pin_from_spec_json(
         return None
 
 
+SUMMIT_NAMES_PIN_KEY = "summit_names_pin"
+
+
+def summit_names_pin_from_spec_json(spec_json: dict[str, object]) -> SummitNamesPin | None:
+    """Read the Summit Names pin the API stored next to the render spec, or None.
+
+    A malformed pin is dropped so that missing names never fail a render.
+    """
+    raw = spec_json.get(SUMMIT_NAMES_PIN_KEY)
+    if not isinstance(raw, dict):
+        return None
+    try:
+        return SummitNamesPin.model_validate(raw)
+    except ValidationError:
+        logger.warning("Ignoring malformed %s in render spec", SUMMIT_NAMES_PIN_KEY)
+        return None
+
+
 ACTIVITY_WEATHER_PIN_KEY = "activity_weather_pin"
-INTERNAL_SPEC_KEYS = frozenset({MARKED_TRAILS_PIN_KEY, ACTIVITY_WEATHER_PIN_KEY})
+INTERNAL_SPEC_KEYS = frozenset(
+    {MARKED_TRAILS_PIN_KEY, SUMMIT_NAMES_PIN_KEY, ACTIVITY_WEATHER_PIN_KEY}
+)
 WeatherStageState = Literal["ready", "needs_sync", "skipped"]
 WeatherSkipReason = Literal["no_data", "too_long", "unreadable"]
 
@@ -684,6 +711,7 @@ def build_render_manifest(
     embed_photo_data_uris: bool = True,
     load_assets: bool = True,
     out_photo_assets: dict[str, bytes] | None = None,
+    summit_names: SummitNamesSource | None = None,
 ) -> RenderManifest:
     if not stages:
         raise ValueError("Cannot build render manifest for a project with zero stages")
@@ -708,6 +736,7 @@ def build_render_manifest(
     manifest_stages: list[ManifestStage] = []
     stage_climbs_raw: list[tuple[str, float, float, list[dict[str, Any]]]] = []
     show_climb_callouts = bool(getattr(spec, "show_climb_callouts", True))
+    climb_names = _summit_names_for_render(spec_json, summit_names) if show_climb_callouts else None
 
     with tempfile.TemporaryDirectory(prefix="trip_manifest_") as tmpdir:
         tmp_root = Path(tmpdir)
@@ -753,6 +782,7 @@ def build_render_manifest(
                     stage_id=stage_id_str,
                     trim_start_s=stage.trim_start_s,
                     trim_end_s=stage.trim_end_s,
+                    summit_names=climb_names,
                 )
                 if climbs_for_stage:
                     stage_climbs_raw.append(
@@ -816,6 +846,7 @@ def build_render_manifest(
                         id=str(c["id"]),
                         stage_id=stage_id_str,
                         name=str(c["name"]),
+                        summit_name=c.get("summit_name"),
                         category=c["category"],
                         start_dist_m=float(c["start_dist_m"]),
                         end_dist_m=float(c["end_dist_m"]),
@@ -905,6 +936,7 @@ def build_render_bundle(
     photos: list[PhotoRecord] | None = None,
     max_points_per_stage: int = 12_000,
     max_total_manifest_points: int = 36_000,
+    summit_names: SummitNamesSource | None = None,
 ) -> RenderBundle:
     photo_assets: dict[str, bytes] = {}
     manifest = build_render_manifest(
@@ -920,8 +952,55 @@ def build_render_bundle(
         embed_photo_data_uris=False,
         load_assets=True,
         out_photo_assets=photo_assets,
+        summit_names=summit_names,
     )
     return RenderBundle(manifest=manifest, photo_assets=photo_assets)
+
+
+class SummitNamesSource(Protocol):
+    """Where a render gets Summit Names: one pinned build, or the current one as a fallback.
+
+    `warm` waits for the current build, which a render worker can afford.
+    """
+
+    def warm(self) -> SummitNames: ...
+
+    def pinned(self, build_id: str, *, sha256: str, size_bytes: int) -> SummitNames: ...
+
+
+def _summit_names_for_render(
+    spec_json: dict[str, object], source: SummitNamesSource | None
+) -> SummitNames | None:
+    """Summit Names of the build pinned in the render job, or None when there is no pin.
+
+    The worker never reads the pointer: the pin is what the editor was served at enqueue time.
+    When the pinned file is gone from the store the current build is used instead. When it
+    cannot be loaded for now, or the current build is still pending after that fallback,
+    `SummitNamesUnavailable` is raised so the job is retried and no film without names is
+    stored under the hash of the pin.
+    """
+    pin = summit_names_pin_from_spec_json(spec_json)
+    if source is None or pin is None:
+        return None
+    try:
+        return source.pinned(pin.build_id, sha256=pin.sha256, size_bytes=pin.size_bytes)
+    except SummitNamesMissing:
+        logger.warning(
+            "Pinned Summit Names build %s is gone, using the current build", pin.build_id
+        )
+    except SummitNamesUnavailable:
+        raise
+    except Exception:
+        logger.warning("Summit Names unavailable for render manifest", exc_info=True)
+        return None
+    try:
+        current = source.warm()
+    except Exception:
+        logger.warning("Summit Names unavailable for render manifest", exc_info=True)
+        return None
+    if current.pending:
+        raise SummitNamesUnavailable(pin.build_id)
+    return current
 
 
 def _detect_stage_climbs_safe(
@@ -930,6 +1009,7 @@ def _detect_stage_climbs_safe(
     stage_id: str,
     trim_start_s: float | None,
     trim_end_s: float | None,
+    summit_names: SummitNames | None = None,
 ) -> list[dict[str, Any]]:
     try:
         highlights = extract_stage_highlights(
@@ -937,6 +1017,7 @@ def _detect_stage_climbs_safe(
             stage_id=stage_id,
             trim_start_s=trim_start_s,
             trim_end_s=trim_end_s,
+            summit_names=summit_names,
         )
     except Exception:
         logger.debug("Climb extraction skipped for stage %s", stage_id, exc_info=True)

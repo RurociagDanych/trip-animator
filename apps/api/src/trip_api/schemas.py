@@ -588,6 +588,7 @@ class ClimbHighlightOut(BaseModel):
     id: str
     stage_id: uuid.UUID
     name: str
+    summit_name: str | None = None
     category: ClimbCategory
     start_dist_m: float
     end_dist_m: float

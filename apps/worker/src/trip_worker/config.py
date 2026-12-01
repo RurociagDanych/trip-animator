@@ -26,6 +26,7 @@ class WorkerSettings(BaseSettings):
         "postgresql+psycopg://trip_app:dev-postgres-password-change-me@localhost:5432/trip_animator"
     )
     render_base_url: str = "http://localhost:5173"
+    marked_trails_base_url: str = ""
     map_tile_allowlist_raw: str = Field(
         default="https://tiles.openfreemap.org",
         alias="MAP_TILE_ALLOWLIST",

@@ -859,6 +859,7 @@ class ClimbHighlight(BaseModel):
     id: str
     stage_id: str
     name: str
+    summit_name: str | None = None
     category: ClimbCategory
     start_dist_m: float
     end_dist_m: float
@@ -933,6 +934,7 @@ class StageEventsBundle(BaseModel):
     stage_id: str
     trim_start_s: float | None = None
     trim_end_s: float | None = None
+    summit_names_build_id: str | None = None
     climbs: list[ClimbHighlight] = Field(default_factory=list)
     splits: list[MetricSplit] = Field(default_factory=list)
     dwell_stops: list[DwellStop] = Field(default_factory=list)

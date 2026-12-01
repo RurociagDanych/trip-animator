@@ -19,7 +19,13 @@ from typing import Any, Protocol
 import psycopg
 from pydantic import ValidationError
 from trip_object_store import ObjectStore, build_object_store
-from trip_telemetry import DEFAULT_ACTIVITY_TYPE, RenderSpecV2, normalize_activity_type
+from trip_telemetry import (
+    DEFAULT_ACTIVITY_TYPE,
+    RenderSpecV2,
+    SummitNamesUnavailable,
+    normalize_activity_type,
+    summit_names_loader,
+)
 from trip_telemetry.operational_events import record_render_outcome, start_service_heartbeat
 
 from trip_worker.config import WorkerSettings
@@ -515,6 +521,8 @@ def _parse_spec_json(value: Any) -> dict[str, object]:
 def _sanitize_error_message(exc: BaseException) -> str:
     if isinstance(exc, ValidationError):
         return "Invalid render specification"
+    if isinstance(exc, SummitNamesUnavailable):
+        return SummitNamesUnavailable.MESSAGE
     if isinstance(exc, ValueError):
         detail = str(exc).lower()
         if "zero stages" in detail:
@@ -1398,6 +1406,11 @@ def _load_manifest_and_photo_assets(
         embed_photo_data_uris=False,
         load_assets=load_assets,
         out_photo_assets=photo_assets if load_assets else None,
+        summit_names=summit_names_loader(
+            settings.marked_trails_base_url,
+            render_origin=settings.render_base_url,
+            service="worker",
+        ),
     )
     return (False, manifest, photo_assets)
 

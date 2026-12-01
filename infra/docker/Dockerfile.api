@@ -42,11 +42,11 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 RUN groupadd --system --gid 10001 appgroup \
     && useradd --system --uid 10001 --gid appgroup --create-home --home-dir /home/appuser --shell /usr/sbin/nologin appuser \
-    && mkdir -p /home/appuser/.duckdb /data/objects /app/data/ref \
+    && mkdir -p /home/appuser/.duckdb /data/objects /data/summit-names /app/data/ref \
     && /app/.venv/bin/python -c "from pathlib import Path; from trip_telemetry.ref_data import resolve_ref_data_dir; resolve_ref_data_dir(Path('/app/data/ref'), ensure_exists=True)" \
     && HOME=/home/appuser /app/.venv/bin/python -c "import duckdb; con = duckdb.connect(); con.execute('INSTALL spatial'); con.execute('INSTALL parquet')" || true \
     && chmod -R a+rX /app/data/ref \
-    && chown -R 10001:10001 /home/appuser /data/objects
+    && chown -R 10001:10001 /home/appuser /data/objects /data/summit-names
 
 ENV HOME=/home/appuser \
     FORWARDED_ALLOW_IPS="127.0.0.1,::1" \
