@@ -11,6 +11,7 @@ import {
 import {
   frameOf,
   insideFrame,
+  overlappingPairs,
   solveScenario,
   type OverlayScenario,
 } from "./overlay-layout-scenarios";
@@ -141,5 +142,24 @@ describe("overlay scale in the layout solver", () => {
       ),
       { numRuns: 600 },
     );
+  });
+});
+
+
+describe("elevation chart and photo card", () => {
+  it("keeps a scaled-up elevation chart off the photo card", () => {
+    const layout = solveScenario({
+      width: 720,
+      height: 720,
+      firstPanel: "top",
+      secondPanel: "left",
+      elevation: true,
+      chapterCard: false,
+      watermark: false,
+      photo: true,
+      elevationScale: 2,
+    });
+    expect(layout.photoCard).not.toBeNull();
+    expect(overlappingPairs(layout)).toEqual([]);
   });
 });

@@ -919,62 +919,92 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   const watermarkRect = placeWatermark(defaultWatermarkRect, placedHudRects);
   const overlayCorner = watermarkRect;
 
-  let resolvedElevation: StageLayoutSolution["elevation"] = null;
-  if (elevSize) {
-    const hitsAnyHud = (rect: Rect, gap = 12): boolean =>
-      placedHudRects.some((hudRect) => rectsIntersect(rect, hudRect, gap));
-    const lowestBlockingY = (rect: Rect): number =>
-      Math.min(
-        ...placedHudRects.filter((hudRect) => rectsIntersect(rect, hudRect, 12)).map((r) => r.y),
-      );
-    const placeElevation = (size: { width: number; height: number }) => {
-      let elevRect: Rect = {
-        x: EDGE_MARGIN,
-        y: safeH - EDGE_MARGIN - size.height,
-        width: size.width,
-        height: size.height,
-      };
-      let anchorLeft = true;
+  type ElevationFit = { placement: { rect: Rect; anchorLeft: boolean }; scale: number; clear: boolean };
+  const hitsAnyHud = (rect: Rect, gap = 12): boolean =>
+    placedHudRects.some((hudRect) => rectsIntersect(rect, hudRect, gap));
+  const lowestBlockingY = (rect: Rect): number =>
+    Math.min(
+      ...placedHudRects.filter((hudRect) => rectsIntersect(rect, hudRect, 12)).map((r) => r.y),
+    );
+  const placeElevation = (size: { width: number; height: number }) => {
+    let elevRect: Rect = {
+      x: EDGE_MARGIN,
+      y: safeH - EDGE_MARGIN - size.height,
+      width: size.width,
+      height: size.height,
+    };
+    let anchorLeft = true;
 
-      if (hitsAnyHud(elevRect)) {
-        const liftedY = lowestBlockingY(elevRect) - 12 - size.height;
-        const liftedCandidate: Rect = {
-          ...elevRect,
-          y: liftedY,
+    if (hitsAnyHud(elevRect)) {
+      const liftedY = lowestBlockingY(elevRect) - 12 - size.height;
+      const liftedCandidate: Rect = {
+        ...elevRect,
+        y: liftedY,
+      };
+      if (liftedY >= EDGE_MARGIN && !hitsAnyHud(liftedCandidate)) {
+        elevRect = liftedCandidate;
+      } else {
+        // Flip to right side above watermark if left/bottom-left is blocked by HUD
+        anchorLeft = false;
+        const wmTop = overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN;
+        elevRect = {
+          x: safeW - EDGE_MARGIN - size.width,
+          y: Math.max(EDGE_MARGIN, wmTop - size.height),
+          width: size.width,
+          height: size.height,
         };
-        if (liftedY >= EDGE_MARGIN && !hitsAnyHud(liftedCandidate)) {
-          elevRect = liftedCandidate;
-        } else {
-          // Flip to right side above watermark if left/bottom-left is blocked by HUD
-          anchorLeft = false;
-          const wmTop = overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN;
+        if (hitsAnyHud(elevRect)) {
           elevRect = {
-            x: safeW - EDGE_MARGIN - size.width,
-            y: Math.max(EDGE_MARGIN, wmTop - size.height),
-            width: size.width,
-            height: size.height,
+            ...elevRect,
+            y: Math.max(EDGE_MARGIN, lowestBlockingY(elevRect) - 12 - size.height),
           };
-          if (hitsAnyHud(elevRect)) {
-            elevRect = {
-              ...elevRect,
-              y: Math.max(EDGE_MARGIN, lowestBlockingY(elevRect) - 12 - size.height),
-            };
-          }
         }
       }
-
-      return { rect: clampRectToViewport(elevRect, safeW, safeH, EDGE_MARGIN), anchorLeft };
-    };
-    const elevationCollides = (rect: Rect): boolean =>
-      hitsAnyHud(rect, 0) || (overlayCorner !== null && rectsIntersect(rect, overlayCorner));
-
-    let elevScale = elevNominalScale;
-    let placement = placeElevation(elevSize);
-    while (elevationCollides(placement.rect) && elevScale > MIN_FITTED_OVERLAY_SCALE) {
-      elevScale = Math.max(MIN_FITTED_OVERLAY_SCALE, roundScale(elevScale * 0.9));
-      placement = placeElevation(scaleOverlaySize(elevBase, elevScale));
     }
-    resolvedElevation = { ...placement, scale: elevScale };
+
+    return { rect: clampRectToViewport(elevRect, safeW, safeH, EDGE_MARGIN), anchorLeft };
+  };
+  const elevationCollides = (rect: Rect): boolean =>
+    hitsAnyHud(rect, 0) || (overlayCorner !== null && rectsIntersect(rect, overlayCorner));
+  /**
+   * Largest chart that clears panels, the watermark and `extraObstacles`.
+   * With `inPlaceOf`, fitting starts at that earlier placement's scale and first tries the chart
+   * shrunk inside it (same bottom corner): that area is already clear of everything placed around it.
+   */
+  const fitElevation = (
+    extraObstacles: readonly Rect[],
+    inPlaceOf?: { rect: Rect; anchorLeft: boolean; scale: number },
+  ): ElevationFit => {
+    const collides = (rect: Rect): boolean =>
+      elevationCollides(rect) || extraObstacles.some((obstacle) => rectsIntersect(rect, obstacle));
+    const placeAt = (scale: number) => {
+      const size = scaleOverlaySize(elevBase, scale);
+      const standard = placeElevation(size);
+      if (!inPlaceOf) return standard;
+      const inPlace = {
+        rect: {
+          x: inPlaceOf.anchorLeft ? inPlaceOf.rect.x : inPlaceOf.rect.x + inPlaceOf.rect.width - size.width,
+          y: inPlaceOf.rect.y + inPlaceOf.rect.height - size.height,
+          width: size.width,
+          height: size.height,
+        },
+        anchorLeft: inPlaceOf.anchorLeft,
+      };
+      return collides(inPlace.rect) ? standard : inPlace;
+    };
+    let elevScale = inPlaceOf?.scale ?? elevNominalScale;
+    let placement = placeAt(elevScale);
+    while (collides(placement.rect) && elevScale > MIN_FITTED_OVERLAY_SCALE) {
+      elevScale = Math.max(MIN_FITTED_OVERLAY_SCALE, roundScale(elevScale * 0.9));
+      placement = placeAt(elevScale);
+    }
+    return { placement, scale: elevScale, clear: !collides(placement.rect) };
+  };
+
+  let resolvedElevation: StageLayoutSolution["elevation"] = null;
+  if (elevSize) {
+    const fit = fitElevation([]);
+    resolvedElevation = { ...fit.placement, scale: fit.scale };
   }
 
   const legendSize = estimateColorLegendSize(spec.color_by, evaluated.colorLegendStops, safeW);
@@ -1200,6 +1230,14 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     }
 
     resolvedPhotoCard = { ...best.candidate, style: photoStyle };
+  }
+
+  if (resolvedElevation && resolvedPhotoCard && rectsIntersect(resolvedElevation.rect, resolvedPhotoCard.rect)) {
+    const fit = fitElevation(
+      resolvedColorLegend ? [resolvedPhotoCard.rect, resolvedColorLegend.rect] : [resolvedPhotoCard.rect],
+      resolvedElevation,
+    );
+    resolvedElevation = fit.clear ? { ...fit.placement, scale: fit.scale } : null;
   }
 
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
