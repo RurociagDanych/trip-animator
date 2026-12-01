@@ -27,6 +27,11 @@ import {
   type TimelineStage,
 } from "../lib/geo/timeline";
 
+function holdElevationChart(spec: RenderSpecV2, enabled: boolean): void {
+  const holder = spec.statistics_panels.find((panel) => panel.position === "top" || panel.position === "bottom");
+  if (holder) holder.elevation_chart = enabled;
+}
+
 function makePoint(lon: number, lat: number, cumDistM: number, elapsedS: number): TimelinePoint {
   return {
     lat,
@@ -82,7 +87,7 @@ describe("Geo layout & collision solver (layout.ts)", () => {
         (viewportW, viewportH, position, scale, elevOverlay) => {
           const spec = createDefaultRenderSpecV2();
           spec.camera_mode = "fit-track";
-          spec.elevation_chart_overlay = elevOverlay;
+          holdElevationChart(spec, elevOverlay);
           spec.statistics_panels[0]!.position = position;
           spec.statistics_panels[0]!.scale = scale;
 
@@ -114,7 +119,7 @@ describe("Geo layout & collision solver (layout.ts)", () => {
     );
   });
 
-  it("avoids self-overlap between HUD, elevation overlay, photo card, and watermark across 1920x1080 and 1080x1920", () => {
+  it("avoids self-overlap between HUD, elevation chart, photo card, and watermark across 1920x1080 and 1080x1920", () => {
     const stage = makeLinearStage([
       makePoint(0.4512, 0.2173, 0, 0),
       makePoint(0.7113, 0.3552, 15_000, 1500),
@@ -129,7 +134,7 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       for (const pos of positions) {
         const spec = createDefaultRenderSpecV2();
         spec.camera_mode = "fit-track";
-        spec.elevation_chart_overlay = true;
+        holdElevationChart(spec, true);
         spec.statistics_panels[0]!.enabled = true;
         spec.statistics_panels[0]!.position = pos;
 
@@ -146,7 +151,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
 
         const boxes = [
           layout.huds[0]?.rect,
-          layout.elevation?.rect,
           layout.photoCard?.rect,
           layout.watermarkRect,
         ].filter((b): b is NonNullable<typeof b> => Boolean(b));
@@ -271,7 +275,7 @@ describe("Geo layout & collision solver (layout.ts)", () => {
       for (const photoStyle of ["polaroid", "cinematic"] as const) {
         const spec = createDefaultRenderSpecV2();
         spec.camera_mode = "fit-track";
-        spec.elevation_chart_overlay = true;
+        holdElevationChart(spec, true);
         spec.photo_card_style = photoStyle;
         spec.show_chapter_cards = true;
         spec.show_finale_poster = true;
@@ -300,7 +304,6 @@ describe("Geo layout & collision solver (layout.ts)", () => {
 
         const boxes = [
           layout.huds[0]?.rect,
-          layout.elevation?.rect,
           layout.photoCard?.rect,
           layout.chapterCard?.rect,
           layout.finalePoster?.rect,
@@ -424,14 +427,13 @@ describe("Layout solver with two statistics panels", () => {
     expect(rectsIntersect(first!.rect, second!.rect)).toBe(false);
   });
 
-  it("keeps the elevation overlay and photo card clear of both panels", () => {
+  it("keeps the elevation chart and photo card clear of both panels", () => {
     const spec = twoPanelSpec("top", "bottom");
-    spec.elevation_chart_overlay = true;
+    holdElevationChart(spec, true);
     const layout = solve(spec, { hasActivePhoto: true });
     const rects = [
       layout.huds[0]!.rect,
       layout.huds[1]!.rect,
-      layout.elevation!.rect,
       layout.photoCard!.rect,
     ];
     for (let i = 0; i < rects.length; i++) {
@@ -457,7 +459,7 @@ describe("Layout solver with two statistics panels", () => {
     expect(afterDisable.huds[1]!.rect.width).toBe(withChip.width);
   });
 
-  it("never overlaps panels and the elevation overlay across viewports and positions", () => {
+  it("never overlaps panels and the elevation chart across viewports and positions", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 900, max: 1920 }),
@@ -472,9 +474,9 @@ describe("Layout solver with two statistics panels", () => {
         fc.boolean(),
         (viewportW, viewportH, [first, second], elevOverlay) => {
           const spec = twoPanelSpec(first, second);
-          spec.elevation_chart_overlay = elevOverlay;
+          holdElevationChart(spec, elevOverlay);
           const layout = solve(spec, { viewportW, viewportH });
-          const rects = [layout.huds[0]?.rect, layout.huds[1]?.rect, layout.elevation?.rect].filter(
+          const rects = [layout.huds[0]?.rect, layout.huds[1]?.rect].filter(
             (rect): rect is NonNullable<typeof rect> => Boolean(rect),
           );
           for (let i = 0; i < rects.length; i++) {
@@ -517,7 +519,7 @@ describe("Layout solver with two statistics panels", () => {
           const spec = twoPanelSpec(first, second);
           spec.camera_mode = cameraMode;
           spec.photo_card_style = cardStyle;
-          spec.elevation_chart_overlay = elev;
+          holdElevationChart(spec, elev);
           spec.color_by = "grade";
           const evaluated = evaluateTimeline([stage], spec, progress);
           const layout = solveStageLayout({
@@ -535,7 +537,6 @@ describe("Layout solver with two statistics panels", () => {
                 : undefined,
           });
           const panelRects = layout.huds.map((hud) => hud!.rect);
-          const elevationRect = layout.elevation?.rect;
           for (const card of [
             layout.photoCard!.rect,
             layout.chapterCard!.rect,
@@ -544,7 +545,6 @@ describe("Layout solver with two statistics panels", () => {
             for (const panelRect of panelRects) {
               expect(rectsIntersect(card, panelRect)).toBe(false);
             }
-            if (elevationRect) expect(rectsIntersect(card, elevationRect)).toBe(false);
           }
         },
       ),
@@ -564,7 +564,7 @@ describe("Climb callout width and placement with summit names", () => {
     spec.camera_mode = "fit-track";
     spec.resolution = preset;
     spec.color_by = "grade";
-    spec.elevation_chart_overlay = true;
+    holdElevationChart(spec, true);
     spec.show_chapter_cards = true;
     spec.show_finale_poster = true;
     spec.show_climb_callouts = true;
@@ -729,7 +729,6 @@ describe("Climb callout width and placement with summit names", () => {
             });
             const others = [
               ...layout.huds.map((hud) => hud?.rect),
-              layout.elevation?.rect,
               layout.colorLegend?.rect,
               layout.photoCard?.rect,
               layout.chapterCard?.rect,
@@ -836,14 +835,14 @@ describe("Climb callout width and placement with summit names", () => {
       "1080x1920": [["a", 256, 532, 136, 32], ["b", 299, 590, 136, 32], ["c", 688, 1108, 136, 32]],
       "720x1280": [["a", 148, 340, 136, 32], ["b", 177, 378, 136, 32], ["c", 436, 782, 136, 32]],
       "720x900": [["a", 148, 226, 136, 32], ["b", 259, 281, 136, 32]],
-      "720x720": [],
+      "720x720": [["a", 148, 172, 136, 32]],
     };
     for (const preset of RESOLUTION_PRESETS) {
       const { width: w, height: h } = parseResolutionPreset(preset);
       const spec = createDefaultRenderSpecV2();
       spec.camera_mode = "fit-track";
       spec.resolution = preset;
-      spec.elevation_chart_overlay = true;
+      holdElevationChart(spec, true);
       spec.show_chapter_cards = true;
       spec.show_finale_poster = true;
       spec.show_climb_callouts = true;

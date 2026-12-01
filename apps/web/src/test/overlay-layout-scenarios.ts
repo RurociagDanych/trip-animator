@@ -2,6 +2,7 @@ import {
   type RESOLUTION_PRESETS,
   createDefaultRenderSpecV2,
   createDefaultStatisticsPanelConfig,
+  type ElevationChartSide,
   type PanelPosition,
   type StatisticMetric,
 } from "../lib/api/types";
@@ -16,14 +17,14 @@ import {
 } from "../lib/geo/layout";
 import { evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
 
-const FIRST_PANEL_METRICS: StatisticMetric[] = [
+export const FIRST_PANEL_METRICS: StatisticMetric[] = [
   "trip-day",
   "distance-travelled",
   "speed",
   "elevation",
   "elapsed-time",
 ];
-const SECOND_PANEL_METRICS: StatisticMetric[] = ["grade", "hr", "distance-remaining"];
+export const SECOND_PANEL_METRICS: StatisticMetric[] = ["grade", "hr", "distance-remaining"];
 
 function point(lon: number, lat: number, distM: number, elapsedS: number): TimelinePoint {
   return {
@@ -58,15 +59,21 @@ export const SCENARIO_STAGE: TimelineStage = {
   points: [point(0.45, 0.21, 0, 0), point(0.71, 0.35, 15_000, 1500)],
 };
 
+export interface ScenarioChart {
+  panel: "first" | "second";
+  side: ElevationChartSide;
+  scale: number;
+}
+
 export interface OverlayScenario {
   width: number;
   height: number;
   firstPanel: PanelPosition;
   secondPanel: PanelPosition | null;
-  elevation: boolean;
+  /** Panel that holds the Elevation Chart; absent or null leaves the chart off. */
+  chart?: ScenarioChart | null;
   chapterCard: boolean;
   watermark: boolean;
-  elevationScale?: number;
   chapterCardScale?: number;
   photo?: boolean;
   finale?: boolean;
@@ -84,7 +91,7 @@ export function scenarioKey(s: OverlayScenario): string {
     `${s.width}x${s.height}`,
     s.firstPanel,
     s.secondPanel ?? "none",
-    s.elevation ? "elev" : "-",
+    "-",
     s.chapterCard ? "chapter" : "-",
     s.watermark ? "wm" : "-",
   ].join("|");
@@ -93,11 +100,9 @@ export function scenarioKey(s: OverlayScenario): string {
 export function solveScenario(s: OverlayScenario): StageLayoutSolution {
   const spec = createDefaultRenderSpecV2();
   spec.camera_mode = s.followCamera ? "follow-marker" : "fit-track";
-  spec.elevation_chart_overlay = s.elevation;
   spec.show_finale_poster = s.finale ?? false;
   if (s.colorLegend) spec.color_by = "speed";
   spec.show_chapter_cards = s.chapterCard;
-  if (s.elevationScale !== undefined) spec.elevation_chart_scale = s.elevationScale;
   if (s.chapterCardScale !== undefined) spec.chapter_card_scale = s.chapterCardScale;
   const first = createDefaultStatisticsPanelConfig();
   first.position = s.firstPanel;
@@ -108,6 +113,13 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
     second.position = s.secondPanel;
     second.metrics = SECOND_PANEL_METRICS;
     spec.statistics_panels.push(second);
+  }
+  if (s.chart) {
+    const holder = spec.statistics_panels[s.chart.panel === "first" ? 0 : 1];
+    if (!holder) throw new Error(`scenario has no ${s.chart.panel} panel`);
+    holder.elevation_chart = true;
+    holder.elevation_chart_side = s.chart.side;
+    holder.elevation_chart_scale = s.chart.scale;
   }
   const evaluated = evaluateTimeline([SCENARIO_STAGE], spec, 0.5);
   return solveStageLayout({
@@ -132,7 +144,6 @@ export function solvedRects(layout: StageLayoutSolution): Record<string, Rect | 
   return {
     hud0: layout.huds[0]?.rect ?? null,
     hud1: layout.huds[1]?.rect ?? null,
-    elevation: layout.elevation?.rect ?? null,
     chapterCard: layout.chapterCard?.rect ?? null,
     watermark: layout.watermarkRect,
   };
@@ -148,11 +159,9 @@ export function landscapeScenarios(): OverlayScenario[] {
   ] as const) {
     for (const firstPanel of POSITIONS) {
       for (const secondPanel of [null, ...POSITIONS]) {
-        for (const elevation of [false, true]) {
-          for (const chapterCard of [false, true]) {
-            for (const watermark of [false, true]) {
-              out.push({ width, height, firstPanel, secondPanel, elevation, chapterCard, watermark });
-            }
+        for (const chapterCard of [false, true]) {
+          for (const watermark of [false, true]) {
+            out.push({ width, height, firstPanel, secondPanel, chapterCard, watermark });
           }
         }
       }
@@ -179,7 +188,6 @@ export function drawnRects(layout: StageLayoutSolution): [string, Rect][] {
   const add = (name: string, rect: Rect | null | undefined) => {
     if (rect) rects.push([name, rect]);
   };
-  add("elevation", layout.elevation?.rect);
   add("chapterCard", layout.chapterCard?.rect);
   add("photoCard", layout.photoCard?.rect);
   add("colorLegend", layout.colorLegend?.rect);
@@ -206,7 +214,7 @@ export function scenarioLabel(s: OverlayScenario): string {
     `${s.width}x${s.height}`,
     s.firstPanel,
     s.secondPanel ?? "-",
-    `elev ${s.elevationScale}`,
+    s.chart ? `chart ${s.chart.panel} ${s.chart.side} ${s.chart.scale}` : "no chart",
     `chapter ${s.chapterCardScale}`,
     s.watermark ? "wm" : "-",
     s.photo ? "photo" : "-",

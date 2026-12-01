@@ -315,7 +315,12 @@ export interface StatisticsPanelConfig {
   background_opacity: number;
   metrics: StatisticMetric[];
   collision_avoidance: boolean;
+  elevation_chart: boolean;
+  elevation_chart_side: ElevationChartSide;
+  elevation_chart_scale: number;
 }
+
+export type ElevationChartSide = "left" | "right";
 
 export interface CameraKeyframe {
   progress: number;
@@ -357,8 +362,6 @@ export interface RenderSpecV2 {
   intro_hold_seconds: number;
   outro_hold_seconds: number;
   show_overnight_stops: boolean;
-  elevation_chart_overlay: boolean;
-  elevation_chart_scale: number;
   chapter_card_scale: number;
   show_photos: boolean;
   photo_display_seconds: number;
@@ -1112,6 +1115,9 @@ export function createDefaultStatisticsPanelConfig(): StatisticsPanelConfig {
     background_opacity: 0.75,
     metrics: ["trip-day", "distance-travelled", "speed", "elevation", "elapsed-time"],
     collision_avoidance: true,
+    elevation_chart: false,
+    elevation_chart_side: "right",
+    elevation_chart_scale: 1.0,
   };
 }
 
@@ -1141,8 +1147,6 @@ export function createDefaultRenderSpecV2(): RenderSpecV2 {
     intro_hold_seconds: 1.0,
     outro_hold_seconds: 1.5,
     show_overnight_stops: true,
-    elevation_chart_overlay: false,
-    elevation_chart_scale: 1.0,
     chapter_card_scale: 1.0,
     show_photos: true,
     photo_display_seconds: 3.0,
@@ -1315,7 +1319,13 @@ export const MAX_STATISTICS_PANELS = 2;
 
 type LegacyRenderSpecInput = Partial<RenderSpecV2> & {
   statistics_panel?: Partial<StatisticsPanelConfig> | null;
+  elevation_chart_overlay?: boolean;
+  elevation_chart_scale?: number;
 };
+
+export function panelCanHoldElevationChart(position: PanelPosition): boolean {
+  return position === "top" || position === "bottom";
+}
 
 function normalizeStatisticsPanel(rawPanel: unknown): StatisticsPanelConfig {
   const defaults = createDefaultStatisticsPanelConfig();
@@ -1332,7 +1342,54 @@ function normalizeStatisticsPanel(rawPanel: unknown): StatisticsPanelConfig {
         ? panel.collision_avoidance
         : defaults.collision_avoidance,
     metrics: metrics.length > 0 ? metrics : [...defaults.metrics],
+    elevation_chart:
+      typeof panel.elevation_chart === "boolean" ? panel.elevation_chart : defaults.elevation_chart,
+    elevation_chart_side: panel.elevation_chart_side === "left" ? "left" : "right",
+    elevation_chart_scale: clampFinite(
+      panel.elevation_chart_scale,
+      OVERLAY_SCALE_MIN,
+      OVERLAY_SCALE_MAX,
+      defaults.elevation_chart_scale,
+    ),
   };
+}
+
+function isDrawnPanel(panel: StatisticsPanelConfig): boolean {
+  return panel.enabled && panel.metrics.length > 0;
+}
+
+/** Keeps the chart in the first top or bottom panel that holds it and clears every other panel. */
+function keepOneElevationChart(panels: StatisticsPanelConfig[]): void {
+  let holder: StatisticsPanelConfig | null = null;
+  for (const panel of panels) {
+    if (!panel.elevation_chart) continue;
+    if (holder === null && panelCanHoldElevationChart(panel.position)) {
+      holder = panel;
+    } else {
+      panel.elevation_chart = false;
+    }
+  }
+}
+
+/**
+ * Moves the removed floating chart into a panel: the bottom panel, else the first top panel,
+ * preferring a drawn panel. It does nothing when a panel already holds the chart.
+ */
+function moveFloatingElevationChart(panels: StatisticsPanelConfig[], raw: LegacyRenderSpecInput): void {
+  if (raw.elevation_chart_overlay !== true || panels.some((panel) => panel.elevation_chart)) return;
+  const ordered = [
+    ...panels.filter((panel) => panel.position === "bottom"),
+    ...panels.filter((panel) => panel.position === "top"),
+  ];
+  const holder = ordered.find(isDrawnPanel) ?? ordered[0];
+  if (!holder) return;
+  holder.elevation_chart = true;
+  holder.elevation_chart_scale = clampFinite(
+    raw.elevation_chart_scale,
+    OVERLAY_SCALE_MIN,
+    OVERLAY_SCALE_MAX,
+    holder.elevation_chart_scale,
+  );
 }
 
 function normalizeStatisticsPanels(raw: LegacyRenderSpecInput): StatisticsPanelConfig[] {
@@ -1348,7 +1405,10 @@ function normalizeStatisticsPanels(raw: LegacyRenderSpecInput): StatisticsPanelC
     panels.push(panel);
     if (panels.length === MAX_STATISTICS_PANELS) break;
   }
-  return panels.length > 0 ? panels : [createDefaultStatisticsPanelConfig()];
+  if (panels.length === 0) panels.push(createDefaultStatisticsPanelConfig());
+  keepOneElevationChart(panels);
+  moveFloatingElevationChart(panels, raw);
+  return panels;
 }
 
 export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): RenderSpecV2 {
@@ -1437,6 +1497,8 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
     : [];
   const rest = { ...raw };
   delete rest.statistics_panel;
+  delete rest.elevation_chart_overlay;
+  delete rest.elevation_chart_scale;
   return {
     ...defaults,
     ...rest,
@@ -1465,12 +1527,6 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
         : defaults.elevation_curtain,
     camera_keyframes: cameraKeyframes,
     director_preset: directorPreset,
-    elevation_chart_scale: clampFinite(
-      raw.elevation_chart_scale,
-      OVERLAY_SCALE_MIN,
-      OVERLAY_SCALE_MAX,
-      defaults.elevation_chart_scale,
-    ),
     chapter_card_scale: clampFinite(
       raw.chapter_card_scale,
       OVERLAY_SCALE_MIN,

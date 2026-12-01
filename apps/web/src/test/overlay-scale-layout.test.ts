@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   estimateChapterCardSize,
-  estimateElevationOverlaySize,
   estimateFinalePosterSize,
   hudFrameScaleFactor,
   MIN_CHAPTER_CARD_SCALE,
@@ -13,47 +12,31 @@ import {
 } from "./overlay-layout-scenarios";
 
 describe("overlay scale in the layout solver", () => {
-  it("draws the elevation chart at scale times the frame factor", () => {
+  it("sizes the panel rect from the chart size, the panel scale and the frame factor", () => {
     const landscape = solveScenario({
       width: 1920,
       height: 1080,
       firstPanel: "top",
       secondPanel: null,
-      elevation: true,
+      chart: { panel: "first", side: "right", scale: 2 },
       chapterCard: false,
       watermark: false,
-      elevationScale: 2,
     });
-    expect(landscape.elevation?.rect).toMatchObject({ width: 472, height: 168 });
-    expect(landscape.elevation?.scale).toBe(2);
+    expect(landscape.huds[0]).toMatchObject({ scale: 1, rows: 1 });
+    expect(landscape.huds[0]?.rect.height).toBe(172);
 
     const portrait = solveScenario({
       width: 1080,
       height: 1920,
       firstPanel: "top",
       secondPanel: null,
-      elevation: true,
+      chart: { panel: "first", side: "right", scale: 1 },
       chapterCard: false,
       watermark: false,
     });
     expect(hudFrameScaleFactor(1080, 1920)).toBe(1.6);
-    expect(portrait.elevation?.rect).toMatchObject({ width: 378, height: 134 });
-    expect(portrait.elevation?.scale).toBeCloseTo(1.6, 5);
-  });
-
-  it("rounds the effective scale to two decimals instead of truncating it", () => {
-    const portrait = solveScenario({
-      width: 1080,
-      height: 1920,
-      firstPanel: "top",
-      secondPanel: null,
-      elevation: true,
-      chapterCard: false,
-      watermark: false,
-      elevationScale: 0.7,
-    });
-    expect(portrait.elevation?.scale).toBe(1.12);
-    expect(portrait.elevation?.rect.width).toBe(Math.round(236 * 1.12));
+    expect(portrait.huds[0]?.scale).toBeLessThanOrEqual(1.6);
+    expect(portrait.huds[0]?.rect.height).toBeGreaterThanOrEqual(Math.ceil((84 + 2) * portrait.huds[0]!.scale));
   });
 
   it("draws the chapter card at scale times the frame factor", () => {
@@ -63,7 +46,6 @@ describe("overlay scale in the layout solver", () => {
       height: 1080,
       firstPanel: "top",
       secondPanel: null,
-      elevation: false,
       chapterCard: true,
       watermark: false,
       chapterCardScale: 1.5,
@@ -75,21 +57,21 @@ describe("overlay scale in the layout solver", () => {
     expect(landscape.chapterCard?.scale).toBe(1.5);
   });
 
-  it("shrinks an overlay that cannot fit at the requested scale", () => {
+  it("shrinks a panel with the chart, chart included, when it cannot fit at the requested scale", () => {
     const layout = solveScenario({
       width: 720,
       height: 720,
       firstPanel: "bottom",
       secondPanel: "top",
-      elevation: true,
+      chart: { panel: "first", side: "right", scale: 2 },
       chapterCard: true,
       watermark: true,
-      elevationScale: 2,
       chapterCardScale: 2,
     });
-    expect(layout.elevation!.scale).toBeLessThan(2 * 1.6);
-    expect(layout.chapterCard!.scale).toBeLessThan(2 * 1.6);
-    expect(estimateElevationOverlaySize().width * layout.elevation!.scale).toBeLessThanOrEqual(720);
+    const panel = layout.huds[0]!;
+    expect(panel.scale).toBeLessThan(1.6);
+    expect(panel.rect.width).toBeLessThanOrEqual(720 - 24);
+    expect(overlappingPairs(layout)).toEqual([]);
   });
 });
 
@@ -100,13 +82,13 @@ describe("finale poster placement", () => {
       height: 900,
       firstPanel: "bottom",
       secondPanel: null,
-      elevation: true,
+      chart: { panel: "first", side: "right", scale: 1 },
       chapterCard: true,
       watermark: false,
       finale: true,
     });
     expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 900));
-    expect(layout.elevation).not.toBeNull();
+    expect(layout.huds[0]).not.toBeNull();
     expect(layout.chapterCard).not.toBeNull();
     expect(overlappingPairs(layout)).toEqual([]);
   });
@@ -117,7 +99,6 @@ describe("finale poster placement", () => {
       height: 720,
       firstPanel: "top",
       secondPanel: "bottom",
-      elevation: false,
       chapterCard: true,
       watermark: true,
       photo: true,
@@ -126,22 +107,6 @@ describe("finale poster placement", () => {
     expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 720));
     expect(layout.chapterCard).not.toBeNull();
     expect(overlappingPairs(layout)).toEqual([]);
-  });
-
-  it("hides the elevation chart while a finale poster has no free placement", () => {
-    const scenario: OverlayScenario = {
-      width: 720,
-      height: 720,
-      firstPanel: "left",
-      secondPanel: "right",
-      elevation: true,
-      chapterCard: false,
-      watermark: false,
-    };
-    expect(solveScenario(scenario).elevation).not.toBeNull();
-    const layout = solveScenario({ ...scenario, finale: true });
-    expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 720));
-    expect(layout.elevation).toBeNull();
   });
 });
 
@@ -155,11 +120,10 @@ describe("chapter card fitting", () => {
       height,
       firstPanel,
       secondPanel: null,
-      elevation: true,
+      chart: { panel: "first", side: "right", scale: elevationScale },
       chapterCard: true,
       watermark: false,
       photo: true,
-      elevationScale,
       chapterCardScale: 0.5,
     });
     if (layout.chapterCard) {
@@ -179,10 +143,9 @@ describe("chapter card fitting", () => {
         height,
         firstPanel: "top",
         secondPanel,
-        elevation: true,
+        chart: { panel: "first", side: "right", scale: elevationScale },
         chapterCard: true,
         watermark: false,
-        elevationScale,
         chapterCardScale,
         colorLegend,
       };
@@ -207,32 +170,30 @@ describe("elevation chart and photo card", () => {
         height: 720,
         firstPanel,
         secondPanel,
-        elevation: true,
+        chart: { panel: "first", side: "right", scale: elevationScale },
         chapterCard: false,
         watermark,
         photo: true,
         colorLegend: true,
-        elevationScale,
       });
       expect(layout.photoCard).not.toBeNull();
       expect(overlappingPairs(layout)).toEqual([]);
     },
   );
 
-  it("keeps a scaled-up elevation chart off the photo card", () => {
+  it("keeps the photo card off a panel with a scaled-up elevation chart", () => {
     const layout = solveScenario({
       width: 720,
       height: 720,
       firstPanel: "top",
       secondPanel: "left",
-      elevation: true,
+      chart: { panel: "first", side: "right", scale: 2 },
       chapterCard: false,
       watermark: false,
       photo: true,
-      elevationScale: 2,
     });
     expect(layout.photoCard).not.toBeNull();
-    expect(layout.elevation).not.toBeNull();
+    expect(layout.huds[0]).not.toBeNull();
     expect(overlappingPairs(layout)).toEqual([]);
   });
 });
