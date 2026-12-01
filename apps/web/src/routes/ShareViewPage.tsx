@@ -18,7 +18,9 @@ import {
 import { useEffect, useMemo, useState } from "react";
 import { TelemetryChart } from "../components/charts/TelemetryChart";
 import { ActivityIcon, getActivityIconMeta } from "../components/icons";
+import { MapCreditCaption } from "../components/stage/MapCreditCaption";
 import { TripStageCanvas } from "../components/stage/TripStageCanvas";
+import { buildMapAttributionCredits } from "../lib/geo/map-attribution";
 import { WeatherCredit } from "../components/weather/WeatherCredit";
 import { shareApi, systemApi } from "../lib/api/endpoints";
 import {
@@ -585,12 +587,15 @@ export function ShareViewPage() {
         <section className="flex min-h-0 flex-col bg-canvas lg:col-span-9">
           {activeTab === "video" && project.has_rendered_video ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-4 p-6">
-              <video
-                controls
-                playsInline
-                src={shareApi.videoUrl(slug)}
-                className="max-h-[72vh] w-full max-w-4xl rounded-lg border border-border bg-black shadow-2xl"
-              />
+              <div className="flex w-full max-w-4xl flex-col gap-1">
+                <video
+                  controls
+                  playsInline
+                  src={shareApi.videoUrl(slug)}
+                  className="max-h-[72vh] w-full rounded-lg border border-border bg-black shadow-2xl"
+                />
+                <MapCreditCaption credits={buildMapAttributionCredits(spec.map_style)} />
+              </div>
               <a
                 href={shareApi.videoUrl(slug)}
                 download={`${project.title.replace(/\s+/g, "-").toLowerCase()}.mp4`}

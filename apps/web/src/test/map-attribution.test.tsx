@@ -1,6 +1,6 @@
 import { QueryClient } from "@tanstack/react-query";
 import { createMemoryHistory } from "@tanstack/react-router";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { clearCsrfToken } from "../lib/api/client";
@@ -86,7 +86,7 @@ function editorFetchMock(preset: MapStylePreset) {
   });
 }
 
-function sharedFetchMock(preset: MapStylePreset) {
+function sharedFetchMock(preset: MapStylePreset, hasRenderedVideo = false) {
   const settings = { ...createDefaultRenderSpecV2(), map_style: preset };
   return vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
     const url = requestUrl(input);
@@ -123,7 +123,7 @@ function sharedFetchMock(preset: MapStylePreset) {
         stage_count: 1,
         total_distance_m: 1000,
         settings,
-        has_rendered_video: false,
+        has_rendered_video: hasRenderedVideo,
         stages: [
           {
             id: "s-1",
@@ -223,4 +223,38 @@ describe("map attribution is always visible on every surface", () => {
       await waitFor(() => expect(window.__TRIP_RENDERER__).toBeDefined());
     });
   }
+
+  it("shows the credit line under the embed frame", async () => {
+    window.history.replaceState({}, "", "/share/attribution-slug?embed=1");
+    try {
+      sharedFetchMock("liberty");
+      renderAt("/share/attribution-slug?embed=1");
+
+      const shell = await screen.findByTestId("share-embed-shell");
+      const frame = await within(shell).findByTestId("editor-map-frame");
+      const caption = within(shell).getByTestId("map-credit-caption");
+      expect(frame.contains(caption)).toBe(false);
+      expect(caption).toHaveTextContent(OSM_CREDIT);
+      expect(within(caption).getByRole("link", { name: "OpenStreetMap" })).toHaveAttribute(
+        "href",
+        "https://www.openstreetmap.org/copyright",
+      );
+    } finally {
+      window.history.replaceState({}, "", "/");
+    }
+  });
+
+  it("shows the credit line under the shared film", async () => {
+    sharedFetchMock("liberty", true);
+    renderAt("/share/attribution-slug");
+
+    fireEvent.click(await screen.findByRole("button", { name: /MP4 Film/i }));
+    const video = document.querySelector("video");
+    expect(video).not.toBeNull();
+    const caption = await screen.findByTestId("map-credit-caption");
+    expect(caption).toHaveTextContent(OSM_CREDIT);
+    expect(video!.contains(caption)).toBe(false);
+    expect(caption.compareDocumentPosition(video!) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(screen.getAllByTestId("map-credit-caption")).toHaveLength(1);
+  });
 });

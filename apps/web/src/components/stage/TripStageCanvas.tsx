@@ -107,6 +107,7 @@ import {
 import { ActivityIcon, ActivityMarkerBadge, ActivitySvgGroup } from "../icons";
 import { buildMapAttributionCredits } from "../../lib/geo/map-attribution";
 import { MapAttribution } from "./MapAttribution";
+import { MAP_CREDIT_STRIP_PX, MapCreditCaption } from "./MapCreditCaption";
 import { StatisticsHud } from "./StatisticsHud";
 
 const BUILDINGS_LAYER_ID = "trip-3d-buildings";
@@ -819,6 +820,7 @@ export function TripStageCanvas({
   weather = null,
 }: TripStageCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement | null>(null);
+  const shellRef = useRef<HTMLDivElement | null>(null);
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const overlayRef = useRef<MapboxOverlay | null>(null);
@@ -856,6 +858,7 @@ export function TripStageCanvas({
     [renderMode, exactSize, fallbackResolution],
   );
   const overlayScale = viewportSize.width / Math.max(1, frameSize.width);
+  const reserveCreditStrip = renderMode === "interactive";
 
   useLayoutEffect(() => {
     if (renderMode === "deterministic" && exactSize) {
@@ -868,12 +871,16 @@ export function TripStageCanvas({
     // Fit the preview box to the dock, so a resolution change re-measures even when
     // the dock itself does not resize.
     const measure = () => {
-      const parent = el.parentElement;
+      const parent = (reserveCreditStrip ? shellRef.current : el)?.parentElement ?? null;
       const parentStyle = parent ? window.getComputedStyle(parent) : null;
       const available = parent && parentStyle
         ? {
             width: parent.clientWidth - (Number.parseFloat(parentStyle.paddingLeft) || 0) - (Number.parseFloat(parentStyle.paddingRight) || 0),
-            height: parent.clientHeight - (Number.parseFloat(parentStyle.paddingTop) || 0) - (Number.parseFloat(parentStyle.paddingBottom) || 0),
+            height:
+              parent.clientHeight -
+              (Number.parseFloat(parentStyle.paddingTop) || 0) -
+              (Number.parseFloat(parentStyle.paddingBottom) || 0) -
+              (reserveCreditStrip ? MAP_CREDIT_STRIP_PX : 0),
           }
         : null;
       const fit = available ? fitResolutionPreset(spec.resolution, available) : null;
@@ -899,12 +906,13 @@ export function TripStageCanvas({
     };
     const observer = new ResizeObserver(measure);
     observer.observe(el);
-    if (el.parentElement) {
-      observer.observe(el.parentElement);
+    const dock = (reserveCreditStrip ? shellRef.current : el)?.parentElement;
+    if (dock) {
+      observer.observe(dock);
     }
     measure();
     return () => observer.disconnect();
-  }, [renderMode, exactSize, spec.resolution]);
+  }, [renderMode, exactSize, spec.resolution, reserveCreditStrip]);
 
   const isCinematicStop = spec.photo_card_style === "cinematic_stop";
   const journeyDurationS = useMemo(
@@ -2188,7 +2196,7 @@ export function TripStageCanvas({
         ? blendedFitCamera.zoom
         : null;
 
-  return (
+  const frame = (
     <div
       ref={wrapperRef}
       data-testid={renderMode === "deterministic" ? "deterministic-map-frame" : "editor-map-frame"}
@@ -2744,16 +2752,38 @@ export function TripStageCanvas({
         </FrameLayer>
       ) : null}
 
-      {showEditorChip ? (
-        <div data-testid="editor-resolution-chip" className="pointer-events-none absolute right-3 bottom-7 z-30 flex items-center gap-1.5 rounded border border-border/80 bg-canvas/80 px-2 py-0.5 text-[10px] text-ink-muted backdrop-blur-sm">
-          <span className="tabular-telemetry">{spec.resolution}</span>
-          <span>•</span>
-          <span>{spec.map_style}</span>
-        </div>
-      ) : null}
       <FrameLayer frame={frameSize} scale={overlayScale} zClass="z-[70]">
         <MapAttribution credits={mapCredits} />
       </FrameLayer>
+    </div>
+  );
+
+  if (!reserveCreditStrip) {
+    return frame;
+  }
+
+  return (
+    <div
+      ref={shellRef}
+      data-testid="stage-live-shell"
+      className="flex flex-col"
+      style={containerFit ? { width: `${containerFit.width}px` } : undefined}
+    >
+      {frame}
+      <div
+        data-testid="map-credit-strip"
+        className="flex shrink-0 items-start justify-between gap-2"
+        style={{ minHeight: `${MAP_CREDIT_STRIP_PX}px`, height: `${MAP_CREDIT_STRIP_PX}px` }}
+      >
+        {showEditorChip ? (
+          <div data-testid="editor-resolution-chip" className="pointer-events-none flex h-4 shrink-0 items-center gap-1.5 rounded border border-border/80 bg-canvas/80 px-2 text-[10px] leading-none text-ink-muted">
+            <span className="tabular-telemetry">{spec.resolution}</span>
+            <span>•</span>
+            <span>{spec.map_style}</span>
+          </div>
+        ) : null}
+        <MapCreditCaption credits={mapCredits} className="ml-auto" />
+      </div>
     </div>
   );
 }
