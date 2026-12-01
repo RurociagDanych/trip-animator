@@ -37,6 +37,14 @@ A sequence of route photos shown in a single Cinematic Photo Stop because each c
 One configurable on-screen readout of live trip metrics during playback; a trip film shows at most two, one at the top and one at the bottom.
 _Avoid_: HUD (a HUD slot is a screen position, not a panel), stats overlay
 
+**Elevation Chart**:
+A small on-screen elevation profile of the whole trip that marks the current position, elevation and grade during playback.
+_Avoid_: Elevation curtain (the 3D wall under the route), mini-chart
+
+**Stage Chapter Card**:
+A short title card shown when a stage begins, naming the day and the stage's distance and elevation gain.
+_Avoid_: Chapter, stage title, finale poster (shown once at the end of the trip)
+
 **Activity Weather**:
 The hourly weather conditions along a route at the times and places the user actually passed, as reconstructed from historical weather data.
 _Avoid_: Forecast, weather history (implies a location's archive, not the route's)

@@ -76,9 +76,12 @@ export type HudRowCount = 1 | 2;
 export interface StageLayoutSolution {
   /** One entry per `spec.statistics_panels` item, in order; null when that panel is not drawn. */
   huds: (HudPlacement | null)[];
+  /** Null when the chart is off, or while a photo card or the finale poster leaves it no free place. */
   elevation: {
     rect: Rect;
     anchorLeft: boolean;
+    /** Factor applied to the unscaled box: user scale x frame factor, reduced when the box had to be fitted. */
+    scale: number;
   } | null;
   colorLegend: {
     rect: Rect;
@@ -88,8 +91,17 @@ export interface StageLayoutSolution {
     corner: "top-right" | "bottom-right" | "top-left" | "bottom-left";
     style: PhotoCardStyle;
   } | null;
+  /**
+   * Null when no card is active, when it has no free place at its chosen scale (photo cards can
+   * hide it but never resize it), or while the finale poster covers it.
+   */
   chapterCard: {
     rect: Rect;
+    /**
+     * Factor applied to the unscaled box: user scale x frame factor, reduced when the box had to be
+     * fitted, never below `MIN_CHAPTER_CARD_SCALE`. Photo cards do not affect it.
+     */
+    scale: number;
   } | null;
   finalePoster: {
     rect: Rect;
@@ -408,8 +420,26 @@ export function estimateColorLegendSize(
   };
 }
 
+/** Smallest factor the solver shrinks an elevation chart to when it does not fit. */
+export const MIN_FITTED_OVERLAY_SCALE = 0.3;
+
+/**
+ * Smallest factor a chapter card is drawn at, also when the user scale asks for less.
+ * Below it the card text is unreadable, so a card that does not fit at this factor is not drawn.
+ */
+export const MIN_CHAPTER_CARD_SCALE = 0.6;
+
+/** Unscaled elevation chart box; the solver scales it with `scaleOverlaySize`. */
 export function estimateElevationOverlaySize(): { width: number; height: number } {
   return { width: 236, height: 84 };
+}
+
+/** Size of an unscaled overlay box drawn at `scale`, rounded to whole pixels. */
+export function scaleOverlaySize(
+  size: { width: number; height: number },
+  scale: number,
+): { width: number; height: number } {
+  return { width: Math.round(size.width * scale), height: Math.round(size.height * scale) };
 }
 
 export function estimateWatermarkSize(isPreview: boolean): { width: number; height: number } | null {
@@ -435,6 +465,7 @@ export function estimatePhotoCardSize(
   return { width, height };
 }
 
+/** Unscaled chapter card box; the solver scales it with `scaleOverlaySize`. */
 export function estimateChapterCardSize(viewportW: number): { width: number; height: number } {
   const width = Math.round(Math.min(340, Math.max(200, viewportW * 0.28)));
   return { width, height: 76 };
@@ -701,7 +732,22 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   });
 
   const basePad = 48;
-  const elevSize = spec.elevation_chart_overlay ? estimateElevationOverlaySize() : null;
+  const frameFactor = hudFrameScaleFactor(safeW, safeH);
+  const roundScale = (scale: number): number => Math.round(scale * 100) / 100;
+  // The frame cap rounds down so a capped box never ends up a pixel wider than the frame.
+  const largestOverlayScale = (base: { width: number; height: number }, requested: number): number =>
+    Math.max(
+      MIN_FITTED_OVERLAY_SCALE,
+      Math.min(
+        roundScale(requested),
+        Math.floor(
+          Math.min((safeW - EDGE_MARGIN * 2) / base.width, (safeH - EDGE_MARGIN * 2) / base.height) * 100,
+        ) / 100,
+      ),
+    );
+  const elevBase = estimateElevationOverlaySize();
+  const elevNominalScale = largestOverlayScale(elevBase, spec.elevation_chart_scale * frameFactor);
+  const elevSize = spec.elevation_chart_overlay ? scaleOverlaySize(elevBase, elevNominalScale) : null;
 
   const rawSafePad: ViewportPadding = {
     top: basePad,
@@ -887,24 +933,24 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   const watermarkRect = placeWatermark(defaultWatermarkRect, placedHudRects);
   const overlayCorner = watermarkRect;
 
-  let resolvedElevation: StageLayoutSolution["elevation"] = null;
-  if (elevSize) {
-    const hitsAnyHud = (rect: Rect): boolean =>
-      placedHudRects.some((hudRect) => rectsIntersect(rect, hudRect, 12));
-    const lowestBlockingY = (rect: Rect): number =>
-      Math.min(
-        ...placedHudRects.filter((hudRect) => rectsIntersect(rect, hudRect, 12)).map((r) => r.y),
-      );
+  type ElevationFit = { placement: { rect: Rect; anchorLeft: boolean }; scale: number; clear: boolean };
+  const hitsAnyHud = (rect: Rect, gap = 12): boolean =>
+    placedHudRects.some((hudRect) => rectsIntersect(rect, hudRect, gap));
+  const lowestBlockingY = (rect: Rect): number =>
+    Math.min(
+      ...placedHudRects.filter((hudRect) => rectsIntersect(rect, hudRect, 12)).map((r) => r.y),
+    );
+  const placeElevation = (size: { width: number; height: number }) => {
     let elevRect: Rect = {
       x: EDGE_MARGIN,
-      y: safeH - EDGE_MARGIN - elevSize.height,
-      width: elevSize.width,
-      height: elevSize.height,
+      y: safeH - EDGE_MARGIN - size.height,
+      width: size.width,
+      height: size.height,
     };
     let anchorLeft = true;
 
     if (hitsAnyHud(elevRect)) {
-      const liftedY = lowestBlockingY(elevRect) - 12 - elevSize.height;
+      const liftedY = lowestBlockingY(elevRect) - 12 - size.height;
       const liftedCandidate: Rect = {
         ...elevRect,
         y: liftedY,
@@ -916,22 +962,63 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         anchorLeft = false;
         const wmTop = overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN;
         elevRect = {
-          x: safeW - EDGE_MARGIN - elevSize.width,
-          y: Math.max(EDGE_MARGIN, wmTop - elevSize.height),
-          width: elevSize.width,
-          height: elevSize.height,
+          x: safeW - EDGE_MARGIN - size.width,
+          y: Math.max(EDGE_MARGIN, wmTop - size.height),
+          width: size.width,
+          height: size.height,
         };
         if (hitsAnyHud(elevRect)) {
           elevRect = {
             ...elevRect,
-            y: Math.max(EDGE_MARGIN, lowestBlockingY(elevRect) - 12 - elevSize.height),
+            y: Math.max(EDGE_MARGIN, lowestBlockingY(elevRect) - 12 - size.height),
           };
         }
       }
     }
 
-    elevRect = clampRectToViewport(elevRect, safeW, safeH, EDGE_MARGIN);
-    resolvedElevation = { rect: elevRect, anchorLeft };
+    return { rect: clampRectToViewport(elevRect, safeW, safeH, EDGE_MARGIN), anchorLeft };
+  };
+  const elevationCollides = (rect: Rect): boolean =>
+    hitsAnyHud(rect, 0) || (overlayCorner !== null && rectsIntersect(rect, overlayCorner));
+  /**
+   * Largest chart that clears panels, the watermark and `extraObstacles`.
+   * With `inPlaceOf`, fitting starts at that earlier placement's scale and first tries the chart
+   * shrunk inside it (same bottom corner): that area is already clear of everything placed around it.
+   */
+  const fitElevation = (
+    extraObstacles: readonly Rect[],
+    inPlaceOf?: { rect: Rect; anchorLeft: boolean; scale: number },
+  ): ElevationFit => {
+    const collides = (rect: Rect): boolean =>
+      elevationCollides(rect) || extraObstacles.some((obstacle) => rectsIntersect(rect, obstacle));
+    const placeAt = (scale: number) => {
+      const size = scaleOverlaySize(elevBase, scale);
+      const standard = placeElevation(size);
+      if (!inPlaceOf) return standard;
+      const inPlace = {
+        rect: {
+          x: inPlaceOf.anchorLeft ? inPlaceOf.rect.x : inPlaceOf.rect.x + inPlaceOf.rect.width - size.width,
+          y: inPlaceOf.rect.y + inPlaceOf.rect.height - size.height,
+          width: size.width,
+          height: size.height,
+        },
+        anchorLeft: inPlaceOf.anchorLeft,
+      };
+      return collides(inPlace.rect) ? standard : inPlace;
+    };
+    let elevScale = inPlaceOf?.scale ?? elevNominalScale;
+    let placement = placeAt(elevScale);
+    while (collides(placement.rect) && elevScale > MIN_FITTED_OVERLAY_SCALE) {
+      elevScale = Math.max(MIN_FITTED_OVERLAY_SCALE, roundScale(elevScale * 0.9));
+      placement = placeAt(elevScale);
+    }
+    return { placement, scale: elevScale, clear: !collides(placement.rect) };
+  };
+
+  let resolvedElevation: StageLayoutSolution["elevation"] = null;
+  if (elevSize) {
+    const fit = fitElevation([]);
+    resolvedElevation = { ...fit.placement, scale: fit.scale };
   }
 
   const legendSize = estimateColorLegendSize(spec.color_by, evaluated.colorLegendStops, safeW);
@@ -1022,6 +1109,21 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     }
     resolvedColorLegend = { rect: bestLegendRect };
   }
+
+  /** Boxes of `size` 12 px above, below, left and right of each obstacle, aligned to the frame or the obstacle. */
+  const rectsBeside = (obstacles: readonly Rect[], size: { width: number; height: number }): Rect[] => {
+    const box = (x: number, y: number): Rect => ({ x, y, width: size.width, height: size.height });
+    const columns = [EDGE_MARGIN, Math.round((safeW - size.width) / 2), safeW - EDGE_MARGIN - size.width];
+    const centerY = Math.round((safeH - size.height) / 2);
+    return obstacles.flatMap((obstacle) => [
+      ...[obstacle.y + obstacle.height + 12, obstacle.y - 12 - size.height].flatMap((y) =>
+        columns.map((x) => box(x, y)),
+      ),
+      ...[obstacle.x + obstacle.width + 12, obstacle.x - 12 - size.width].flatMap((x) =>
+        [obstacle.y, obstacle.y + obstacle.height - size.height, centerY].map((y) => box(x, y)),
+      ),
+    ]);
+  };
 
   const photoStyle: PhotoCardStyle = spec.photo_card_style ?? "corner";
   let resolvedPhotoCard: StageLayoutSolution["photoCard"] = null;
@@ -1122,13 +1224,14 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       placedHudRects.some((hudRect) => rectsIntersect(rect, hudRect, 10));
     const scoreCandidates = (
       candidates: PhotoCandidate[],
+      against: readonly Rect[] = obstacles,
     ): { candidate: PhotoCandidate; score: number } => {
       let best = { candidate: candidates[0]!, score: Infinity };
       for (let i = 0; i < candidates.length; i++) {
         const cand = candidates[i]!;
         const clamped = clampRectToViewport(cand.rect, safeW, safeH, EDGE_MARGIN);
         let score = i * 5;
-        for (const obs of obstacles) {
+        for (const obs of against) {
           if (rectsIntersect(clamped, obs, 10)) {
             score += 2000 + rectIntersectionArea(clamped, obs);
           }
@@ -1146,74 +1249,80 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       return best;
     };
 
-    let best = scoreCandidates(cornerCandidates(estimatePhotoCardSize(safeW, safeH, photoStyle)));
-    if (placedHudRects.length > 1 && hitsHud(best.candidate.rect)) {
+    const placePhoto = (against: readonly Rect[]): { candidate: PhotoCandidate; score: number } => {
+      let best = scoreCandidates(cornerCandidates(estimatePhotoCardSize(safeW, safeH, photoStyle)), against);
+      if (placedHudRects.length > 1 && hitsHud(best.candidate.rect)) {
+        for (const shrink of [1, 0.85, 0.7]) {
+          const card = estimatePhotoCardSize(safeW, safeH, photoStyle, shrink);
+          const attempt = scoreCandidates([...cornerCandidates(card), ...hudRelativeCandidates(card)], against);
+          if (attempt.score < best.score) best = attempt;
+          if (!hitsHud(best.candidate.rect)) break;
+        }
+      }
+      return best;
+    };
+
+    let best = placePhoto(obstacles);
+    // The chart gives way to a photo card, so a photo pushed onto a panel, the legend or the
+    // watermark only by the chart is placed again as if the chart were not there.
+    const elevationRect = resolvedElevation?.rect;
+    const fixedObstacles = obstacles.filter((obstacle) => obstacle !== elevationRect);
+    const hitsFixed = (rect: Rect): boolean => fixedObstacles.some((obstacle) => rectsIntersect(rect, obstacle));
+    if (elevationRect && hitsFixed(best.candidate.rect)) {
+      const withoutChart = placePhoto(fixedObstacles);
+      if (!hitsFixed(withoutChart.candidate.rect)) best = withoutChart;
+    }
+    if (hitsFixed(best.candidate.rect)) {
       for (const shrink of [1, 0.85, 0.7]) {
         const card = estimatePhotoCardSize(safeW, safeH, photoStyle, shrink);
-        const attempt = scoreCandidates([...cornerCandidates(card), ...hudRelativeCandidates(card)]);
-        if (attempt.score < best.score) best = attempt;
-        if (!hitsHud(best.candidate.rect)) break;
+        const free = rectsBeside(fixedObstacles, card)
+          .map((rect) => clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN))
+          .filter((rect) => !hitsFixed(rect))
+          .map((rect) => ({ corner: cornerLabel(rect), rect }));
+        if (free.length > 0) {
+          best = scoreCandidates(free);
+          break;
+        }
       }
     }
 
     resolvedPhotoCard = { ...best.candidate, style: photoStyle };
   }
 
+  const photoAgnosticElevation = resolvedElevation;
+  if (resolvedElevation && resolvedPhotoCard && rectsIntersect(resolvedElevation.rect, resolvedPhotoCard.rect)) {
+    const fit = fitElevation(
+      resolvedColorLegend ? [resolvedPhotoCard.rect, resolvedColorLegend.rect] : [resolvedPhotoCard.rect],
+      resolvedElevation,
+    );
+    resolvedElevation = fit.clear ? { ...fit.placement, scale: fit.scale } : null;
+  }
+
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
   let resolvedChapterCard: StageLayoutSolution["chapterCard"] = null;
   if (activeChapter) {
-    const chSize = estimateChapterCardSize(safeW);
-    const obstacles: Rect[] = [];
-    obstacles.push(...placedHudRects);
-    if (resolvedElevation) obstacles.push(resolvedElevation.rect);
-    if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
-    if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
-    if (overlayCorner) obstacles.push(overlayCorner);
-
-    const chapterCandidates: Rect[] = [
-      {
-        x: EDGE_MARGIN,
-        y: safeH - EDGE_MARGIN - chSize.height,
-        width: chSize.width,
-        height: chSize.height,
-      },
-      {
-        x: Math.round((safeW - chSize.width) / 2),
-        y: safeH - EDGE_MARGIN - chSize.height,
-        width: chSize.width,
-        height: chSize.height,
-      },
-      {
-        x: EDGE_MARGIN,
-        y:
-          (resolvedElevation && resolvedElevation.anchorLeft
-            ? resolvedElevation.rect.y - 12
-            : safeH - EDGE_MARGIN) - chSize.height,
-        width: chSize.width,
-        height: chSize.height,
-      },
-      {
-        x: safeW - EDGE_MARGIN - chSize.width,
-        y: (overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN) - chSize.height,
-        width: chSize.width,
-        height: chSize.height,
-      },
-      {
-        x: EDGE_MARGIN,
-        y: EDGE_MARGIN,
-        width: chSize.width,
-        height: chSize.height,
-      },
-      {
-        x: safeW - EDGE_MARGIN - chSize.width,
-        y: EDGE_MARGIN,
-        width: chSize.width,
-        height: chSize.height,
-      },
-    ];
+    const chBase = estimateChapterCardSize(safeW);
+    type ChapterSurroundings = { elevation: StageLayoutSolution["elevation"]; obstacles: Rect[] };
+    const surroundings = (
+      elevation: StageLayoutSolution["elevation"],
+      photo: StageLayoutSolution["photoCard"],
+    ): ChapterSurroundings => {
+      const obstacles: Rect[] = [];
+      obstacles.push(...placedHudRects);
+      if (elevation) obstacles.push(elevation.rect);
+      if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
+      if (photo) obstacles.push(photo.rect);
+      if (overlayCorner) obstacles.push(overlayCorner);
+      return { elevation, obstacles };
+    };
+    // The size is chosen without the photo card and its effect on the chart, so a photo that
+    // appears while the card is shown can only move the card, never resize it.
+    const sizingSurroundings = surroundings(photoAgnosticElevation, null);
+    const drawingSurroundings = surroundings(resolvedElevation, resolvedPhotoCard);
 
     const scoreChapterCandidates = (
       candidates: Rect[],
+      obstacles: readonly Rect[],
     ): { rect: Rect; score: number } => {
       let best = { rect: clampRectToViewport(candidates[0]!, safeW, safeH, EDGE_MARGIN), score: Infinity };
       for (let i = 0; i < candidates.length; i++) {
@@ -1230,8 +1339,53 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       }
       return best;
     };
-    let bestChapter = scoreChapterCandidates(chapterCandidates);
-    if (placedHudRects.length > 1 && placedHudRects.some((hudRect) => rectsIntersect(bestChapter.rect, hudRect, 8))) {
+    const placeChapterCard = (
+      chSize: { width: number; height: number },
+      { elevation, obstacles }: ChapterSurroundings,
+    ): Rect | null => {
+      const chapterCollides = (rect: Rect): boolean =>
+        obstacles.some((obstacle) => rectsIntersect(rect, obstacle));
+      const chapterCandidates: Rect[] = [
+        {
+          x: EDGE_MARGIN,
+          y: safeH - EDGE_MARGIN - chSize.height,
+          width: chSize.width,
+          height: chSize.height,
+        },
+        {
+          x: Math.round((safeW - chSize.width) / 2),
+          y: safeH - EDGE_MARGIN - chSize.height,
+          width: chSize.width,
+          height: chSize.height,
+        },
+        {
+          x: EDGE_MARGIN,
+          y:
+            (elevation && elevation.anchorLeft
+              ? elevation.rect.y - 12
+              : safeH - EDGE_MARGIN) - chSize.height,
+          width: chSize.width,
+          height: chSize.height,
+        },
+        {
+          x: safeW - EDGE_MARGIN - chSize.width,
+          y: (overlayCorner ? overlayCorner.y - 12 : safeH - EDGE_MARGIN) - chSize.height,
+          width: chSize.width,
+          height: chSize.height,
+        },
+        {
+          x: EDGE_MARGIN,
+          y: EDGE_MARGIN,
+          width: chSize.width,
+          height: chSize.height,
+        },
+        {
+          x: safeW - EDGE_MARGIN - chSize.width,
+          y: EDGE_MARGIN,
+          width: chSize.width,
+          height: chSize.height,
+        },
+      ];
       const hudRelative: Rect[] = [];
       const centerX = Math.round((safeW - chSize.width) / 2);
       for (const hudRect of placedHudRects) {
@@ -1241,10 +1395,34 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           }
         }
       }
-      const attempt = scoreChapterCandidates([...chapterCandidates, ...hudRelative]);
-      if (attempt.score < bestChapter.score) bestChapter = attempt;
+      let bestChapter = scoreChapterCandidates(chapterCandidates, obstacles);
+      if (placedHudRects.length > 1 && placedHudRects.some((hudRect) => rectsIntersect(bestChapter.rect, hudRect, 8))) {
+        const attempt = scoreChapterCandidates([...chapterCandidates, ...hudRelative], obstacles);
+        if (attempt.score < bestChapter.score) bestChapter = attempt;
+      }
+      if (chapterCollides(bestChapter.rect)) {
+        const free = [...chapterCandidates, ...hudRelative, ...rectsBeside(obstacles, chSize)]
+          .map((rect) => clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN))
+          .filter((rect) => !chapterCollides(rect));
+        if (free.length === 0) return null;
+        bestChapter = scoreChapterCandidates(free, obstacles);
+      }
+      return bestChapter.rect;
+    };
+
+    let chapterScale = Math.max(
+      MIN_CHAPTER_CARD_SCALE,
+      largestOverlayScale(chBase, spec.chapter_card_scale * frameFactor),
+    );
+    let sizingRect = placeChapterCard(scaleOverlaySize(chBase, chapterScale), sizingSurroundings);
+    while (!sizingRect && chapterScale > MIN_CHAPTER_CARD_SCALE) {
+      chapterScale = Math.max(MIN_CHAPTER_CARD_SCALE, roundScale(chapterScale * 0.9));
+      sizingRect = placeChapterCard(scaleOverlaySize(chBase, chapterScale), sizingSurroundings);
     }
-    resolvedChapterCard = { rect: bestChapter.rect };
+    const chapterRect = sizingRect
+      ? placeChapterCard(scaleOverlaySize(chBase, chapterScale), drawingSurroundings)
+      : null;
+    resolvedChapterCard = chapterRect ? { rect: chapterRect, scale: chapterScale } : null;
   }
 
   const activeFinale =
@@ -1284,22 +1462,55 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       })),
     ];
 
-    let bestPosterRect = clampRectToViewport(posterCandidates[0]!, safeW, safeH, EDGE_MARGIN);
-    let bestPosterScore = Infinity;
-    for (let i = 0; i < posterCandidates.length; i++) {
-      const clamped = clampRectToViewport(posterCandidates[i]!, safeW, safeH, EDGE_MARGIN);
-      let score = i * 5;
-      for (const obs of obstacles) {
-        if (rectsIntersect(clamped, obs, 8)) {
-          score += 2000 + rectIntersectionArea(clamped, obs);
+    const bestPoster = (candidates: readonly Rect[], against: readonly Rect[]): Rect => {
+      let bestPosterRect = clampRectToViewport(candidates[0]!, safeW, safeH, EDGE_MARGIN);
+      let bestPosterScore = Infinity;
+      for (let i = 0; i < candidates.length; i++) {
+        const clamped = clampRectToViewport(candidates[i]!, safeW, safeH, EDGE_MARGIN);
+        let score = i * 5;
+        for (const obs of against) {
+          if (rectsIntersect(clamped, obs, 8)) {
+            score += 2000 + rectIntersectionArea(clamped, obs);
+          }
+        }
+        if (score < bestPosterScore) {
+          bestPosterScore = score;
+          bestPosterRect = clamped;
         }
       }
-      if (score < bestPosterScore) {
-        bestPosterScore = score;
-        bestPosterRect = clamped;
+      return bestPosterRect;
+    };
+    const hitsAny = (rect: Rect, against: readonly Rect[]): boolean =>
+      against.some((obstacle) => rectsIntersect(rect, obstacle));
+
+    let posterRect = bestPoster(posterCandidates, obstacles);
+    if (hitsAny(posterRect, obstacles)) {
+      const wider = [
+        ...posterCandidates,
+        { x: cx, y: EDGE_MARGIN, width: fpSize.width, height: fpSize.height },
+        { x: cx, y: safeH - EDGE_MARGIN - fpSize.height, width: fpSize.width, height: fpSize.height },
+        ...rectsBeside(obstacles, fpSize),
+      ].map((rect) => clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN));
+      const free = wider.filter((rect) => !hitsAny(rect, obstacles));
+      if (free.length > 0) {
+        posterRect = bestPoster(free, obstacles);
+      } else {
+        // The poster keeps its size and the overlays under it give way: the chart and the
+        // chapter card are not drawn while the poster covers them.
+        const fixedObstacles = obstacles.filter(
+          (obstacle) => obstacle !== resolvedElevation?.rect && obstacle !== resolvedChapterCard?.rect,
+        );
+        const clearOfFixed = wider.filter((rect) => !hitsAny(rect, fixedObstacles));
+        const clearOfWatermark = wider.filter((rect) => !overlayCorner || !rectsIntersect(rect, overlayCorner));
+        posterRect = bestPoster(
+          clearOfFixed.length > 0 ? clearOfFixed : clearOfWatermark.length > 0 ? clearOfWatermark : wider,
+          fixedObstacles,
+        );
+        if (resolvedElevation && rectsIntersect(posterRect, resolvedElevation.rect)) resolvedElevation = null;
+        if (resolvedChapterCard && rectsIntersect(posterRect, resolvedChapterCard.rect)) resolvedChapterCard = null;
       }
     }
-    resolvedFinalePoster = { rect: bestPosterRect };
+    resolvedFinalePoster = { rect: posterRect };
   }
 
   const resolvedClimbCallouts: ClimbCalloutSlot[] = [];

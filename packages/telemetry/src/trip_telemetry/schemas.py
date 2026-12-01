@@ -767,6 +767,8 @@ class RenderSpecV2(BaseModel):
     photo_group_gap_seconds: float = Field(default=1.0, ge=0.0, le=180.0, allow_inf_nan=False)
     pause_on_photo: bool = False
     elevation_chart_overlay: bool = False
+    elevation_chart_scale: float = Field(default=1.0, ge=0.5, le=2.0)
+    chapter_card_scale: float = Field(default=1.0, ge=0.5, le=2.0)
     stage_colors: dict[str, str] = Field(default_factory=dict)
     stage_transitions: dict[str, TransitionIcon] = Field(default_factory=dict)
     stage_camera_overrides: dict[str, StageCameraOverride] = Field(default_factory=dict)

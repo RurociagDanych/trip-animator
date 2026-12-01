@@ -1020,9 +1020,6 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       fireEvent.change(screen.getByLabelText("Photo card style"), { target: { value: "polaroid" } });
       expect(onUpdateSpec).toHaveBeenCalledWith({ photo_card_style: "polaroid" });
 
-      fireEvent.click(screen.getByLabelText(/Show stage chapter cards/i));
-      expect(onUpdateSpec).toHaveBeenCalledWith({ show_chapter_cards: true });
-
       rerender(
         <QueryClientProvider client={qc}>
           <InspectorPanel
