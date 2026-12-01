@@ -775,10 +775,11 @@ def _move_floating_elevation_chart_into_panel(data: dict[str, Any]) -> dict[str,
         for i in ordered
         if panels[i].get("enabled", True) is not False and panels[i].get("metrics") != []
     ]
-    chosen = (drawn or ordered or [None])[0]
-    if chosen is None:
+    preferred = drawn or ordered
+    if not preferred:
         upgraded["statistics_panels"] = panels
         return upgraded
+    chosen = preferred[0]
     holder = {**panels[chosen], "elevation_chart": True}
     if scale is not None:
         holder["elevation_chart_scale"] = scale
