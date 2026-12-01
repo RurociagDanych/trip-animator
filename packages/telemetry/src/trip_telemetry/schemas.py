@@ -671,6 +671,9 @@ class StatisticsPanelConfig(BaseModel):
     background_opacity: float = Field(default=0.75, ge=0.0, le=1.0)
     metrics: list[StatisticMetric] = Field(default_factory=_default_metrics)
     collision_avoidance: bool = True
+    elevation_chart: bool = False
+    elevation_chart_side: Literal["left", "right"] = "right"
+    elevation_chart_scale: float = Field(default=1.0, ge=0.5, le=2.0)
 
 
 class CameraKeyframe(BaseModel):
@@ -735,6 +738,55 @@ class StageCameraOverride(BaseModel):
         return self
 
 
+def _move_floating_elevation_chart_into_panel(data: dict[str, Any]) -> dict[str, Any]:
+    """Replace the removed floating chart fields by the chart setting of one panel.
+
+    The chart goes to the bottom panel, else the first top panel, preferring a drawn panel
+    (enabled, with metrics) over one that is not. It is dropped when only side panels exist
+    or when a panel already holds the chart.
+    """
+    if "elevation_chart_overlay" not in data and "elevation_chart_scale" not in data:
+        return data
+    upgraded = dict(data)
+    overlay = upgraded.pop("elevation_chart_overlay", False)
+    scale = upgraded.pop("elevation_chart_scale", None)
+    if overlay is not True:
+        return upgraded
+    raw_panels = upgraded.get("statistics_panels")
+    if raw_panels is None:
+        raw_panels = [{}]
+    if not isinstance(raw_panels, list):
+        return upgraded
+    panels = [
+        panel.model_dump() if isinstance(panel, StatisticsPanelConfig) else panel
+        for panel in raw_panels
+    ]
+    if not all(isinstance(panel, dict) for panel in panels):
+        return upgraded
+    if any(panel.get("elevation_chart") is True for panel in panels):
+        return upgraded
+
+    def candidates(position: str) -> list[int]:
+        return [i for i, panel in enumerate(panels) if panel.get("position", "top") == position]
+
+    ordered = candidates("bottom") + candidates("top")
+    drawn = [
+        i
+        for i in ordered
+        if panels[i].get("enabled", True) is not False and panels[i].get("metrics") != []
+    ]
+    chosen = (drawn or ordered or [None])[0]
+    if chosen is None:
+        upgraded["statistics_panels"] = panels
+        return upgraded
+    holder = {**panels[chosen], "elevation_chart": True}
+    if scale is not None:
+        holder["elevation_chart_scale"] = scale
+    panels[chosen] = holder
+    upgraded["statistics_panels"] = panels
+    return upgraded
+
+
 class RenderSpecV2(BaseModel):
     """Immutable versioned animation specification shared by UI, API, and Worker."""
 
@@ -766,8 +818,6 @@ class RenderSpecV2(BaseModel):
     photo_display_seconds: float = Field(default=3.0, ge=0.5, le=10.0)
     photo_group_gap_seconds: float = Field(default=1.0, ge=0.0, le=180.0, allow_inf_nan=False)
     pause_on_photo: bool = False
-    elevation_chart_overlay: bool = False
-    elevation_chart_scale: float = Field(default=1.0, ge=0.5, le=2.0)
     chapter_card_scale: float = Field(default=1.0, ge=0.5, le=2.0)
     stage_colors: dict[str, str] = Field(default_factory=dict)
     stage_transitions: dict[str, TransitionIcon] = Field(default_factory=dict)
@@ -800,14 +850,28 @@ class RenderSpecV2(BaseModel):
         """Turn a stored single `statistics_panel` into a one-element `statistics_panels`.
 
         The legacy field is discarded when `statistics_panels` is present and not null.
+        The floating `elevation_chart_overlay` and `elevation_chart_scale` move into a panel.
         """
-        if isinstance(data, dict) and "statistics_panel" in data:
-            upgraded = dict(data)
+        if not isinstance(data, dict):
+            return data
+        upgraded = dict(data)
+        if "statistics_panel" in upgraded:
             legacy = upgraded.pop("statistics_panel")
             if upgraded.get("statistics_panels") is None:
                 upgraded["statistics_panels"] = [legacy]
-            return upgraded
-        return data
+        return _move_floating_elevation_chart_into_panel(upgraded)
+
+    @field_validator("statistics_panels")
+    @classmethod
+    def _limit_elevation_chart(
+        cls, value: list[StatisticsPanelConfig]
+    ) -> list[StatisticsPanelConfig]:
+        holders = [panel for panel in value if panel.elevation_chart]
+        if len(holders) > 1:
+            raise ValueError("at most one statistics panel can hold the elevation chart")
+        if any(panel.position not in ("top", "bottom") for panel in holders):
+            raise ValueError("the elevation chart needs a top or bottom statistics panel")
+        return value
 
     @field_validator("statistics_panels")
     @classmethod
