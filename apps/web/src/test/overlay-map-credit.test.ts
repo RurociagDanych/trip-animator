@@ -33,8 +33,8 @@ describe("estimateMapCreditRect", () => {
   });
 
   it("covers the widest Chromium rendering of each credit text at 10 px", () => {
-    // Widths measured in Chromium with DejaVu Sans, the widest fallback of the font stack,
-    // plus the 16 px of horizontal padding of the credit box.
+    // Widths measured in Chromium with DejaVu Sans, the widest fallback measured on a dev host
+    // (the render worker draws Noto Sans, which is narrower), plus the 16 px of horizontal padding.
     const measured: [readonly string[], number][] = [
       [SHORT_MAP_CREDITS, 340.4 + 16],
       [[...SHORT_MAP_CREDITS, "Marked Trails data: 2026-11-30"], 505.9 + 16],
@@ -144,5 +144,47 @@ describe("16:9 layouts the credit never touched", () => {
     }
     expect(compared).toBeGreaterThan(1_000);
     expect({ count: changed.length, first: changed.slice(0, 10) }).toEqual({ count: 0, first: [] });
+  });
+});
+
+describe("climb callouts and the map credit", () => {
+  const callouts: OverlayScenario = {
+    width: 1080,
+    height: 1920,
+    firstPanel: "top",
+    secondPanel: null,
+    elevation: false,
+    chapterCard: false,
+    watermark: false,
+  };
+
+  it("keeps every climb callout clear of the credit for summits in the bottom-right corner", () => {
+    let placed = 0;
+    for (const mapCredits of [SHORT_MAP_CREDITS, LONG_MAP_CREDITS]) {
+      for (let screenX = 620; screenX <= 1080; screenX += 40) {
+        for (let screenY = 1880; screenY <= 1940; screenY += 10) {
+          const layout = solveScenario({
+            ...callouts,
+            mapCredits,
+            climbCalloutTargets: [{ id: "summit", screenX, screenY, summitName: "Col du Test", elevLabel: "2,115 m" }],
+          });
+          for (const callout of layout.climbCallouts) {
+            placed++;
+            expect(rectsIntersect(callout.rect, layout.mapCreditRect!), `${screenX},${screenY}`).toBe(false);
+          }
+        }
+      }
+    }
+    expect(placed).toBeGreaterThan(0);
+  });
+
+  it("lists placed climb callouts among the drawn rects", () => {
+    const layout = solveScenario({
+      ...callouts,
+      mapCredits: SHORT_MAP_CREDITS,
+      climbCalloutTargets: [{ id: "summit", screenX: 540, screenY: 900, summitName: "Col du Test", elevLabel: "2,115 m" }],
+    });
+    expect(layout.climbCallouts).toHaveLength(1);
+    expect(drawnRects(layout).map(([name]) => name)).toContain("climbCallout0");
   });
 });

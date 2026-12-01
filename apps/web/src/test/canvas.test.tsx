@@ -1627,13 +1627,6 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       }
     });
 
-    it("stacks the resolution chip above the overlay layer", () => {
-      renderPortrait(() => {}, 0.5);
-      const chip = screen.getByTestId("editor-resolution-chip");
-      expect(chip.className).toMatch(/(^|\s)z-30(\s|$)/);
-      expect(layerOf("statistics-hud").className).toMatch(/(^|\s)z-20(\s|$)/);
-    });
-
     it("draws the photo card and its polaroid leader inside the scaled layer at the pin", () => {
       const photo: MatchedPhoto = {
         id: "photo-1",

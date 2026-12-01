@@ -7,7 +7,13 @@ import {
 } from "../lib/api/types";
 import { parseResolutionPreset } from "../lib/geo/format";
 import { buildMapAttributionCredits } from "../lib/geo/map-attribution";
-import { rectsIntersect, solveStageLayout, type Rect, type StageLayoutSolution } from "../lib/geo/layout";
+import {
+  rectsIntersect,
+  solveStageLayout,
+  type ClimbCalloutTarget,
+  type Rect,
+  type StageLayoutSolution,
+} from "../lib/geo/layout";
 import { evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
 
 const FIRST_PANEL_METRICS: StatisticMetric[] = [
@@ -67,6 +73,7 @@ export interface OverlayScenario {
   colorLegend?: boolean;
   followCamera?: boolean;
   mapCredits?: readonly string[];
+  climbCalloutTargets?: readonly ClimbCalloutTarget[];
 }
 
 export const SHORT_MAP_CREDITS = buildMapAttributionCredits("liberty");
@@ -114,6 +121,7 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
     hasActiveChapterCard: s.chapterCard,
     hasActiveFinalePoster: s.finale ?? false,
     mapCredits: s.mapCredits,
+    climbCalloutTargets: s.climbCalloutTargets,
     followCamera: s.followCamera
       ? { center: [0.58, 0.28], zoom: 11, pitch: 30, bearing: 10 }
       : undefined,
@@ -176,6 +184,7 @@ export function drawnRects(layout: StageLayoutSolution): [string, Rect][] {
   add("photoCard", layout.photoCard?.rect);
   add("colorLegend", layout.colorLegend?.rect);
   add("finalePoster", layout.finalePoster?.rect);
+  layout.climbCallouts.forEach((callout, index) => add(`climbCallout${index}`, callout.rect));
   add("watermark", layout.watermarkRect);
   add("mapCredit", layout.mapCreditRect);
   return rects;

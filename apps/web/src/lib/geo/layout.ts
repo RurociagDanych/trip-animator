@@ -494,9 +494,10 @@ export function estimateFinalePosterSize(
 /**
  * Box reserved for the map credit in the bottom-right corner of the frame, in frame pixels.
  *
- * Sized from the text at 10 px with a per-character width above the widest Chromium fallback
- * font measured (DejaVu Sans, 5.58 px), so the drawn credit always fits inside it. Text wider
- * than the frame wraps, which the estimate counts with slack for words that do not fill a line.
+ * Sized from the text at 10 px with a per-character width above the render worker's font
+ * (Noto Sans, at most 5.22 px measured) and above DejaVu Sans (5.58 px), the widest fallback
+ * measured on a dev host, so the drawn credit always fits inside it. Text wider than the frame
+ * wraps, which the estimate counts with slack for words that do not fill a line.
  */
 export function estimateMapCreditRect(credits: readonly string[], frameW: number, frameH: number): Rect {
   const textW = formatMapAttributionCredits(credits).length * MAP_CREDIT_CHAR_WIDTH_PX;
@@ -507,6 +508,28 @@ export function estimateMapCreditRect(credits: readonly string[], frameW: number
   const width = Math.min(frameW, boxW + MAP_CREDIT_SAFETY_PX);
   const height = Math.min(frameH, boxH + MAP_CREDIT_SAFETY_PX);
   return { x: frameW - width, y: frameH - height, width, height };
+}
+
+// The chip's 10 px tabular text is a little wider per character than the credit; padding and
+// border add 18 px, and the strip's gap-x-3 adds 12 px between the chip and the credit.
+const CHIP_CHAR_WIDTH_PX = 6.2;
+const CHIP_CHROME_PX = 18;
+const STRIP_GAP_PX = 12;
+
+/**
+ * Rows the live credit strip needs at `dockWidth`: the chip and the credit share a row when both
+ * fit, otherwise the chip takes its own row and the credit wraps over as many as it needs.
+ */
+export function creditStripRows(credits: readonly string[], chipLabel: string | null, dockWidth: number): number {
+  const width = Math.max(1, dockWidth);
+  const textW = formatMapAttributionCredits(credits).length * MAP_CREDIT_CHAR_WIDTH_PX;
+  const chipW = chipLabel === null ? 0 : chipLabel.length * CHIP_CHAR_WIDTH_PX + CHIP_CHROME_PX;
+  // Word wrapping leaves lines short of the full width, as in the in-frame credit estimate.
+  const lines = textW <= width ? 1 : Math.ceil(textW / Math.max(1, width - MAP_CREDIT_WRAP_SLACK_PX));
+  if (chipLabel === null || chipW + STRIP_GAP_PX + textW <= width) {
+    return lines;
+  }
+  return 1 + lines;
 }
 
 function positionToNominalSlot(pos: PanelPosition): HudSlotId {
