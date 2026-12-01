@@ -358,6 +358,8 @@ export interface RenderSpecV2 {
   outro_hold_seconds: number;
   show_overnight_stops: boolean;
   elevation_chart_overlay: boolean;
+  elevation_chart_scale: number;
+  chapter_card_scale: number;
   show_photos: boolean;
   photo_display_seconds: number;
   photo_group_gap_seconds: number;
@@ -1140,6 +1142,8 @@ export function createDefaultRenderSpecV2(): RenderSpecV2 {
     outro_hold_seconds: 1.5,
     show_overnight_stops: true,
     elevation_chart_overlay: false,
+    elevation_chart_scale: 1.0,
+    chapter_card_scale: 1.0,
     show_photos: true,
     photo_display_seconds: 3.0,
     photo_group_gap_seconds: 1,
@@ -1189,6 +1193,10 @@ const VALID_DIRECTOR_PRESET_SET = new Set<DirectorPreset>([
 const VALID_PHOTO_CARD_STYLE_SET = new Set<PhotoCardStyle>(["corner", "polaroid", "cinematic", "cinematic_stop"]);
 const VALID_STATISTIC_METRIC_SET = new Set<StatisticMetric>(ALL_STATISTIC_METRICS);
 const VALID_STAGE_FOCUS_MODE_SET = new Set<StageFocusMode>(["auto", "close", "street", "custom"]);
+
+export const OVERLAY_SCALE_MIN = 0.5;
+export const OVERLAY_SCALE_MAX = 2.0;
+export const OVERLAY_SCALE_STEP = 0.1;
 
 function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -1457,6 +1465,18 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
         : defaults.elevation_curtain,
     camera_keyframes: cameraKeyframes,
     director_preset: directorPreset,
+    elevation_chart_scale: clampFinite(
+      raw.elevation_chart_scale,
+      OVERLAY_SCALE_MIN,
+      OVERLAY_SCALE_MAX,
+      defaults.elevation_chart_scale,
+    ),
+    chapter_card_scale: clampFinite(
+      raw.chapter_card_scale,
+      OVERLAY_SCALE_MIN,
+      OVERLAY_SCALE_MAX,
+      defaults.chapter_card_scale,
+    ),
     show_chapter_cards:
       typeof raw.show_chapter_cards === "boolean"
         ? raw.show_chapter_cards
