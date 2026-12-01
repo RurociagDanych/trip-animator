@@ -415,7 +415,7 @@ export function estimateColorLegendSize(
 /** Smallest factor the solver shrinks an elevation chart or chapter card to when it does not fit. */
 export const MIN_FITTED_OVERLAY_SCALE = 0.3;
 
-/** Unscaled elevation chart box; the solver multiplies it by `scaleOverlaySize`. */
+/** Unscaled elevation chart box; the solver scales it with `scaleOverlaySize`. */
 export function estimateElevationOverlaySize(): { width: number; height: number } {
   return { width: 236, height: 84 };
 }
@@ -451,7 +451,7 @@ export function estimatePhotoCardSize(
   return { width, height };
 }
 
-/** Unscaled chapter card box; the solver multiplies it by `scaleOverlaySize`. */
+/** Unscaled chapter card box; the solver scales it with `scaleOverlaySize`. */
 export function estimateChapterCardSize(viewportW: number): { width: number; height: number } {
   const width = Math.round(Math.min(340, Math.max(200, viewportW * 0.28)));
   return { width, height: 76 };
@@ -719,16 +719,17 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
 
   const basePad = 48;
   const frameFactor = hudFrameScaleFactor(safeW, safeH);
+  const roundScale = (scale: number): number => Math.round(scale * 100) / 100;
+  // The frame cap rounds down so a capped box never ends up a pixel wider than the frame.
   const largestOverlayScale = (base: { width: number; height: number }, requested: number): number =>
     Math.max(
       MIN_FITTED_OVERLAY_SCALE,
-      Math.floor(
-        Math.min(
-          requested,
-          (safeW - EDGE_MARGIN * 2) / base.width,
-          (safeH - EDGE_MARGIN * 2) / base.height,
-        ) * 100,
-      ) / 100,
+      Math.min(
+        roundScale(requested),
+        Math.floor(
+          Math.min((safeW - EDGE_MARGIN * 2) / base.width, (safeH - EDGE_MARGIN * 2) / base.height) * 100,
+        ) / 100,
+      ),
     );
   const elevBase = estimateElevationOverlaySize();
   const elevNominalScale = largestOverlayScale(elevBase, spec.elevation_chart_scale * frameFactor);
@@ -970,7 +971,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     let elevScale = elevNominalScale;
     let placement = placeElevation(elevSize);
     while (elevationCollides(placement.rect) && elevScale > MIN_FITTED_OVERLAY_SCALE) {
-      elevScale = Math.max(MIN_FITTED_OVERLAY_SCALE, Math.floor(elevScale * 90) / 100);
+      elevScale = Math.max(MIN_FITTED_OVERLAY_SCALE, roundScale(elevScale * 0.9));
       placement = placeElevation(scaleOverlaySize(elevBase, elevScale));
     }
     resolvedElevation = { ...placement, scale: elevScale };
@@ -1294,7 +1295,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     let chapterScale = largestOverlayScale(chBase, spec.chapter_card_scale * frameFactor);
     let chapterRect = placeChapterCard(scaleOverlaySize(chBase, chapterScale));
     while (chapterCollides(chapterRect) && chapterScale > MIN_FITTED_OVERLAY_SCALE) {
-      chapterScale = Math.max(MIN_FITTED_OVERLAY_SCALE, Math.floor(chapterScale * 90) / 100);
+      chapterScale = Math.max(MIN_FITTED_OVERLAY_SCALE, roundScale(chapterScale * 0.9));
       chapterRect = placeChapterCard(scaleOverlaySize(chBase, chapterScale));
     }
     resolvedChapterCard = { rect: chapterRect, scale: chapterScale };

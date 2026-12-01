@@ -1462,14 +1462,24 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       }
     });
 
-    it("draws the elevation chart at the solved size and scale", () => {
+    it("draws the elevation chart at the solved scale with its natural width", () => {
       const spec = frameSpec("1920x1080", 5);
       spec.elevation_chart_overlay = true;
       spec.elevation_chart_scale = 1.5;
       renderFrame(spec, "deterministic");
       const chart = screen.getByTestId("canvas-elevation-overlay");
       expect(scaleOf(chart)).toBe(1.5);
-      expect(parseFloat(chart.style.width) * scaleOf(chart)).toBeCloseTo(Math.round(236 * 1.5), 5);
+      expect(chart.style.width).toBe("");
+    });
+
+    it("draws the elevation chart at landscape scale 1.0 without a width or transform", () => {
+      const spec = frameSpec("1920x1080", 5);
+      spec.elevation_chart_overlay = true;
+      renderFrame(spec, "deterministic");
+      const chart = screen.getByTestId("canvas-elevation-overlay");
+      expect(chart.style.width).toBe("");
+      expect(chart.style.transform).toBe("");
+      expect(chart.style.transformOrigin).toBe("");
     });
 
     it("draws the chapter card at the solved size and scale", () => {

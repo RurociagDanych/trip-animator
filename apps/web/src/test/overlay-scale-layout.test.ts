@@ -1,7 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { RESOLUTION_PRESETS, type PanelPosition } from "../lib/api/types";
-import { parseResolutionPreset } from "../lib/geo/format";
 import {
   estimateChapterCardSize,
   estimateElevationOverlaySize,
@@ -9,20 +8,15 @@ import {
   rectsIntersect,
   type Rect,
 } from "../lib/geo/layout";
-import { solveScenario, type OverlayScenario } from "./overlay-layout-scenarios";
+import {
+  frameOf,
+  insideFrame,
+  solveScenario,
+  type OverlayScenario,
+} from "./overlay-layout-scenarios";
 
 const POSITIONS: PanelPosition[] = ["top", "bottom", "left", "right"];
 const SCALES = [0.5, 1, 2];
-
-function frameOf(preset: (typeof RESOLUTION_PRESETS)[number]): { width: number; height: number } {
-  const parsed = parseResolutionPreset(preset);
-  if (!parsed) throw new Error(`bad preset ${preset}`);
-  return parsed;
-}
-
-function insideFrame(rect: Rect, width: number, height: number): boolean {
-  return rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height;
-}
 
 describe("overlay scale in the layout solver", () => {
   it("draws the elevation chart at scale times the frame factor", () => {
@@ -51,6 +45,21 @@ describe("overlay scale in the layout solver", () => {
     expect(hudFrameScaleFactor(1080, 1920)).toBe(1.6);
     expect(portrait.elevation?.rect).toMatchObject({ width: 378, height: 134 });
     expect(portrait.elevation?.scale).toBeCloseTo(1.6, 5);
+  });
+
+  it("rounds the effective scale to two decimals instead of truncating it", () => {
+    const portrait = solveScenario({
+      width: 1080,
+      height: 1920,
+      firstPanel: "top",
+      secondPanel: null,
+      elevation: true,
+      chapterCard: false,
+      watermark: false,
+      elevationScale: 0.7,
+    });
+    expect(portrait.elevation?.scale).toBe(1.12);
+    expect(portrait.elevation?.rect.width).toBe(Math.round(236 * 1.12));
   });
 
   it("draws the chapter card at scale times the frame factor", () => {
@@ -89,7 +98,7 @@ describe("overlay scale in the layout solver", () => {
     expect(estimateElevationOverlaySize().width * layout.elevation!.scale).toBeLessThanOrEqual(720);
   });
 
-  it("keeps all overlay kinds inside the frame and apart at every export resolution and scale", () => {
+    it("keeps all overlay kinds inside the frame and apart at every export resolution and scale", () => {
     fc.assert(
       fc.property(
         fc.constantFrom(...RESOLUTION_PRESETS),

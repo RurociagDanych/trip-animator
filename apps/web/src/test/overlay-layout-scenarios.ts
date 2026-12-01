@@ -1,10 +1,12 @@
 import {
+  type RESOLUTION_PRESETS,
   createDefaultRenderSpecV2,
   createDefaultStatisticsPanelConfig,
   type PanelPosition,
   type StatisticMetric,
 } from "../lib/api/types";
-import { solveStageLayout, type Rect, type StageLayoutSolution } from "../lib/geo/layout";
+import { parseResolutionPreset } from "../lib/geo/format";
+import { rectsIntersect, solveStageLayout, type Rect, type StageLayoutSolution } from "../lib/geo/layout";
 import { evaluateTimeline, type TimelinePoint, type TimelineStage } from "../lib/geo/timeline";
 
 const FIRST_PANEL_METRICS: StatisticMetric[] = [
@@ -59,6 +61,10 @@ export interface OverlayScenario {
   watermark: boolean;
   elevationScale?: number;
   chapterCardScale?: number;
+  photo?: boolean;
+  finale?: boolean;
+  colorLegend?: boolean;
+  followCamera?: boolean;
 }
 
 export function scenarioKey(s: OverlayScenario): string {
@@ -74,8 +80,10 @@ export function scenarioKey(s: OverlayScenario): string {
 
 export function solveScenario(s: OverlayScenario): StageLayoutSolution {
   const spec = createDefaultRenderSpecV2();
-  spec.camera_mode = "fit-track";
+  spec.camera_mode = s.followCamera ? "follow-marker" : "fit-track";
   spec.elevation_chart_overlay = s.elevation;
+  spec.show_finale_poster = s.finale ?? false;
+  if (s.colorLegend) spec.color_by = "speed";
   spec.show_chapter_cards = s.chapterCard;
   if (s.elevationScale !== undefined) spec.elevation_chart_scale = s.elevationScale;
   if (s.chapterCardScale !== undefined) spec.chapter_card_scale = s.chapterCardScale;
@@ -97,8 +105,12 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
     viewportW: s.width,
     viewportH: s.height,
     isPreview: s.watermark,
-    hasActivePhoto: false,
+    hasActivePhoto: s.photo ?? false,
     hasActiveChapterCard: s.chapterCard,
+    hasActiveFinalePoster: s.finale ?? false,
+    followCamera: s.followCamera
+      ? { center: [0.58, 0.28], zoom: 11, pitch: 30, bearing: 10 }
+      : undefined,
   });
 }
 
@@ -133,4 +145,57 @@ export function landscapeScenarios(): OverlayScenario[] {
     }
   }
   return out;
+}
+
+export function frameOf(preset: (typeof RESOLUTION_PRESETS)[number]): { width: number; height: number } {
+  const parsed = parseResolutionPreset(preset);
+  if (!parsed) throw new Error(`bad preset ${preset}`);
+  return parsed;
+}
+
+export function insideFrame(rect: Rect, width: number, height: number): boolean {
+  return rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height;
+}
+
+export function drawnRects(layout: StageLayoutSolution): [string, Rect][] {
+  const rects: [string, Rect][] = [];
+  layout.huds.forEach((hud, index) => {
+    if (hud) rects.push([`panel${index}`, hud.rect]);
+  });
+  const add = (name: string, rect: Rect | null | undefined) => {
+    if (rect) rects.push([name, rect]);
+  };
+  add("elevation", layout.elevation?.rect);
+  add("chapterCard", layout.chapterCard?.rect);
+  add("photoCard", layout.photoCard?.rect);
+  add("colorLegend", layout.colorLegend?.rect);
+  add("finalePoster", layout.finalePoster?.rect);
+  add("watermark", layout.watermarkRect);
+  return rects;
+}
+
+export function overlappingPairs(layout: StageLayoutSolution): string[] {
+  const rects = drawnRects(layout);
+  const pairs: string[] = [];
+  for (let i = 0; i < rects.length; i++) {
+    for (let j = i + 1; j < rects.length; j++) {
+      if (rectsIntersect(rects[i]![1], rects[j]![1])) pairs.push(`${rects[i]![0]} x ${rects[j]![0]}`);
+    }
+  }
+  return pairs;
+}
+
+export function scenarioLabel(s: OverlayScenario): string {
+  return [
+    `${s.width}x${s.height}`,
+    s.firstPanel,
+    s.secondPanel ?? "-",
+    `elev ${s.elevationScale}`,
+    `chapter ${s.chapterCardScale}`,
+    s.watermark ? "wm" : "-",
+    s.photo ? "photo" : "-",
+    s.colorLegend ? "legend" : "-",
+    s.followCamera ? "follow" : "fit",
+    s.finale ? "finale" : "-",
+  ].join("|");
 }

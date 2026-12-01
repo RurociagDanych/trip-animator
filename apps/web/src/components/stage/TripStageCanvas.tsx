@@ -2430,9 +2430,8 @@ export function TripStageCanvas({
           style={{
             left: `${layout.elevation.rect.x}px`,
             top: `${layout.elevation.rect.y}px`,
-            width: `${layout.elevation.rect.width / layout.elevation.scale}px`,
             transform: layout.elevation.scale === 1 ? undefined : `scale(${layout.elevation.scale})`,
-            transformOrigin: "top left",
+            transformOrigin: layout.elevation.scale === 1 ? undefined : "top left",
           }}
         >
           <div className="mb-1 flex items-center justify-between gap-3 text-[10px] leading-none">
