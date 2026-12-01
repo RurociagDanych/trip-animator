@@ -247,6 +247,29 @@ describe("chapter card fitting", () => {
 });
 
 describe("elevation chart and photo card", () => {
+  it.each([
+    ["720x720 top and bottom panels, chart 1.8, color legend", "top", "bottom", 1.8, false],
+    ["720x720 bottom and left panels, chart 1.5, color legend, watermark", "bottom", "left", 1.5, true],
+  ] as const)(
+    "keeps the photo card off panels and the legend when the chart takes its corner: %s",
+    (_name, firstPanel, secondPanel, elevationScale, watermark) => {
+      const layout = solveScenario({
+        width: 720,
+        height: 720,
+        firstPanel,
+        secondPanel,
+        elevation: true,
+        chapterCard: false,
+        watermark,
+        photo: true,
+        colorLegend: true,
+        elevationScale,
+      });
+      expect(layout.photoCard).not.toBeNull();
+      expect(overlappingPairs(layout)).toEqual([]);
+    },
+  );
+
   it("keeps a scaled-up elevation chart off the photo card", () => {
     const layout = solveScenario({
       width: 720,
