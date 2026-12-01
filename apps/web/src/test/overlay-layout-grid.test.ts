@@ -18,6 +18,9 @@ const GRID_CHAPTER_SCALES = [0.5, 1, 1.5, 2];
 // free place. Measured on this grid: 1,144 overlaps with panels or photo cards; origin/main had
 // 12,160 on 720x720, 720x900 and 720x1280.
 const MAX_POSTER_OVERLAPS = 1_144;
+// Measured on this grid. A rise means the solver dropped a free position and hides instead.
+const MAX_HIDDEN_ELEVATIONS = 4_034;
+const MAX_HIDDEN_CHAPTER_CARDS = 7_016;
 
 interface GridFindings {
   scenarios: number;
@@ -25,6 +28,9 @@ interface GridFindings {
   overlaps: string[];
   chapterBelowFloor: string[];
   chapterResizedByPhoto: string[];
+  elevationHiddenWithoutPoster: string[];
+  hiddenElevations: number;
+  hiddenChapterCards: number;
 }
 
 let gridFindings: GridFindings | null = null;
@@ -41,6 +47,9 @@ function solveGrid(): GridFindings {
     overlaps: [],
     chapterBelowFloor: [],
     chapterResizedByPhoto: [],
+    elevationHiddenWithoutPoster: [],
+    hiddenElevations: 0,
+    hiddenChapterCards: 0,
   };
   for (const preset of RESOLUTION_PRESETS) {
     const { width, height } = frameOf(preset);
@@ -79,6 +88,11 @@ function solveGrid(): GridFindings {
                       if (layout.chapterCard && layout.chapterCard.scale < MIN_CHAPTER_CARD_SCALE) {
                         findings.chapterBelowFloor.push(`${label}: ${layout.chapterCard.scale}`);
                       }
+                      if (!layout.elevation) {
+                        findings.hiddenElevations++;
+                        if (!finale) findings.elevationHiddenWithoutPoster.push(label);
+                      }
+                      if (!layout.chapterCard) findings.hiddenChapterCards++;
                       chapterScales.push(layout.chapterCard?.scale ?? null);
                     }
                     const [withoutPhoto, withPhoto] = chapterScales;
@@ -124,6 +138,16 @@ describe("exhaustive overlay grid over every export resolution", () => {
 
   it("never draws the chapter card below 0.6", () => {
     expectNone(solveGrid().chapterBelowFloor);
+  });
+
+  it("never hides the elevation chart unless a finale poster covers it", () => {
+    expectNone(solveGrid().elevationHiddenWithoutPoster);
+  });
+
+  it("hides the chart and chapter card no more often than measured", () => {
+    const { hiddenElevations, hiddenChapterCards } = solveGrid();
+    expect(hiddenElevations).toBeLessThanOrEqual(MAX_HIDDEN_ELEVATIONS);
+    expect(hiddenChapterCards).toBeLessThanOrEqual(MAX_HIDDEN_CHAPTER_CARDS);
   });
 
   it("keeps the chapter card size when only the photo card changes", () => {

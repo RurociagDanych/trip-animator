@@ -91,8 +91,6 @@ describe("overlay scale in the layout solver", () => {
     expect(layout.chapterCard!.scale).toBeLessThan(2 * 1.6);
     expect(estimateElevationOverlaySize().width * layout.elevation!.scale).toBeLessThanOrEqual(720);
   });
-
-  
 });
 
 describe("finale poster placement", () => {
@@ -108,6 +106,8 @@ describe("finale poster placement", () => {
       finale: true,
     });
     expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 900));
+    expect(layout.elevation).not.toBeNull();
+    expect(layout.chapterCard).not.toBeNull();
     expect(overlappingPairs(layout)).toEqual([]);
   });
 
@@ -124,6 +124,7 @@ describe("finale poster placement", () => {
       finale: true,
     });
     expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 720));
+    expect(layout.chapterCard).not.toBeNull();
     expect(overlappingPairs(layout)).toEqual([]);
   });
 
@@ -231,6 +232,7 @@ describe("elevation chart and photo card", () => {
       elevationScale: 2,
     });
     expect(layout.photoCard).not.toBeNull();
+    expect(layout.elevation).not.toBeNull();
     expect(overlappingPairs(layout)).toEqual([]);
   });
 });
