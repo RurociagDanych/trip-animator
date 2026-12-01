@@ -274,14 +274,25 @@ def test_enqueue_gives_up_on_a_slow_store_within_the_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     state, origin = fake_store
-    state.delay_s = 2.0
     monkeypatch.setattr(marked_trails, "POINTER_TIMEOUT_S", 0.2)
-    h = _harness(make_harness, origin)
-
+    fast = _Project(_harness(make_harness, origin), sample_gpx)
+    project = _Project(_harness(make_harness, origin), sample_gpx)
     started = time.monotonic()
-    job = _enqueue(h, sample_gpx, {"marked_trail_types": ["hiking"]}, "pin-slow-00001")
+    fast.enqueue({"marked_trail_types": ["hiking"]}, "pin-fast-00001")
+    baseline_s = time.monotonic() - started
 
-    assert time.monotonic() - started < 1.8
+    marked_trails.clear_pin_cache()
+    state.delay_s = 2.0
+    state.requests.clear()
+    started = time.monotonic()
+    response = project.enqueue({"marked_trail_types": ["hiking"]}, "pin-slow-00001")
+
+    # Compared with a fast-store enqueue, so a slow CI runner does not count as a slow store.
+    assert time.monotonic() - started - baseline_s < 1.0
+    assert state.requests
+    with project.h.session_factory() as db:
+        job = db.get(RenderJob, uuid.UUID(response.json()["id"]))
+        assert job is not None
     assert job.status == "queued"
     assert "marked_trails_pin" not in job.spec_json
 
