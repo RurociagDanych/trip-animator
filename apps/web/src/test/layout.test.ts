@@ -1079,4 +1079,99 @@ describe("chapter card position", () => {
     expect(overlappingPairs(layout)).toEqual([]);
   });
 
+
+  describe("crowded frames", () => {
+    const crowded: OverlayScenario = {
+      width: 720,
+      height: 720,
+      firstPanel: "top",
+      secondPanel: "top",
+      chart: { panel: "second", side: "left", scale: 0.5 },
+      chapterCard: true,
+      chapterCardScale: 2,
+      chapterCardPosition: "top",
+      watermark: false,
+      photo: true,
+      mapCredits: SHORT_MAP_CREDITS,
+    };
+
+    it("drops the chapter card when the photo card can only avoid it by overlapping it", () => {
+      const layout = solveScenario(crowded);
+      const withoutCards = solveScenario({ ...crowded, chapterCard: false });
+      expect(layout.chapterCard).toBeNull();
+      expect(layout.photoCard!.rect).toEqual(withoutCards.photoCard!.rect);
+      expect(overlappingPairs(layout)).toEqual([]);
+    });
+
+    it("drops the chapter card when the photo card would otherwise land on a fixed obstacle", () => {
+      const withLegend = { ...crowded, colorLegend: true };
+      const layout = solveScenario(withLegend);
+      const withoutCards = solveScenario({ ...withLegend, chapterCard: false });
+      expect(layout.chapterCard).toBeNull();
+      expect(layout.photoCard!.rect).toEqual(withoutCards.photoCard!.rect);
+      expect(overlappingPairs(layout)).toEqual([]);
+    });
+  });
+
+  it("stacks a top card 12 px below the color legend that sits under it", () => {
+    const { layout, rect } = solveCard({
+      width: 1080,
+      height: 1080,
+      chapterCardPosition: "top",
+      firstPanel: "left",
+      chapterCardScale: 1,
+      colorLegend: true,
+    });
+    const legend = layout.colorLegend!.rect;
+    expect(rect.x < legend.x + legend.width && legend.x < rect.x + rect.width).toBe(true);
+    expect(rect.y).toBe(legend.y + legend.height + GAP);
+  });
+
+  it("stacks a top card 12 px below a watermark that moved to the top edge", () => {
+    const { layout, rect } = solveCard({
+      width: 720,
+      height: 720,
+      chapterCardPosition: "top",
+      firstPanel: "bottom",
+      secondPanel: "bottom",
+      watermark: true,
+      mapCredits: SHORT_MAP_CREDITS,
+    });
+    const mark = layout.watermarkRect!;
+    expect(mark.y).toBe(EDGE);
+    expect(rect.y).toBe(mark.y + mark.height + GAP);
+  });
+
+  it("recomputes the stack for the shrunk card size", () => {
+    const { layout, rect } = solveCard({
+      width: 1080,
+      height: 1080,
+      chapterCardPosition: "top",
+      firstPanel: "top",
+      secondPanel: "top",
+      chart: { panel: "first", side: "left", scale: 0.5 },
+      chapterCardScale: 2,
+      colorLegend: true,
+    });
+    const legend = layout.colorLegend!.rect;
+    const unshrunkScale = 2 * 1.6;
+    expect(layout.chapterCard!.scale).toBeLessThan(unshrunkScale);
+    expect(rect.y).toBe(legend.y + legend.height + GAP);
+    for (const hud of layout.huds) expect(rectsIntersect(rect, hud!.rect)).toBe(false);
+    expect(rectsIntersect(rect, legend)).toBe(false);
+  });
+
+  it("anchors a bottom card to the edge when the only bottom panel was moved to a rail", () => {
+    const { layout, rect } = solveCard({
+      width: 720,
+      height: 720,
+      chapterCardPosition: "bottom",
+      firstPanel: "left",
+      secondPanel: "bottom",
+      mapCredits: SHORT_MAP_CREDITS,
+    });
+    expect(layout.huds[1]!.slot).toBe("right-center");
+    expect(rect.y + rect.height).toBe(layout.mapCreditRect!.y - GAP);
+  });
+
 });
