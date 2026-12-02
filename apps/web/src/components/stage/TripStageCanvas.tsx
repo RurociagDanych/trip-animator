@@ -254,11 +254,71 @@ function awaitNextAnimationFrames(count = 2): Promise<void> {
   });
 }
 
+interface InterleavedDeckLike {
+  isInitialized?: boolean;
+  layerManager?: {
+    updateLayers?: () => void;
+  };
+  needsRedraw?: (opts?: { clearRedrawFlags?: boolean }) => unknown;
+}
+
+interface MapLibreInternalLike {
+  _placementDirty?: boolean;
+  style?: {
+    placement?: {
+      stale?: boolean;
+    };
+    pauseablePlacement?: {
+      isDone?: () => boolean;
+    };
+  };
+  getTerrain?: () => unknown;
+  painter?: {
+    terrainFacilitator?: {
+      depthDirty?: boolean;
+    };
+  };
+}
+
+function syncInterleavedDeck(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
+  const deck =
+    (overlay as unknown as { _deck?: InterleavedDeckLike } | null)?._deck ??
+    (map as unknown as { __deck?: InterleavedDeckLike }).__deck;
+  if (!deck) {
+    return true;
+  }
+  if (deck.isInitialized === false) {
+    return false;
+  }
+  deck.layerManager?.updateLayers?.();
+  deck.needsRedraw?.({ clearRedrawFlags: true });
+  return true;
+}
+
+function isMapPlacementSettled(map: MapLibreMap): boolean {
+  const internal = map as unknown as MapLibreInternalLike;
+  return (
+    !internal._placementDirty &&
+    !internal.style?.placement?.stale &&
+    (internal.style?.pauseablePlacement?.isDone?.() ?? true)
+  );
+}
+
+function markTerrainDepthDirty(map: MapLibreMap): void {
+  const internal = map as unknown as MapLibreInternalLike;
+  if (
+    typeof internal.getTerrain === "function" &&
+    internal.getTerrain() &&
+    internal.painter?.terrainFacilitator
+  ) {
+    internal.painter.terrainFacilitator.depthDirty = true;
+  }
+}
+
 function sync3dBuildingsAndSky(
   map: MapLibreMap,
   enable3d: boolean,
   terrainExaggeration = 1.4,
-  mapStyle?: RenderSpecV2["map_style"],
 ): void {
   try {
     if (!map.isStyleLoaded()) {
@@ -269,7 +329,7 @@ function sync3dBuildingsAndSky(
       return;
     }
 
-    const wantTerrain = enable3d || mapStyle === "topo-relief";
+    const wantTerrain = enable3d;
     const terrainCapable = map as unknown as {
       getSource?: (id: string) => unknown;
       addSource?: (id: string, spec: unknown) => void;
@@ -1601,15 +1661,13 @@ export function TripStageCanvas({
   const terrain3dStateRef = useRef({
     is3dActive,
     terrainExaggeration: spec.terrain_exaggeration,
-    mapStyle: spec.map_style,
   });
   useLayoutEffect(() => {
     terrain3dStateRef.current = {
       is3dActive,
       terrainExaggeration: spec.terrain_exaggeration,
-      mapStyle: spec.map_style,
     };
-  }, [is3dActive, spec.terrain_exaggeration, spec.map_style]);
+  }, [is3dActive, spec.terrain_exaggeration]);
 
   useLayoutEffect(() => {
     const container = mapContainerRef.current;
@@ -1679,7 +1737,7 @@ export function TripStageCanvas({
 
     map.on("style.load", () => {
       const current = terrain3dStateRef.current;
-      sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration, current.mapStyle);
+      sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration);
     });
 
     mapReadyPromiseRef.current = new Promise<void>((resolve) => {
@@ -1691,7 +1749,7 @@ export function TripStageCanvas({
       const timer = window.setTimeout(done, 8000);
       map.once("load", () => {
         const current = terrain3dStateRef.current;
-        sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration, current.mapStyle);
+        sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration);
         map.once("idle", () => {
           window.clearTimeout(timer);
           done();
@@ -1754,8 +1812,8 @@ export function TripStageCanvas({
     if (!map) {
       return;
     }
-    sync3dBuildingsAndSky(map, is3dActive, spec.terrain_exaggeration, spec.map_style);
-  }, [is3dActive, spec.terrain_exaggeration, spec.map_style]);
+    sync3dBuildingsAndSky(map, is3dActive, spec.terrain_exaggeration);
+  }, [is3dActive, spec.terrain_exaggeration]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2078,8 +2136,6 @@ export function TripStageCanvas({
     [matchedPhotos],
   );
 
-  const hasStageCameraOverrides = Object.keys(spec.stage_camera_overrides ?? {}).length > 0;
-
   useImperativeHandle(
     controllerRef,
     () => ({
@@ -2089,11 +2145,18 @@ export function TripStageCanvas({
         await settlementControllerRef.current?.waitForSync(initial ? 5000 : 1200);
         signal.throwIfAborted();
         const map = mapRef.current;
-        const deadline = performance.now() + (initial ? 8000 : 1200);
+        const deadline = performance.now() + (initial ? 8000 : 4000);
         while (map && mapRef.current === map) {
           signal.throwIfAborted();
+          const deckReady = syncInterleavedDeck(map, overlayRef.current);
+          markTerrainDepthDirty(map);
           map.redraw();
-          if ((map.loaded() && map.areTilesLoaded()) || performance.now() >= deadline) break;
+          if (
+            (map.loaded() && map.areTilesLoaded() && deckReady && isMapPlacementSettled(map)) ||
+            performance.now() >= deadline
+          ) {
+            break;
+          }
           await new Promise<void>((resolve) => window.setTimeout(resolve, 32));
         }
         await photosReady;
@@ -2106,7 +2169,7 @@ export function TripStageCanvas({
         ]);
         await awaitNextAnimationFrames(2);
       },
-      waitForFrameSettle: async (cameraChanged = true) => {
+      waitForFrameSettle: async () => {
         const map = mapRef.current;
         if (!map) {
           await awaitNextAnimationFrames(1);
@@ -2125,9 +2188,10 @@ export function TripStageCanvas({
           }, 1200);
           map.once("render", onRender);
         });
+        syncInterleavedDeck(map, overlayRef.current);
+        markTerrainDepthDirty(map);
         map.triggerRepaint();
         await rendered;
-        const settlementLayersChanged = settlementLayersChangedRef.current;
         settlementLayersChangedRef.current = false;
         const areTilesLoaded =
           typeof map.areTilesLoaded === "function" ? map.areTilesLoaded() : true;
@@ -2136,44 +2200,25 @@ export function TripStageCanvas({
           typeof map.areTilesLoaded === "function" &&
           map.loaded() &&
           areTilesLoaded;
-        if (tilesCached) {
+        if (tilesCached && isMapPlacementSettled(map)) {
           return;
         }
-        const terrainReliefEnabled = Boolean(spec.show_contour_lines || spec.show_hillshade);
-        const settleTimeoutMs = terrainReliefEnabled ? 4000 : 1200;
-        if (
-          (terrainReliefEnabled && !areTilesLoaded) ||
-          cameraChanged ||
-          settlementLayersChanged ||
-          spec.camera_mode === "follow-marker" ||
-          spec.camera_preset !== "flat" ||
-          (spec.camera_keyframes?.length ?? 0) > 0 ||
-          hasStageCameraOverrides
-        ) {
-          await new Promise<void>((resolve) => {
-            const onIdle = () => {
-              window.clearTimeout(timeout);
-              resolve();
-            };
-            const timeout = window.setTimeout(() => {
-              map.off("idle", onIdle);
-              resolve();
-            }, settleTimeoutMs);
-            map.once("idle", onIdle);
-          });
-        }
+        await new Promise<void>((resolve) => {
+          const onIdle = () => {
+            window.clearTimeout(timeout);
+            resolve();
+          };
+          const timeout = window.setTimeout(() => {
+            map.off("idle", onIdle);
+            resolve();
+          }, 4000);
+          map.once("idle", onIdle);
+        });
+        syncInterleavedDeck(map, overlayRef.current);
         await awaitNextAnimationFrames(1);
       },
     }),
-    [
-      spec.camera_mode,
-      spec.camera_preset,
-      spec.camera_keyframes?.length,
-      spec.show_contour_lines,
-      spec.show_hillshade,
-      hasStageCameraOverrides,
-      photoUrlsKey,
-    ],
+    [photoUrlsKey],
   );
 
   const chartPanelIndex = spec.statistics_panels.findIndex(

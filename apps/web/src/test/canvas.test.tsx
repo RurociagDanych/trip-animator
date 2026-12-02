@@ -39,9 +39,15 @@ const mockState = vi.hoisted(() => ({
   bearing: 0,
   loaded: true,
   areTilesLoaded: true,
+  deckInitialized: true,
+  placementDirty: false,
+  placementStale: false,
   moveOnCount: 0,
   idleOnceCount: 0,
   redrawCount: 0,
+  callOrder: [] as string[],
+  needsRedrawCalls: [] as Array<{ clearRedrawFlags?: boolean } | undefined>,
+  setTerrainCalls: [] as unknown[],
   emit: null as ((event: string) => void) | null,
 }));
 
@@ -87,6 +93,16 @@ vi.mock("maplibre-gl", () => {
       };
     }
 
+    get _placementDirty() {
+      return mockState.placementDirty;
+    }
+    style = {
+      placement: {
+        get stale() {
+          return mockState.placementStale;
+        },
+      },
+    };
     setStyle() {}
     addControl() {}
     removeControl() {}
@@ -111,7 +127,9 @@ vi.mock("maplibre-gl", () => {
       return undefined;
     }
     addSource() {}
-    setTerrain() {}
+    setTerrain(terrain: unknown) {
+      mockState.setTerrainCalls.push(terrain);
+    }
     setSky() {}
     getContainer() {
       return { clientWidth: 1280, clientHeight: 720 };
@@ -150,9 +168,11 @@ vi.mock("maplibre-gl", () => {
       return mockState.bearing;
     }
     triggerRepaint() {
+      mockState.callOrder.push("map.triggerRepaint");
       requestAnimationFrame(() => mockState.emit?.("render"));
     }
     redraw() {
+      mockState.callOrder.push("map.redraw");
       mockState.redrawCount += 1;
       mockState.emit?.("render");
     }
@@ -198,6 +218,20 @@ vi.mock("maplibre-gl", () => {
 
 vi.mock("@deck.gl/mapbox", () => {
   class MockMapboxOverlay {
+    _deck = {
+      get isInitialized() {
+        return mockState.deckInitialized;
+      },
+      layerManager: {
+        updateLayers: () => {
+          mockState.callOrder.push("deck.updateLayers");
+        },
+      },
+      needsRedraw: (opts?: { clearRedrawFlags?: boolean }) => {
+        mockState.needsRedrawCalls.push(opts);
+        mockState.callOrder.push("deck.needsRedraw");
+      },
+    };
     setProps() {}
     finalize() {}
   }
@@ -320,8 +354,15 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     mockState.bearing = 0;
     mockState.loaded = true;
     mockState.areTilesLoaded = true;
+    mockState.deckInitialized = true;
+    mockState.placementDirty = false;
+    mockState.placementStale = false;
     mockState.moveOnCount = 0;
     mockState.idleOnceCount = 0;
+    mockState.redrawCount = 0;
+    mockState.callOrder = [];
+    mockState.needsRedrawCalls = [];
+    mockState.setTerrainCalls = [];
     mockState.emit = null;
 
     globalThis.WebGL2RenderingContext = class {} as typeof WebGL2RenderingContext;
@@ -758,8 +799,246 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     await pending;
 
     rerender(frame(0.9));
+    let stillUnsettled = false;
+    const pendingStillUnloaded = controllerRef.current!.waitForFrameSettle(false).then(() => {
+      stillUnsettled = true;
+    });
+    await vi.waitFor(() => expect(mockState.idleOnceCount).toBe(idleCount + 2));
+    expect(stillUnsettled).toBe(false);
+    mockState.areTilesLoaded = true;
+    mockState.emit?.("idle");
+    await pendingStillUnloaded;
+    expect(stillUnsettled).toBe(true);
+
+    rerender(frame(0.95));
     await controllerRef.current!.waitForFrameSettle(false);
-    expect(mockState.idleOnceCount).toBe(idleCount + 1);
+    expect(mockState.idleOnceCount).toBe(idleCount + 2);
+  });
+
+  it("flushes interleaved deck layers and redraw flags strictly before map.redraw during local export without rAF", async () => {
+    const controllerRef = createRef<TripStageCanvasHandle | null>();
+    render(
+      <TripStageCanvas
+        stages={[makeStage()]}
+        spec={createDefaultRenderSpecV2()}
+        progressRatio={0.5}
+        durationS={20}
+        travelDurationS={20}
+        controllerRef={controllerRef}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
+    mockState.callOrder = [];
+    mockState.needsRedrawCalls = [];
+    try {
+      await controllerRef.current!.redrawForLocalExport(new AbortController().signal);
+      expect(mockState.callOrder).toEqual(["deck.updateLayers", "deck.needsRedraw", "map.redraw"]);
+      expect(mockState.needsRedrawCalls).toEqual([{ clearRedrawFlags: true }]);
+      expect(raf).not.toHaveBeenCalled();
+    } finally {
+      raf.mockRestore();
+    }
+  });
+
+  it("polls redrawForLocalExport while interleaved deck is not initialized even when tiles are loaded", async () => {
+    const controllerRef = createRef<TripStageCanvasHandle | null>();
+    render(
+      <TripStageCanvas
+        stages={[makeStage()]}
+        spec={createDefaultRenderSpecV2()}
+        progressRatio={0.5}
+        durationS={20}
+        travelDurationS={20}
+        controllerRef={controllerRef}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+
+    mockState.loaded = true;
+    mockState.areTilesLoaded = true;
+    mockState.deckInitialized = false;
+    mockState.redrawCount = 0;
+    mockState.callOrder = [];
+    mockState.needsRedrawCalls = [];
+
+    let completed = false;
+    const pending = controllerRef.current!
+      .redrawForLocalExport(new AbortController().signal)
+      .then(() => {
+        completed = true;
+      });
+
+    await vi.waitFor(() => expect(mockState.redrawCount).toBeGreaterThanOrEqual(2));
+    expect(completed).toBe(false);
+    expect(mockState.callOrder).not.toContain("deck.updateLayers");
+    expect(mockState.callOrder).not.toContain("deck.needsRedraw");
+
+    mockState.deckInitialized = true;
+    await pending;
+    expect(completed).toBe(true);
+    expect(mockState.needsRedrawCalls).toEqual([{ clearRedrawFlags: true }]);
+    expect(mockState.callOrder.slice(-3)).toEqual([
+      "deck.updateLayers",
+      "deck.needsRedraw",
+      "map.redraw",
+    ]);
+  });
+
+  it("waits in redrawForLocalExport while map placement is dirty or stale even when tiles are loaded", async () => {
+    const controllerRef = createRef<TripStageCanvasHandle | null>();
+    render(
+      <TripStageCanvas
+        stages={[makeStage()]}
+        spec={createDefaultRenderSpecV2()}
+        progressRatio={0.5}
+        durationS={20}
+        travelDurationS={20}
+        controllerRef={controllerRef}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+
+    for (const flag of ["placementDirty", "placementStale"] as const) {
+      mockState.loaded = true;
+      mockState.areTilesLoaded = true;
+      mockState[flag] = true;
+      mockState.redrawCount = 0;
+
+      let settled = false;
+      const pending = controllerRef.current!
+        .redrawForLocalExport(new AbortController().signal)
+        .then(() => {
+          settled = true;
+        });
+
+      await vi.waitFor(() => expect(mockState.redrawCount).toBeGreaterThanOrEqual(2));
+      expect(settled).toBe(false);
+
+      mockState[flag] = false;
+      await pending;
+      expect(settled).toBe(true);
+    }
+  });
+
+  it("flushes interleaved deck layers before map.triggerRepaint in waitForFrameSettle", async () => {
+    const controllerRef = createRef<TripStageCanvasHandle | null>();
+    render(
+      <TripStageCanvas
+        stages={[makeStage()]}
+        spec={createDefaultRenderSpecV2()}
+        progressRatio={0.5}
+        durationS={20}
+        travelDurationS={20}
+        controllerRef={controllerRef}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+
+    mockState.callOrder = [];
+    mockState.needsRedrawCalls = [];
+    await controllerRef.current!.waitForFrameSettle(true);
+    expect(mockState.callOrder).toEqual([
+      "deck.updateLayers",
+      "deck.needsRedraw",
+      "map.triggerRepaint",
+    ]);
+    expect(mockState.needsRedrawCalls).toEqual([{ clearRedrawFlags: true }]);
+  });
+
+  it("awaits idle in waitForFrameSettle when placement is dirty or stale even with loaded tiles and fixed camera", async () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "fit-track";
+    spec.camera_preset = "flat";
+    const controllerRef = createRef<TripStageCanvasHandle | null>();
+    render(
+      <TripStageCanvas
+        stages={[makeStage()]}
+        spec={spec}
+        progressRatio={0.5}
+        durationS={20}
+        travelDurationS={20}
+        controllerRef={controllerRef}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+
+    for (const flag of ["placementDirty", "placementStale"] as const) {
+      mockState.loaded = true;
+      mockState.areTilesLoaded = true;
+      mockState[flag] = true;
+      const idleBefore = mockState.idleOnceCount;
+
+      let settled = false;
+      const pending = controllerRef.current!.waitForFrameSettle(false).then(() => {
+        settled = true;
+      });
+
+      await vi.waitFor(() => expect(mockState.idleOnceCount).toBe(idleBefore + 1));
+      expect(settled).toBe(false);
+
+      mockState[flag] = false;
+      mockState.emit?.("idle");
+      await pending;
+      expect(settled).toBe(true);
+    }
+  });
+
+  it("does not enable 3D terrain for flat topo-relief when terrain_3d is false and enables it only for 3D camera or terrain", () => {
+    const flatTopoSpec = createDefaultRenderSpecV2();
+    flatTopoSpec.map_style = "topo-relief";
+    flatTopoSpec.terrain_3d = false;
+    flatTopoSpec.camera_preset = "flat";
+    flatTopoSpec.camera_pitch_deg = 0;
+
+    const { rerender } = render(
+      <TripStageCanvas
+        stages={[makeStage()]}
+        spec={flatTopoSpec}
+        progressRatio={0.5}
+        durationS={20}
+        travelDurationS={20}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+
+    act(() => {
+      mockState.emit?.("style.load");
+    });
+
+    expect(mockState.setTerrainCalls.length).toBeGreaterThan(0);
+    expect(mockState.setTerrainCalls.every((call) => call === null)).toBe(true);
+
+    mockState.setTerrainCalls = [];
+    const terrain3dSpec = {
+      ...flatTopoSpec,
+      terrain_3d: true,
+    };
+    rerender(
+      <TripStageCanvas
+        stages={[makeStage()]}
+        spec={terrain3dSpec}
+        progressRatio={0.5}
+        durationS={20}
+        travelDurationS={20}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+
+    expect(mockState.setTerrainCalls).toContainEqual(
+      expect.objectContaining({
+        source: "trip-terrarium-dem",
+        exaggeration: expect.any(Number),
+      }),
+    );
   });
 
   it("smoothly blends street-level zoom and pan across stage boundaries in both follow-marker and fit-track modes without bearing jumps", () => {

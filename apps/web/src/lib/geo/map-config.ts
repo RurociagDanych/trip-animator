@@ -483,6 +483,65 @@ function injectMarkedTrailLayers(
   };
 }
 
+const STABILIZED_SYMBOL_LAYER_IDS = new Set([
+  "waterway_line_label",
+  "water_name_line_label",
+  "water_name_point_label",
+  "water_name",
+]);
+const STABILIZED_LINE_SYMBOL_SOURCE_LAYERS = new Set([
+  "waterway",
+  "water_name",
+  "water",
+  "transportation_name",
+  "transportation",
+]);
+const STABILIZED_LINE_SYMBOL_ID_TOKENS = [
+  "water",
+  "river",
+  "highway",
+  "road",
+  "street",
+  "motorway",
+  "transportation",
+];
+const STABILIZED_LINE_SYMBOL_LAYOUT = {
+  "text-max-angle": 65,
+  "text-padding": 1,
+  "symbol-avoid-edges": false,
+  "text-pitch-alignment": "viewport",
+} as const;
+
+function isStabilizedLineSymbolLayer(candidate: Record<string, unknown>): boolean {
+  if (candidate.type !== "symbol") {
+    return false;
+  }
+  const id = typeof candidate.id === "string" ? candidate.id : "";
+  if (
+    id === CONTOUR_LABEL_LAYER_ID ||
+    (MARKED_TRAILS_LABEL_LAYER_IDS as readonly string[]).includes(id) ||
+    id.startsWith("trip-")
+  ) {
+    return false;
+  }
+  if (STABILIZED_SYMBOL_LAYER_IDS.has(id) || id.startsWith("highway-name-")) {
+    return true;
+  }
+  const layout =
+    candidate.layout && typeof candidate.layout === "object"
+      ? (candidate.layout as Record<string, unknown>)
+      : undefined;
+  if (layout?.["symbol-placement"] !== "line") {
+    return false;
+  }
+  const sourceLayer = typeof candidate["source-layer"] === "string" ? candidate["source-layer"] : "";
+  if (sourceLayer.length > 0 && STABILIZED_LINE_SYMBOL_SOURCE_LAYERS.has(sourceLayer)) {
+    return true;
+  }
+  const loweredId = id.toLowerCase();
+  return STABILIZED_LINE_SYMBOL_ID_TOKENS.some((token) => loweredId.includes(token));
+}
+
 function applyBasemapSanitizers(
   style: StyleSpecification,
   styleId?: MapStylePreset,
@@ -526,6 +585,18 @@ function applyBasemapSanitizers(
         nextLayer.paint = nextPaint;
         changed = true;
       }
+    }
+
+    if (isStabilizedLineSymbolLayer(candidate)) {
+      const existingLayout =
+        candidate.layout && typeof candidate.layout === "object"
+          ? (candidate.layout as Record<string, unknown>)
+          : {};
+      nextLayer.layout = {
+        ...existingLayout,
+        ...STABILIZED_LINE_SYMBOL_LAYOUT,
+      };
+      changed = true;
     }
 
     return (changed ? nextLayer : layer) as StyleSpecification["layers"][number];
@@ -644,6 +715,7 @@ export function buildMapLibreInitOptions(
     deferStyle?: boolean;
   },
 ): MapOptions {
+  const interactive = options?.interactive ?? true;
   return {
     container,
     ...(options?.deferStyle ? {} : { style: resolveMapStyleUrl(styleId) }),
@@ -651,9 +723,9 @@ export function buildMapLibreInitOptions(
     zoom: 11,
     pitch: options?.pitch ?? 0,
     bearing: options?.bearing ?? 0,
-    interactive: options?.interactive ?? true,
+    interactive,
     attributionControl: false,
-    fadeDuration: 0,
+    fadeDuration: interactive ? 200 : 0,
     canvasContextAttributes: {
       preserveDrawingBuffer: true,
       antialias: true,
