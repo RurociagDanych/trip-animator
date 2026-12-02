@@ -111,6 +111,39 @@ describe("Inspector overlay controls", () => {
     expect(onUpdateSpec).toHaveBeenCalledWith({ chapter_card_scale: 0.7 });
   });
 
+  it("shows no chapter card position control while the card toggle is off", () => {
+    renderInspector("hud", createDefaultRenderSpecV2());
+    expect(screen.queryByRole("group", { name: "Stage Chapter Card position" })).not.toBeInTheDocument();
+  });
+
+  it("shows the chapter card position control below the toggle when the card is on", () => {
+    const spec = { ...createDefaultRenderSpecV2(), show_chapter_cards: true };
+    renderInspector("hud", spec);
+    const group = within(screen.getByRole("group", { name: "Overlays" }));
+    const toggle = group.getByRole("checkbox", { name: /Stage Chapter Card$/ });
+    const position = group.getByRole("group", { name: "Stage Chapter Card position" });
+    expect(toggle.compareDocumentPosition(position) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(within(position).getByRole("button", { name: "Bottom" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(position).getByRole("button", { name: "Top" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("updates chapter_card_position from the Top and Bottom buttons", () => {
+    const spec = { ...createDefaultRenderSpecV2(), show_chapter_cards: true };
+    const onUpdateSpec = renderInspector("hud", spec);
+    const position = within(screen.getByRole("group", { name: "Stage Chapter Card position" }));
+    fireEvent.click(position.getByRole("button", { name: "Top" }));
+    expect(onUpdateSpec).toHaveBeenCalledWith({ chapter_card_position: "top" });
+    fireEvent.click(position.getByRole("button", { name: "Bottom" }));
+    expect(onUpdateSpec).toHaveBeenCalledWith({ chapter_card_position: "bottom" });
+  });
+
+  it("marks Top as pressed when the spec stores the top edge", () => {
+    const spec = { ...createDefaultRenderSpecV2(), show_chapter_cards: true, chapter_card_position: "top" as const };
+    renderInspector("hud", spec);
+    const position = within(screen.getByRole("group", { name: "Stage Chapter Card position" }));
+    expect(position.getByRole("button", { name: "Top" })).toHaveAttribute("aria-pressed", "true");
+  });
+
   it("gives the finale poster no slider", () => {
     renderInspector("hud", { ...createDefaultRenderSpecV2(), show_finale_poster: true });
     const group = screen.getByRole("group", { name: "Overlays" });
