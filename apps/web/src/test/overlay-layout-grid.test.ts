@@ -308,26 +308,28 @@ describe("photo card stability while the chapter card fades", () => {
       for (const firstPanel of POSITIONS)
         for (const secondPanel of [null, ...POSITIONS])
           for (const chapterCardPosition of GRID_CHAPTER_POSITIONS)
-            for (const chapterCardScale of GRID_CHAPTER_SCALES) {
-              const scenario: OverlayScenario = {
-                width,
-                height,
-                firstPanel,
-                secondPanel,
-                chapterCard: true,
-                watermark: false,
-                chapterCardScale,
-                chapterCardPosition,
-                photo: true,
-                mapCredits: SHORT_MAP_CREDITS,
-              };
-              scenarios++;
-              const shown = solveScenario(scenario).photoCard?.rect;
-              const hidden = solveScenario({ ...scenario, chapterCardActive: false }).photoCard?.rect;
-              if (JSON.stringify(shown) !== JSON.stringify(hidden)) moved.push(scenarioLabel(scenario));
-            }
+            for (const chapterCardScale of GRID_CHAPTER_SCALES)
+              for (const finale of [false, true]) {
+                const scenario: OverlayScenario = {
+                  width,
+                  height,
+                  firstPanel,
+                  secondPanel,
+                  chapterCard: true,
+                  watermark: false,
+                  chapterCardScale,
+                  chapterCardPosition,
+                  photo: true,
+                  finale,
+                  mapCredits: SHORT_MAP_CREDITS,
+                };
+                scenarios++;
+                const shown = solveScenario(scenario).photoCard?.rect;
+                const hidden = solveScenario({ ...scenario, chapterCardActive: false }).photoCard?.rect;
+                if (JSON.stringify(shown) !== JSON.stringify(hidden)) moved.push(scenarioLabel(scenario));
+              }
     }
-    expect(scenarios).toBeGreaterThan(900);
+    expect(scenarios).toBeGreaterThan(1800);
     expectNone(moved);
   });
 });

@@ -1563,14 +1563,14 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     return null;
   };
   let resolvedFinalePoster = solvePoster();
-  // The photo card was placed around a chapter slot that the poster then hid or that is not drawn,
-  // so it would stay displaced for nothing and could end up under the poster.
+  // The photo card avoids the chapter slot even when no card is drawn there, so it can end up
+  // under the poster. Only that overlap re-places it: card visibility must not move the photo.
   if (
     chapterSlot &&
     !resolvedChapterCard &&
     resolvedPhotoCard &&
     resolvedFinalePoster &&
-    (activeChapter || rectsIntersect(resolvedFinalePoster.rect, resolvedPhotoCard.rect))
+    rectsIntersect(resolvedFinalePoster.rect, resolvedPhotoCard.rect)
   ) {
     resolvedPhotoCard = placePhotoCard(null);
     resolvedFinalePoster = solvePoster();

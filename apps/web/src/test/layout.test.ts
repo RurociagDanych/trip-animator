@@ -1056,6 +1056,27 @@ describe("chapter card position", () => {
     expect(rectsIntersect(rect, panel)).toBe(false);
   });
 
+  it("keeps the photo card in place during the finale whether the chapter card is shown or not", () => {
+    const scenario: OverlayScenario = {
+      width: 720,
+      height: 900,
+      firstPanel: "top",
+      secondPanel: "top",
+      chapterCard: true,
+      chapterCardScale: 2,
+      chapterCardPosition: "bottom",
+      watermark: false,
+      photo: true,
+      followCamera: true,
+      finale: true,
+      mapCredits: LONG_MAP_CREDITS,
+    };
+    const shown = solveScenario({ ...scenario, chapterCardActive: true });
+    const hidden = solveScenario({ ...scenario, chapterCardActive: false });
+    expect(shown.finalePoster).not.toBeNull();
+    expect(shown.photoCard!.rect).toEqual(hidden.photoCard!.rect);
+  });
+
   it.each([true, false])("re-places the photo card when the finale poster hides the chapter card (active %s)", (chapterCardActive) => {
     const scenario: OverlayScenario = {
       chapterCardActive,
