@@ -202,6 +202,7 @@ A VPS deployment exists.
 - [docs/specs/PUBLIC_LAUNCH_AND_CREDITS_SPEC.md](docs/specs/PUBLIC_LAUNCH_AND_CREDITS_SPEC.md): public launch, Google OIDC, Render Credits and Credit Voucher specification.
 - [docs/specs/REMOTE_RENDER_BACKEND_SPEC.md](docs/specs/REMOTE_RENDER_BACKEND_SPEC.md): pluggable Render Backend and AWS Step Functions + Lambda specification.
 - [docs/specs/SUMMIT_NAMES_SPEC.md](docs/specs/SUMMIT_NAMES_SPEC.md): Summit Names from OpenStreetMap in films and the share page specification.
+- [docs/specs/TERRAIN_RELIEF_OVERLAYS_SPEC.md](docs/specs/TERRAIN_RELIEF_OVERLAYS_SPEC.md): Contour Lines and Hillshade map overlays specification.
 - [GLOSSARY.md](GLOSSARY.md): Activity Library, trip playback, render execution and credits terminology.
 - [docs/demo/generate_synthetic_gpx.py](docs/demo/generate_synthetic_gpx.py): generates a synthetic GPX demo track.
 
