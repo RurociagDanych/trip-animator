@@ -1285,7 +1285,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         y = anchors.length > 0 ? Math.min(...anchors.map((rect) => rect.y)) - 12 - chSize.height : safeH - EDGE_MARGIN - chSize.height;
       }
       const rect: Rect = { x, y, width: chSize.width, height: chSize.height };
-      const insideFrame = rect.y >= 0 && rect.y + rect.height <= safeH;
+      const insideFrame = rect.y >= EDGE_MARGIN && rect.y + rect.height <= safeH - EDGE_MARGIN;
       return insideFrame && !obstacles.some((obstacle) => rectsIntersect(rect, obstacle)) ? rect : null;
     };
 
@@ -1463,13 +1463,15 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         [...placedHudRects, ...(resolvedColorLegend ? [resolvedColorLegend.rect] : []), ...cornerObstacles].some(
           (obstacle) => rectsIntersect(rect, obstacle),
         );
+      let withoutChapter: ReturnType<typeof placePhotoCard> | null = null;
       let hideChapter = rectsIntersect(photoRect, chapterSlot.rect);
       if (!hideChapter && hitsFixed(photoRect)) {
-        hideChapter = !hitsFixed(placePhotoCard(null).rect);
+        withoutChapter = placePhotoCard(null);
+        hideChapter = !hitsFixed(withoutChapter.rect);
       }
       if (hideChapter) {
         chapterSlot = null;
-        resolvedPhotoCard = placePhotoCard(null);
+        resolvedPhotoCard = withoutChapter ?? placePhotoCard(null);
       }
     }
   }
