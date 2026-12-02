@@ -1268,17 +1268,19 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       .filter((hud): hud is HudPlacement => hud !== null && slotToPanelPosition(hud.slot) === chapterEdge)
       .map((hud) => hud.rect);
     const placeChapterCard = (chSize: { width: number; height: number }): Rect | null => {
+      const x = Math.round((safeW - chSize.width) / 2);
+      // Corner obstacles (map credit, watermark) stack like panels, but only where they sit under the card.
+      const underCard = (rect: Rect): boolean => rect.x < x + chSize.width && x < rect.x + rect.width;
+      const inChapterHalf = (rect: Rect): boolean =>
+        chapterEdge === "top" ? rect.y + rect.height / 2 < safeH / 2 : rect.y + rect.height / 2 >= safeH / 2;
+      const anchors = [...edgePanelRects, ...cornerObstacles.filter((rect) => inChapterHalf(rect) && underCard(rect))];
       let y: number;
       if (chapterEdge === "top") {
-        y = edgePanelRects.length > 0
-          ? Math.max(...edgePanelRects.map((rect) => rect.y + rect.height)) + 12
-          : EDGE_MARGIN;
+        y = anchors.length > 0 ? Math.max(...anchors.map((rect) => rect.y + rect.height)) + 12 : EDGE_MARGIN;
       } else {
-        y = edgePanelRects.length > 0
-          ? Math.min(...edgePanelRects.map((rect) => rect.y)) - 12 - chSize.height
-          : safeH - EDGE_MARGIN - chSize.height;
+        y = anchors.length > 0 ? Math.min(...anchors.map((rect) => rect.y)) - 12 - chSize.height : safeH - EDGE_MARGIN - chSize.height;
       }
-      const rect: Rect = { x: Math.round((safeW - chSize.width) / 2), y, width: chSize.width, height: chSize.height };
+      const rect: Rect = { x, y, width: chSize.width, height: chSize.height };
       const insideFrame = rect.y >= 0 && rect.y + rect.height <= safeH;
       return insideFrame && !obstacles.some((obstacle) => rectsIntersect(rect, obstacle)) ? rect : null;
     };

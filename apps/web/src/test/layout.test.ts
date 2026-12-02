@@ -26,7 +26,7 @@ import {
   type TimelinePoint,
   type TimelineStage,
 } from "../lib/geo/timeline";
-import { solveScenario, type OverlayScenario } from "./overlay-layout-scenarios";
+import { LONG_MAP_CREDITS, solveScenario, type OverlayScenario } from "./overlay-layout-scenarios";
 
 function holdElevationChart(spec: RenderSpecV2, enabled: boolean): void {
   const holder = spec.statistics_panels.find((panel) => panel.position === "top" || panel.position === "bottom");
@@ -1007,5 +1007,30 @@ describe("chapter card position", () => {
     const bottoms = layout.huds.map((hud) => hud!.rect.y + hud!.rect.height);
     expect(layout.huds.every((hud) => hud!.slot.startsWith("top"))).toBe(true);
     expect(rect.y).toBe(Math.max(...bottoms) + GAP);
+  });
+
+  it("stacks a bottom card above a long map credit with a 12 px gap", () => {
+    const { layout, rect } = solveCard({
+      chapterCardPosition: "bottom",
+      firstPanel: "left",
+      mapCredits: LONG_MAP_CREDITS,
+    });
+    const credit = layout.mapCreditRect!;
+    expect(Math.abs(rect.x - (FRAME_W - rect.width) / 2)).toBeLessThanOrEqual(1);
+    expect(rect.x < credit.x + credit.width && credit.x < rect.x + rect.width).toBe(true);
+    expect(rect.y + rect.height).toBe(credit.y - GAP);
+  });
+
+  it("stacks a bottom card above the higher of a bottom panel and the map credit", () => {
+    const { layout, rect } = solveCard({
+      chapterCardPosition: "bottom",
+      firstPanel: "bottom",
+      mapCredits: LONG_MAP_CREDITS,
+    });
+    const credit = layout.mapCreditRect!;
+    const panel = layout.huds[0]!.rect;
+    expect(rect.y + rect.height).toBe(Math.min(credit.y, panel.y) - GAP);
+    expect(rectsIntersect(rect, credit)).toBe(false);
+    expect(rectsIntersect(rect, panel)).toBe(false);
   });
 });
