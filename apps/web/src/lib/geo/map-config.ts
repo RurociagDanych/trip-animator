@@ -442,9 +442,13 @@ function markedTrailLabelLayer(type: MarkedTrailType, styleId?: MapStylePreset) 
     filter: ["==", ["get", "type"], type],
     layout: {
       "symbol-placement": "line",
+      "symbol-spacing": 350,
       "text-field": ["coalesce", ["get", "ref"], ["get", "name"]],
       "text-font": MARKED_TRAILS_LABEL_FONT,
       "text-size": 11,
+      "text-max-angle": 65,
+      "text-padding": 1,
+      "symbol-avoid-edges": false,
     },
     paint: {
       "text-color": onDark ? "#f3f4f6" : "#1f2937",
@@ -452,6 +456,23 @@ function markedTrailLabelLayer(type: MarkedTrailType, styleId?: MapStylePreset) 
       "text-halo-width": 1.5,
     },
   };
+}
+
+function findMarkedTrailLabelInsertIndex(
+  layers: StyleSpecification["layers"],
+  startIndex: number,
+): number {
+  for (let i = startIndex; i < layers.length; i++) {
+    const layer = layers[i]!;
+    if (
+      layer.type === "symbol" &&
+      layer.id !== CONTOUR_LABEL_LAYER_ID &&
+      !layer.id.startsWith("trip-marked-trails")
+    ) {
+      return i;
+    }
+  }
+  return layers.length;
 }
 
 function injectMarkedTrailLayers(
@@ -463,12 +484,25 @@ function injectMarkedTrailLayers(
   if (!overlay.pmtilesUrl || enabled.length === 0) {
     return style;
   }
-  const lineLayers = enabled.map(markedTrailLineLayer);
-  const labelLayers = enabled.map((type) => markedTrailLabelLayer(type, styleId));
+  const existingIds = new Set(style.layers.map((layer) => layer.id));
+  const lineLayers = enabled
+    .map(markedTrailLineLayer)
+    .filter((layer) => !existingIds.has(layer.id));
+  const labelLayers = enabled
+    .map((type) => markedTrailLabelLayer(type, styleId))
+    .filter((layer) => !existingIds.has(layer.id));
   const layers = [...style.layers];
-  const insertIndex = findPostFeatureSymbolInsertIndex(layers);
-  layers.splice(insertIndex, 0, ...(lineLayers as unknown as StyleSpecification["layers"]));
-  layers.push(...(labelLayers as unknown as StyleSpecification["layers"]));
+  const lineInsertIndex = findPostFeatureSymbolInsertIndex(layers);
+  if (lineLayers.length > 0) {
+    layers.splice(lineInsertIndex, 0, ...(lineLayers as unknown as StyleSpecification["layers"]));
+  }
+  const labelInsertIndex = findMarkedTrailLabelInsertIndex(
+    layers,
+    lineInsertIndex + lineLayers.length,
+  );
+  if (labelLayers.length > 0) {
+    layers.splice(labelInsertIndex, 0, ...(labelLayers as unknown as StyleSpecification["layers"]));
+  }
   return {
     ...style,
     sources: {
@@ -481,6 +515,99 @@ function injectMarkedTrailLayers(
     } as StyleSpecification["sources"],
     layers,
   };
+}
+
+const STABILIZED_LINE_SYMBOL_IDS = new Set([
+  "waterway_line_label",
+  "water_name_line_label",
+]);
+const STABILIZED_POINT_SYMBOL_IDS = new Set([
+  "water_name_point_label",
+  "water_name",
+]);
+const STABILIZED_LINE_SYMBOL_SOURCE_LAYERS = new Set([
+  "waterway",
+  "water_name",
+  "water",
+  "transportation_name",
+  "transportation",
+]);
+const STABILIZED_POINT_SYMBOL_SOURCE_LAYERS = new Set(["mountain_peak"]);
+const STABILIZED_LINE_SYMBOL_ID_TOKENS = [
+  "water",
+  "river",
+  "highway",
+  "road",
+  "street",
+  "motorway",
+  "transportation",
+];
+const STABILIZED_LINE_SYMBOL_LAYOUT = {
+  "text-max-angle": 65,
+  "text-padding": 1,
+  "symbol-avoid-edges": false,
+} as const;
+const STABILIZED_POINT_SYMBOL_LAYOUT = {
+  "text-padding": 1,
+  "symbol-avoid-edges": false,
+  "text-pitch-alignment": "viewport",
+} as const;
+
+function getCandidateLayout(candidate: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (candidate.layout && typeof candidate.layout === "object" && !Array.isArray(candidate.layout)) {
+    return candidate.layout as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function isLineSymbolPlacement(value: unknown): boolean {
+  if (value === "line" || value === "line-center") {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.some((entry) => isLineSymbolPlacement(entry));
+  }
+  return false;
+}
+
+function getStabilizedSymbolLayout(
+  candidate: Record<string, unknown>,
+): Record<string, unknown> | null {
+  if (candidate.type !== "symbol") {
+    return null;
+  }
+  const id = typeof candidate.id === "string" ? candidate.id : "";
+  const loweredId = id.toLowerCase();
+  if (id.startsWith("trip-") || loweredId.includes("shield")) {
+    return null;
+  }
+  const layout = getCandidateLayout(candidate);
+  const placement = layout?.["symbol-placement"];
+  const linePlaced = isLineSymbolPlacement(placement);
+  const sourceLayer =
+    typeof candidate["source-layer"] === "string" ? candidate["source-layer"] : "";
+
+  if (
+    STABILIZED_LINE_SYMBOL_IDS.has(id) ||
+    (loweredId.startsWith("highway-name-") && placement !== "point")
+  ) {
+    return STABILIZED_LINE_SYMBOL_LAYOUT;
+  }
+  if (
+    linePlaced &&
+    ((sourceLayer.length > 0 && STABILIZED_LINE_SYMBOL_SOURCE_LAYERS.has(sourceLayer)) ||
+      STABILIZED_LINE_SYMBOL_ID_TOKENS.some((token) => loweredId.includes(token)))
+  ) {
+    return STABILIZED_LINE_SYMBOL_LAYOUT;
+  }
+  if (
+    !linePlaced &&
+    (STABILIZED_POINT_SYMBOL_IDS.has(id) ||
+      (sourceLayer.length > 0 && STABILIZED_POINT_SYMBOL_SOURCE_LAYERS.has(sourceLayer)))
+  ) {
+    return STABILIZED_POINT_SYMBOL_LAYOUT;
+  }
+  return null;
 }
 
 function applyBasemapSanitizers(
@@ -526,6 +653,16 @@ function applyBasemapSanitizers(
         nextLayer.paint = nextPaint;
         changed = true;
       }
+    }
+
+    const stabilizedLayout = getStabilizedSymbolLayout(candidate);
+    if (stabilizedLayout) {
+      const existingLayout = getCandidateLayout(candidate) ?? {};
+      nextLayer.layout = {
+        ...existingLayout,
+        ...stabilizedLayout,
+      };
+      changed = true;
     }
 
     return (changed ? nextLayer : layer) as StyleSpecification["layers"][number];
@@ -634,6 +771,41 @@ function applyBasemapSanitizers(
   return baseStyle;
 }
 
+export interface MapPixelRatioOptions {
+  viewportWidth: number;
+  viewportHeight: number;
+  renderMode: "interactive" | "deterministic";
+  opticalZoomEnabled: boolean;
+  devicePixelRatio?: number;
+}
+
+export function computeMapPixelRatio(options: MapPixelRatioOptions): number {
+  const w = Math.max(1, Number.isFinite(options.viewportWidth) ? options.viewportWidth : 1);
+  const h = Math.max(1, Number.isFinite(options.viewportHeight) ? options.viewportHeight : 1);
+  const dpr =
+    typeof options.devicePixelRatio === "number" &&
+    Number.isFinite(options.devicePixelRatio) &&
+    options.devicePixelRatio > 0
+      ? options.devicePixelRatio
+      : typeof window !== "undefined" &&
+          Number.isFinite(window.devicePixelRatio) &&
+          window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+  const oversampleFactor = options.opticalZoomEnabled ? 1.5 : 1;
+  const desired =
+    options.renderMode === "deterministic"
+      ? oversampleFactor
+      : Math.min(2.5, Math.max(1, dpr) * oversampleFactor);
+  const maxDim = options.renderMode === "deterministic" ? 3840 : 3072;
+  const maxPixels = options.renderMode === "deterministic" ? 8_294_400 : 6_291_456;
+  const dimCap = Math.min(maxDim / w, maxDim / h);
+  const pixelCap = Math.sqrt(maxPixels / (w * h));
+  const bounded = Math.min(desired, dimCap, pixelCap);
+  const floorRatio = options.renderMode === "deterministic" ? 1 : Math.min(1, dpr);
+  return Math.max(floorRatio, Math.round(bounded * 100) / 100);
+}
+
 export function buildMapLibreInitOptions(
   container: HTMLElement,
   styleId: MapStylePreset,
@@ -642,8 +814,10 @@ export function buildMapLibreInitOptions(
     bearing?: number;
     interactive?: boolean;
     deferStyle?: boolean;
+    pixelRatio?: number;
   },
 ): MapOptions {
+  const interactive = options?.interactive ?? true;
   return {
     container,
     ...(options?.deferStyle ? {} : { style: resolveMapStyleUrl(styleId) }),
@@ -651,9 +825,14 @@ export function buildMapLibreInitOptions(
     zoom: 11,
     pitch: options?.pitch ?? 0,
     bearing: options?.bearing ?? 0,
-    interactive: options?.interactive ?? true,
+    interactive,
     attributionControl: false,
-    fadeDuration: 0,
+    fadeDuration: interactive ? 200 : 0,
+    ...(typeof options?.pixelRatio === "number" &&
+    Number.isFinite(options.pixelRatio) &&
+    options.pixelRatio > 0
+      ? { pixelRatio: options.pixelRatio }
+      : {}),
     canvasContextAttributes: {
       preserveDrawingBuffer: true,
       antialias: true,

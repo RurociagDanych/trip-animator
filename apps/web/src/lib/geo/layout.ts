@@ -22,7 +22,6 @@ export interface ClimbCalloutTarget {
   id: string;
   screenX: number;
   screenY: number;
-  /** Text drawn in the callout; its width sizes the slot. Missing means the minimum width. */
   summitName?: string | null;
   elevLabel?: string;
 }
@@ -68,14 +67,12 @@ export interface HudPlacement {
   rect: Rect;
   slot: HudSlotId;
   scale: number;
-  /** Rows the panel is drawn in; always 1 for side panels. */
   rows: HudRowCount;
 }
 
 export type HudRowCount = 1 | 2;
 
 export interface StageLayoutSolution {
-  /** One entry per `spec.statistics_panels` item, in order; null when that panel is not drawn. */
   huds: (HudPlacement | null)[];
   colorLegend: {
     rect: Rect;
@@ -85,16 +82,8 @@ export interface StageLayoutSolution {
     corner: "top-right" | "bottom-right" | "top-left" | "bottom-left";
     style: PhotoCardStyle;
   } | null;
-  /**
-   * Null when no card is active, when it has no free place at its chosen scale (photo cards can
-   * hide it but never resize it), or while the finale poster covers it.
-   */
   chapterCard: {
     rect: Rect;
-    /**
-     * Factor applied to the unscaled box: user scale x frame factor, reduced when the box had to be
-     * fitted, never below `MIN_CHAPTER_CARD_SCALE`. Photo cards do not affect it.
-     */
     scale: number;
   } | null;
   finalePoster: {
@@ -119,7 +108,6 @@ const MAP_CREDIT_WRAP_SLACK_PX = 60;
 const MAP_CREDIT_SAFETY_PX = 4;
 const MAP_CREDIT_GAP = 8;
 const DEG2RAD = Math.PI / 180;
-// MapLibre standard vertical FOV ~36.87 deg -> cameraToCenterDistance = 1.5 * H
 const CAMERA_DISTANCE_FACTOR = 1.5;
 
 export function rectsIntersect(a: Rect, b: Rect, gap = 0): boolean {
@@ -163,10 +151,6 @@ function roundToStep(value: number, step = 4): number {
   return Math.ceil(value / step) * step;
 }
 
-/**
- * Pure Web Mercator + clockwise bearing + perspective pitch projection
- * matching MapLibre 512px tile scale and asymmetric viewport padding.
- */
 export function projectLngLatToScreen(
   lngLat: readonly [number, number],
   cameraCenter: readonly [number, number],
@@ -176,6 +160,7 @@ export function projectLngLatToScreen(
   viewportW: number,
   viewportH: number,
   padding: ViewportPadding = { top: 0, bottom: 0, left: 0, right: 0 },
+  opticalScale = 1,
 ): ScreenProjection {
   const [lon, latRaw] = lngLat;
   const [cLon, cLatRaw] = cameraCenter;
@@ -220,8 +205,11 @@ export function projectLngLatToScreen(
   const scale = camDist / depth;
   const centerX = padding.left + (viewportW - padding.left - padding.right) / 2;
   const centerY = padding.top + (viewportH - padding.top - padding.bottom) / 2;
-  const sx = centerX + rx * scale;
-  const sy = centerY + ry * Math.cos(pitchRad) * scale;
+  const rawX = centerX + rx * scale;
+  const rawY = centerY + ry * Math.cos(pitchRad) * scale;
+  const effScale = Number.isFinite(opticalScale) && opticalScale > 0 ? opticalScale : 1;
+  const sx = effScale === 1 ? rawX : viewportW / 2 + (rawX - viewportW / 2) * effScale;
+  const sy = effScale === 1 ? rawY : viewportH / 2 + (rawY - viewportH / 2) * effScale;
 
   return {
     x: sx,
@@ -230,51 +218,37 @@ export function projectLngLatToScreen(
   };
 }
 
-/** Unscaled height reserved below a panel for the provider caption, at panel scale 1. */
 export const WEATHER_CAPTION_HEIGHT_PX = 18;
-/** Minimum unscaled width of a panel with a weather metric, so the provider caption fits. */
 export const WEATHER_CAPTION_MIN_WIDTH_PX = 168;
 const WEATHER_CAPTION_FONT_PX = 10;
 
-/** Caption scale divisor: below scale 1 the caption grows in panel units to stay readable. */
 function captionScaleDivisor(scale: number): number {
   return Math.min(1, Math.max(0.01, scale));
 }
 
-/** Factor from on-screen px to unscaled panel px for the caption: 1 at scale 1 and above. */
 export function weatherCaptionUnit(scale: number): number {
   return 1 / captionScaleDivisor(scale);
 }
 
-/** Caption font size in unscaled panel px; on screen it never drops below 10 px. */
 export function weatherCaptionFontPx(scale: number): number {
   return WEATHER_CAPTION_FONT_PX / captionScaleDivisor(scale);
 }
 
-/** Caption box height in unscaled panel px, matching `weatherCaptionFontPx`. */
 export function weatherCaptionHeightUnscaledPx(scale: number): number {
   return WEATHER_CAPTION_HEIGHT_PX / captionScaleDivisor(scale);
 }
 
-/** Minimum unscaled panel width for the caption, widened below scale 1 like the caption font. */
 export function weatherCaptionMinWidthUnscaledPx(scale: number): number {
   return WEATHER_CAPTION_MIN_WIDTH_PX / captionScaleDivisor(scale);
 }
 
 const MONO_ADVANCE_EM = 0.6;
 const WEATHER_GAP_PX = 6;
-// Realistic extremes in either unit mode: "-40°C"/"140°F", "99.9 mm", "199.9 km/h" plus the
-// two-letter compass point. A longer value overflows its reserved width.
 const WEATHER_TEMPERATURE_CHARS = 5;
 const WEATHER_PRECIPITATION_CHARS = 7;
 const WEATHER_WIND_SPEED_CHARS = 10;
 const WEATHER_COMPASS_CHARS = 2;
 
-/**
- * Estimated unscaled value width of one weather metric: the longest value in either unit
- * mode in the monospace value font at `advanceEm` per character, plus its icon or arrow.
- * Null for other metrics.
- */
 export function estimateWeatherMetricWidth(
   metric: StatisticMetric,
   valueFontSize: number,
@@ -297,12 +271,8 @@ export function estimateWeatherMetricWidth(
   }
 }
 
-/** Portrait and square frames draw the panel this much larger than landscape frames. */
 export const NARROW_FRAME_HUD_SCALE = 1.6;
 
-// Longest realistic value of each other metric in monospace characters, in either unit mode:
-// "Jan 28, 2026", "23:59:59", "Day 100", "999:59:59", "199.9 km/h", "29029 ft", "9999.9 km",
-// "-23.5%", "199 bpm", "1999 W", "9839 ft/h". A longer value overflows its reserved width.
 const METRIC_VALUE_CHARS: Partial<Record<StatisticMetric, number>> = {
   date: 12,
   time: 8,
@@ -318,9 +288,6 @@ const METRIC_VALUE_CHARS: Partial<Record<StatisticMetric, number>> = {
   vam: 9,
 };
 
-// Width of each metric label (see METRIC_LABELS in StatisticsHud) in em of the label font,
-// measured in Chromium with Noto Sans, the worker's sans font. Labels set the cell width at
-// small text sizes, where the label font stops at 9 px, and for "Temperature".
 const METRIC_LABEL_EM: Record<StatisticMetric, number> = {
   date: 2.22,
   time: 4.81,
@@ -340,15 +307,9 @@ const METRIC_LABEL_EM: Record<StatisticMetric, number> = {
   "weather-precipitation": 5.94,
 };
 
-// Advance of the value font (Noto Mono with the panel's tight tracking), measured in Chromium.
 const HUD_VALUE_ADVANCE_EM = 0.576;
-// Widest activity short label ("Gravel/MTB") in em of the semibold chip font, measured in
-// Chromium with Noto Sans.
 const ACTIVITY_CHIP_LABEL_EM = 5.59;
-// Chip padding (2 x 10 px), border (2 x 1 px) and the gap between icon and label (6 px).
 const ACTIVITY_CHIP_FRAME_PX = 28;
-// Reserve on top of the measured widths for a panel with a chart, which is drawn at exactly its
-// rect and so cannot grow past it when another browser or font version draws wider text.
 const HUD_TEXT_SAFETY = 1.05;
 
 function hudLabelFontSize(valueFontSize: number): number {
@@ -369,25 +330,18 @@ function activityChipDrawnWidth(textSize: number): number {
   return ACTIVITY_CHIP_FRAME_PX + iconSize + ACTIVITY_CHIP_LABEL_EM * Math.max(10, labelFontSize);
 }
 
-/**
- * Unscaled width reserved for one metric cell in a top or bottom panel: the wider of its label
- * and its longest realistic value, plus the safety reserve.
- */
 export function estimateMetricCellWidth(metric: StatisticMetric, textSize: number): number {
   return Math.ceil(metricCellDrawnWidth(metric, textSize) * HUD_TEXT_SAFETY);
 }
 
-/** Unscaled width reserved for the activity chip with the widest activity label. */
 export function estimateActivityChipWidth(textSize: number): number {
   return Math.ceil(activityChipDrawnWidth(textSize) * HUD_TEXT_SAFETY);
 }
 
-/** Panel size multiplier for a frame: 1.6 when the frame is not wider than tall, else 1. */
 export function hudFrameScaleFactor(frameW: number, frameH: number): number {
   return frameH >= frameW ? NARROW_FRAME_HUD_SCALE : 1;
 }
 
-/** Padding in displayed px for a layout solved in frame px that is shown at `scale`. */
 export function scaleViewportPadding(padding: ViewportPadding, scale: number): ViewportPadding {
   if (scale === 1) return padding;
   return {
@@ -398,21 +352,17 @@ export function scaleViewportPadding(padding: ViewportPadding, scale: number): V
   };
 }
 
-/** Splits metrics over two rows, the first row taking the extra one when the count is odd. */
 export function splitMetricsIntoTwoRows<T>(metrics: readonly T[]): [T[], T[]] {
   const firstRowCount = Math.ceil(metrics.length / 2);
   return [metrics.slice(0, firstRowCount), metrics.slice(firstRowCount)];
 }
 
-/** Smallest scale the estimator draws a panel at. */
 const MIN_HUD_SCALE = 0.35;
 
-/** Elevation Chart box at chart size 1, drawn inside a top or bottom Statistics Panel. */
 export const ELEVATION_CHART_WIDTH_PX = 236;
 export const ELEVATION_CHART_HEIGHT_PX = 84;
 const PANEL_BORDER_PX = 2;
 
-/** Scale caps the solver tries, largest first, for a panel drawn at `scale` that collides: each 0.9 times the last. */
 export function hudShrinkCaps(scale: number): number[] {
   const caps: number[] = [];
   for (let cap = Math.round(scale * 90) / 100; cap >= MIN_HUD_SCALE; cap = Math.round(cap * 90) / 100) {
@@ -421,12 +371,10 @@ export function hudShrinkCaps(scale: number): number[] {
   return caps;
 }
 
-/** True when the panel draws its Elevation Chart: only top and bottom panels can hold it. */
 export function panelDrawsElevationChart(config: StatisticsPanelConfig): boolean {
   return config.elevation_chart && (config.position === "top" || config.position === "bottom");
 }
 
-/** Chart box in panel px before the panel scale, rounded to whole pixels. */
 export function elevationChartBoxSize(config: StatisticsPanelConfig): { width: number; height: number } {
   return scaleOverlaySize(
     { width: ELEVATION_CHART_WIDTH_PX, height: ELEVATION_CHART_HEIGHT_PX },
@@ -434,20 +382,6 @@ export function elevationChartBoxSize(config: StatisticsPanelConfig): { width: n
   );
 }
 
-/**
- * Deterministic analytical footprint estimator for StatisticsHud,
- * quantized to 4px increments so fitBounds boundsKey does not jitter on digit changes.
- * Clamps effectiveScale so tall vertical rails fit inside shorter canvases without clipping.
- * A panel with a weather metric also reserves room for the provider caption drawn below it.
- * A horizontal panel whose metrics do not fit in one row at the configured scale is split into
- * two rows (see `splitMetricsIntoTwoRows`) and shrinks only if two rows still do not fit.
- * `maxScale` caps the scale below the configured one, for the solver to shrink a panel that
- * collides with another.
- * An Elevation Chart sits beside the metrics at its own size; the panel is as tall as the taller
- * of the chart and the metrics, and the chart shrinks only with the whole panel. A panel with a
- * chart is drawn at exactly this width, so when two rows do not fit the frame even at the floor
- * scale it goes below that floor instead of letting the metrics run over the chart.
- */
 export function estimateStatisticsHudSize(
   config: StatisticsPanelConfig,
   hasActivityChip: boolean,
@@ -486,9 +420,6 @@ export function estimateStatisticsHudSize(
       (withChip ? chipWidth(config.text_size) + 20 : 0) +
       metrics.reduce((sum, metric) => sum + cellWidth(metric, config.text_size), 0) +
       gaps(metrics);
-    // The older flat reserve stays a floor. A panel without a chart grows past its rect when the
-    // text is wider, so it takes the measured width without the safety reserve and only when the
-    // text does not fit the rect after it is rounded up to the 4 px step.
     const rowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number => {
       const flat = flatRowWidth(metrics, withChip);
       if (chart) {
@@ -570,13 +501,8 @@ export function estimateColorLegendSize(
 
 const MIN_FITTED_OVERLAY_SCALE = 0.3;
 
-/**
- * Smallest factor a chapter card is drawn at, also when the user scale asks for less.
- * Below it the card text is unreadable, so a card that does not fit at this factor is not drawn.
- */
 export const MIN_CHAPTER_CARD_SCALE = 0.6;
 
-/** Size of an unscaled overlay box drawn at `scale`, rounded to whole pixels. */
 export function scaleOverlaySize(
   size: { width: number; height: number },
   scale: number,
@@ -607,7 +533,6 @@ export function estimatePhotoCardSize(
   return { width, height };
 }
 
-/** Unscaled chapter card box; the solver scales it with `scaleOverlaySize`. */
 export function estimateChapterCardSize(viewportW: number): { width: number; height: number } {
   const width = Math.round(Math.min(340, Math.max(200, viewportW * 0.28)));
   return { width, height: 76 };
@@ -624,14 +549,6 @@ export function estimateFinalePosterSize(
   return { width, height };
 }
 
-/**
- * Box reserved for the map credit in the bottom-right corner of the frame, in frame pixels.
- *
- * Sized from the text at 10 px with a per-character width above the render worker's font
- * (Noto Sans, at most 5.22 px measured) and above DejaVu Sans (5.58 px), the widest fallback
- * measured on a dev host, so the drawn credit always fits inside it. Text wider than the frame
- * wraps, which the estimate counts with slack for words that do not fill a line.
- */
 export function estimateMapCreditRect(credits: readonly string[], frameW: number, frameH: number): Rect {
   const textW = formatMapAttributionCredits(credits).length * MAP_CREDIT_CHAR_WIDTH_PX;
   const boxW = Math.min(frameW, Math.ceil(textW + MAP_CREDIT_PADDING_X_PX));
@@ -643,21 +560,14 @@ export function estimateMapCreditRect(credits: readonly string[], frameW: number
   return { x: frameW - width, y: frameH - height, width, height };
 }
 
-// The chip's 10 px tabular text is a little wider per character than the credit; padding and
-// border add 18 px, and the strip's gap-x-3 adds 12 px between the chip and the credit.
 const CHIP_CHAR_WIDTH_PX = 6.2;
 const CHIP_CHROME_PX = 18;
 const STRIP_GAP_PX = 12;
 
-/**
- * Rows the live credit strip needs at `dockWidth`: the chip and the credit share a row when both
- * fit, otherwise the chip takes its own row and the credit wraps over as many as it needs.
- */
 export function creditStripRows(credits: readonly string[], chipLabel: string | null, dockWidth: number): number {
   const width = Math.max(1, dockWidth);
   const textW = formatMapAttributionCredits(credits).length * MAP_CREDIT_CHAR_WIDTH_PX;
   const chipW = chipLabel === null ? 0 : chipLabel.length * CHIP_CHAR_WIDTH_PX + CHIP_CHROME_PX;
-  // Word wrapping leaves lines short of the full width, as in the in-frame credit estimate.
   const lines = textW <= width ? 1 : Math.ceil(textW / Math.max(1, width - MAP_CREDIT_WRAP_SLACK_PX));
   if (chipLabel === null || chipW + STRIP_GAP_PX + textW <= width) {
     return lines;
@@ -754,10 +664,6 @@ function clampViewportPadding(
   };
 }
 
-/**
- * Clamps fitBounds padding strictly to <= 35% of actual canvas dimensions
- * so MapLibre never emits "Map cannot fit within canvas with the given bounds, padding, and/or offset."
- */
 export function clampFitTrackPadding(
   pad: ViewportPadding,
   canvasW: number,
@@ -860,16 +766,12 @@ export interface SolveStageLayoutInput {
     zoom: number;
     pitch: number;
     bearing: number;
+    opticalScale?: number;
   };
   travelDurationS?: number;
-  /** Credit lines the stage draws in the bottom-right corner; the solver keeps every overlay clear of them. */
   mapCredits?: readonly string[];
 }
 
-/**
- * Deterministic HUD, photo card, chapter card, and camera padding solver.
- * Produces identical rects and paddings for a given frame across editor, share, and /render/$jobId.
- */
 export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolution {
   const {
     stages,
@@ -929,7 +831,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   const basePad = 48;
   const frameFactor = hudFrameScaleFactor(safeW, safeH);
   const roundScale = (scale: number): number => Math.round(scale * 100) / 100;
-  // The frame cap rounds down so a capped box never ends up a pixel wider than the frame.
   const largestOverlayScale = (base: { width: number; height: number }, requested: number): number =>
     Math.max(
       MIN_FITTED_OVERLAY_SCALE,
@@ -963,7 +864,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
   const fitPadding = clampViewportPadding(rawSafePad, safeW, safeH);
 
-  // Follow-marker padding adds subtle directional lookahead offset (<= 14% viewport)
   let followPadding: ViewportPadding = { ...fitPadding };
   if (spec.camera_mode === "follow-marker" && followCamera) {
     const lookaheadOffsetMax = Math.round(Math.min(safeW, safeH) * 0.14);
@@ -976,6 +876,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       safeW,
       safeH,
       fitPadding,
+      followCamera.opticalScale,
     );
     const pPrev = projectLngLatToScreen(
       evaluated.previousPosition,
@@ -986,6 +887,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       safeW,
       safeH,
       fitPadding,
+      followCamera.opticalScale,
     );
     const dx = pCur.x - pPrev.x;
     const dy = pCur.y - pPrev.y;
@@ -1007,11 +909,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     }
   }
 
-  // In follow-marker mode the camera is centered on the active marker with followPadding
-  // reserving clearance for the nominal HUD edge, so a panel stays anchored at its nominal slot
-  // unless the active marker itself collides with it (e.g. under a custom camera offset or
-  // extreme viewport aspect ratio) or it overlaps an earlier panel. The 300 penalty keeps an
-  // earlier panel off the nominal rect of a later one, which would force that one to move too.
   const markerScreen =
     spec.camera_mode === "follow-marker" &&
     followCamera &&
@@ -1025,6 +922,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           safeW,
           safeH,
           followPadding,
+          followCamera.opticalScale,
         )
       : null;
   const markerMargin = 16;
@@ -1055,7 +953,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
 
     let resolved: HudPlacement = { rect: nominalRect, slot: nominalSlot, scale: size.scale, rows: size.rows };
     if (markerBlocks(nominalRect) || hitsPlaced(nominalRect)) {
-      // A panel with the chart stays on the top or bottom edge: the chart is not drawn beside the rail.
       const candidateSlots = getSlotOrderForPreferred(nominalSlot).filter(
         (slot) => !panelDrawsElevationChart(panel) || ["top", "bottom"].includes(slotToPanelPosition(slot)),
       );
@@ -1113,8 +1010,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       };
 
       let best = scanSlots(Infinity);
-      // The chart panel cannot move to a rail, so when every top and bottom slot is taken it
-      // shrinks, chart included, until a slot is free.
       if (panelDrawsElevationChart(panel)) {
         for (const cap of hudShrinkCaps(best.dim.scale)) {
           if (best.score < 10_000) break;
@@ -1147,7 +1042,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       mapCreditRect ? mapCreditRect.y - gap : Infinity,
     );
 
-  /** Boxes of `size` 12 px above, below, left and right of each obstacle, aligned to the frame or the obstacle. */
   const rectsBeside = (obstacles: readonly Rect[], size: { width: number; height: number }): Rect[] => {
     const box = (x: number, y: number): Rect => ({ x, y, width: size.width, height: size.height });
     const columns = [EDGE_MARGIN, Math.round((safeW - size.width) / 2), safeW - EDGE_MARGIN - size.width];
@@ -1254,8 +1148,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
 
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
-  // The slot is solved whenever cards are enabled, not only while one is visible, so the photo
-  // card keeps its place while a card fades in and out.
   let chapterSlot: StageLayoutSolution["chapterCard"] = null;
   let resolvedChapterCard: StageLayoutSolution["chapterCard"] = null;
   if (spec.show_chapter_cards || activeChapter) {
@@ -1266,13 +1158,11 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     obstacles.push(...cornerObstacles);
 
     const chapterEdge = spec.chapter_card_position;
-    // A panel the solver moved to a rail does not sit on the edge, so it does not move the card.
     const edgePanelRects = huds
       .filter((hud): hud is HudPlacement => hud !== null && slotToPanelPosition(hud.slot) === chapterEdge)
       .map((hud) => hud.rect);
     const placeChapterCard = (chSize: { width: number; height: number }): Rect | null => {
       const x = Math.round((safeW - chSize.width) / 2);
-      // Corner obstacles (map credit, watermark) and the color legend stack like panels, but only where they sit under the card.
       const underCard = (rect: Rect): boolean => rect.x < x + chSize.width && x < rect.x + rect.width;
       const inChapterHalf = (rect: Rect): boolean =>
         chapterEdge === "top" ? rect.y + rect.height / 2 < safeH / 2 : rect.y + rect.height / 2 >= safeH / 2;
@@ -1320,6 +1210,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         safeW,
         safeH,
         followPadding,
+        followCamera.opticalScale,
       );
       if (scr.visible) {
         markerScreen = { x: scr.x, y: scr.y };
@@ -1455,8 +1346,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   let resolvedPhotoCard: StageLayoutSolution["photoCard"] = null;
   if (hasActivePhoto) {
     resolvedPhotoCard = placePhotoCard(chapterSlot?.rect ?? null);
-    // The chapter card has priority, but when the photo card finds no free place the chapter card
-    // is hidden rather than drawn under it, or rather than pushing the photo card onto a panel.
     if (chapterSlot) {
       const photoRect = resolvedPhotoCard.rect;
       const hitsFixed = (rect: Rect): boolean =>
@@ -1546,8 +1435,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         if (free.length > 0) {
           posterRect = bestPoster(free, obstacles);
         } else {
-          // The poster keeps its size and the chapter card under it gives way: it is not drawn
-          // while the poster covers it.
           const fixedObstacles = obstacles.filter((obstacle) => obstacle !== resolvedChapterCard?.rect);
           const clearOfFixed = wider.filter((rect) => !hitsAny(rect, fixedObstacles));
           const clearOfWatermark = wider.filter((rect) => !cornerObstacles.some((corner) => rectsIntersect(rect, corner)));
@@ -1563,8 +1450,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     return null;
   };
   let resolvedFinalePoster = solvePoster();
-  // The photo card avoids the chapter slot even when no card is drawn there, so it can end up
-  // under the poster. Only that overlap re-places it: card visibility must not move the photo.
   if (
     chapterSlot &&
     !resolvedChapterCard &&
@@ -1605,6 +1490,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           safeW,
           safeH,
           followPadding,
+          followCamera.opticalScale,
         );
         if (scr.visible && isCalloutAnchorOnScreen(scr.x, scr.y)) {
           calloutTargets.push({

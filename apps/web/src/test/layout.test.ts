@@ -71,8 +71,6 @@ function makeLinearStage(points: TimelinePoint[]): TimelineStage {
 
 describe("Geo layout & collision solver (layout.ts)", () => {
   it("clamps fitPadding so left+right <= 0.55*W and top+bottom <= 0.55*H across all viewports", () => {
-    // Route running directly North (333 km over 20s): distant trail crosses top edge,
-    // but the active marker stays centered in the padded safe area.
     const stage = makeLinearStage([
       makePoint(0.4512, 0.2173, 0, 0),
       makePoint(0.7113, 0.3552, 15_000, 1500),
@@ -973,7 +971,6 @@ describe("chapter card position", () => {
     expect(rect.y + rect.height).toBe(FRAME_H - EDGE);
   });
 
-  // Frames where the photo card's default corner is taken by the card's slot, so the two actually meet.
   const MEETING_FRAMES = [
     ["720x1280, bottom card, top panel", 720, 1280, "bottom", "top"],
     ["720x1280, top card, left panel", 720, 1280, "top", "left"],
@@ -1194,5 +1191,94 @@ describe("chapter card position", () => {
     expect(layout.huds[1]!.slot).toBe("right-center");
     expect(rect.y + rect.height).toBe(layout.mapCreditRect!.y - GAP);
   });
+});
 
+describe("projectLngLatToScreen opticalScale parity", () => {
+  it("scales around viewport center with asymmetric padding and pitch, diverging from naive zoom+log2(scale)", () => {
+    const W = 1920;
+    const H = 1080;
+    const padding = { top: 48, bottom: 160, left: 20, right: 36 };
+    const pitch = 45;
+    const bearing = 32;
+    const baseZoom = 12.2;
+    const opticalScale = 1.4;
+    const center: [number, number] = [8.25, 46.55];
+    const target: [number, number] = [8.268, 46.562];
+
+    const raw = projectLngLatToScreen(target, center, baseZoom, pitch, bearing, W, H, padding, 1);
+    const optical = projectLngLatToScreen(
+      target,
+      center,
+      baseZoom,
+      pitch,
+      bearing,
+      W,
+      H,
+      padding,
+      opticalScale,
+    );
+    const naiveZoom = projectLngLatToScreen(
+      target,
+      center,
+      baseZoom + Math.log2(opticalScale),
+      pitch,
+      bearing,
+      W,
+      H,
+      padding,
+      1,
+    );
+
+    expect(optical.visible).toBe(true);
+    expect(optical.x).toBeCloseTo(W / 2 + (raw.x - W / 2) * opticalScale, 10);
+    expect(optical.y).toBeCloseTo(H / 2 + (raw.y - H / 2) * opticalScale, 10);
+    expect(Math.abs(optical.y - naiveZoom.y)).toBeGreaterThan(5);
+  });
+
+  it("preserves exact preview vs export scale invariance under opticalScale", () => {
+    const overlayScale = 0.5;
+    const frameW = 1920;
+    const frameH = 1080;
+    const vpW = frameW * overlayScale;
+    const vpH = frameH * overlayScale;
+    const framePad = { top: 48, bottom: 160, left: 24, right: 24 };
+    const vpPad = {
+      top: framePad.top * overlayScale,
+      bottom: framePad.bottom * overlayScale,
+      left: framePad.left * overlayScale,
+      right: framePad.right * overlayScale,
+    };
+    const mapZoom = 11.4;
+    const opticalScale = 1.35;
+    const center: [number, number] = [8.25, 46.55];
+    const target: [number, number] = [8.272, 46.564];
+
+    const frameProj = projectLngLatToScreen(
+      target,
+      center,
+      mapZoom - Math.log2(overlayScale),
+      40,
+      18,
+      frameW,
+      frameH,
+      framePad,
+      opticalScale,
+    );
+    const previewProj = projectLngLatToScreen(
+      target,
+      center,
+      mapZoom,
+      40,
+      18,
+      vpW,
+      vpH,
+      vpPad,
+      opticalScale,
+    );
+
+    expect(frameProj.visible).toBe(true);
+    expect(previewProj.visible).toBe(true);
+    expect(frameProj.x).toBeCloseTo(previewProj.x / overlayScale, 8);
+    expect(frameProj.y).toBeCloseTo(previewProj.y / overlayScale, 8);
+  });
 });

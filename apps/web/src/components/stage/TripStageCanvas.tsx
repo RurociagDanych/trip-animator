@@ -76,6 +76,7 @@ import {
   buildDeckOverlayProps,
   buildElevationCurtainData,
   buildMapLibreInitOptions,
+  computeMapPixelRatio,
   mapStyleKey,
   resolveMarkedTrailsOverlay,
   resolveTerrainReliefOverlay,
@@ -254,11 +255,174 @@ function awaitNextAnimationFrames(count = 2): Promise<void> {
   });
 }
 
+interface InterleavedDeckLike {
+  isInitialized?: boolean;
+  layerManager?: {
+    updateLayers?: () => void;
+  };
+  needsRedraw?: (opts?: { clearRedrawFlags?: boolean }) => unknown;
+}
+
+interface MapLibreInternalLike {
+  _placementDirty?: boolean;
+  style?: {
+    placement?: {
+      stale?: boolean;
+    };
+    pauseablePlacement?: {
+      isDone?: () => boolean;
+    };
+  };
+  getTerrain?: () => unknown;
+  painter?: {
+    terrainFacilitator?: {
+      depthDirty?: boolean;
+    };
+  };
+}
+
+function getInterleavedDeck(
+  map: MapLibreMap,
+  overlay: MapboxOverlay | null,
+): InterleavedDeckLike | undefined {
+  return (
+    (overlay as unknown as { _deck?: InterleavedDeckLike } | null)?._deck ??
+    (map as unknown as { __deck?: InterleavedDeckLike }).__deck
+  );
+}
+
+function isInterleavedDeckInitialized(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
+  const deck = getInterleavedDeck(map, overlay);
+  return !deck || deck.isInitialized !== false;
+}
+
+function syncInterleavedDeck(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
+  try {
+    const deck = getInterleavedDeck(map, overlay);
+    if (!deck) {
+      return true;
+    }
+    if (deck.isInitialized === false) {
+      return false;
+    }
+    deck.layerManager?.updateLayers?.();
+    deck.needsRedraw?.({ clearRedrawFlags: true });
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function isMapPlacementSettled(map: MapLibreMap): boolean {
+  const internal = map as unknown as MapLibreInternalLike;
+  return (
+    !internal._placementDirty &&
+    !internal.style?.placement?.stale &&
+    (internal.style?.pauseablePlacement?.isDone?.() ?? true)
+  );
+}
+
+function markTerrainDepthDirty(map: MapLibreMap): void {
+  try {
+    const internal = map as unknown as MapLibreInternalLike;
+    if (
+      typeof internal.getTerrain === "function" &&
+      internal.getTerrain() &&
+      internal.painter?.terrainFacilitator
+    ) {
+      internal.painter.terrainFacilitator.depthDirty = true;
+    }
+  } catch {
+    return;
+  }
+}
+
+function waitForAbortableTimeout(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function raceWithAbort<T>(promise: Promise<T> | undefined, signal: AbortSignal): Promise<T | undefined> {
+  if (!promise) {
+    return Promise.resolve(undefined);
+  }
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function waitForMapEvent(
+  map: MapLibreMap,
+  event: "render" | "idle",
+  timeoutMs: number,
+  trigger?: () => void,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
+    let settled = false;
+    const onEvent = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timeout);
+      resolve(true);
+    };
+    const timeout = window.setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      map.off(event, onEvent);
+      resolve(false);
+    }, timeoutMs);
+    map.once(event, onEvent);
+    if (trigger) {
+      try {
+        trigger();
+      } catch (error) {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeout);
+          map.off(event, onEvent);
+        }
+        reject(error);
+      }
+    }
+  });
+}
+
 function sync3dBuildingsAndSky(
   map: MapLibreMap,
   enable3d: boolean,
   terrainExaggeration = 1.4,
-  mapStyle?: RenderSpecV2["map_style"],
 ): void {
   try {
     if (!map.isStyleLoaded()) {
@@ -269,7 +433,7 @@ function sync3dBuildingsAndSky(
       return;
     }
 
-    const wantTerrain = enable3d || mapStyle === "topo-relief";
+    const wantTerrain = enable3d;
     const terrainCapable = map as unknown as {
       getSource?: (id: string) => unknown;
       addSource?: (id: string, spec: unknown) => void;
@@ -611,6 +775,7 @@ interface ProjectedCameraSnapshot {
   pitch: number;
   bearing: number;
   padding?: ViewportPadding;
+  opticalScale?: number;
 }
 
 interface ManualCameraState {
@@ -761,6 +926,7 @@ export function TripStageCanvas({
   const mapRef = useRef<MapLibreMap | null>(null);
   const overlayRef = useRef<MapboxOverlay | null>(null);
   const loadedStyleRef = useRef<string | null>(null);
+  const appliedPixelRatioRef = useRef<number | null>(null);
   const mapReadyPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const settlementControllerRef = useRef<SettlementLabelController | null>(null);
   const settlementLayersChangedRef = useRef(false);
@@ -890,7 +1056,7 @@ export function TripStageCanvas({
               durationS: journeyDurationS,
               travelDurationS,
               isPreview,
-            }).zoom,
+            }).baseZoom,
         )
         .filter(Number.isFinite)
         .sort((a, b) => a - b);
@@ -1075,21 +1241,49 @@ export function TripStageCanvas({
   );
 
   const keyframeZoomOffset = Number.isFinite(cameraFrame.zoomOffset) ? cameraFrame.zoomOffset! : 0;
-  const baseFollowZoom = adaptiveFollow
-    ? Math.min(18, Math.max(3, adaptiveFollow.zoom + keyframeZoomOffset))
+  const keyframedBaseZoom = adaptiveFollow
+    ? Math.min(18, Math.max(3, adaptiveFollow.baseZoom + keyframeZoomOffset))
     : null;
-  const effectiveFollowZoom =
-    baseFollowZoom !== null
-      ? stageFocus.focusWeight > 0 && stageFocus.targetZoom !== null
+  const hasStageZoomOverride = stageFocus.focusWeight > 0 && stageFocus.targetZoom !== null;
+  const mapFollowZoom =
+    keyframedBaseZoom !== null
+      ? hasStageZoomOverride
         ? Math.min(
             18,
             Math.max(
               3,
-              baseFollowZoom + (stageFocus.targetZoom - baseFollowZoom) * stageFocus.focusWeight,
+              keyframedBaseZoom +
+                (stageFocus.targetZoom! - keyframedBaseZoom) * stageFocus.focusWeight,
             ),
           )
-        : baseFollowZoom
+        : keyframedBaseZoom
       : null;
+  const rawOpticalDeltaZ = adaptiveFollow
+    ? Math.log2(Math.max(1, adaptiveFollow.opticalScale))
+    : 0;
+  const attenuatedOpticalDeltaZ = hasStageZoomOverride
+    ? rawOpticalDeltaZ * (1 - stageFocus.focusWeight)
+    : rawOpticalDeltaZ;
+  const followOpticalDeltaZ =
+    spec.camera_mode === "follow-marker" && mapFollowZoom !== null
+      ? Math.min(attenuatedOpticalDeltaZ, Math.max(0, 18 - mapFollowZoom))
+      : 0;
+  const opticalScale = followOpticalDeltaZ > 1e-6 ? Math.pow(2, followOpticalDeltaZ) : 1;
+  const effectiveFollowZoom =
+    mapFollowZoom !== null ? Math.min(18, mapFollowZoom + followOpticalDeltaZ) : null;
+
+  const opticalZoomEnabled =
+    spec.camera_mode === "follow-marker" && spec.follow_zoom_mode === "adaptive";
+  const targetMapPixelRatio = useMemo(
+    () =>
+      computeMapPixelRatio({
+        viewportWidth: viewportSize.width,
+        viewportHeight: viewportSize.height,
+        renderMode,
+        opticalZoomEnabled,
+      }),
+    [viewportSize.width, viewportSize.height, renderMode, opticalZoomEnabled],
+  );
 
   const effectiveFollowCenter = useMemo<[number, number]>(() => {
     if (!adaptiveFollow) {
@@ -1283,9 +1477,10 @@ export function TripStageCanvas({
           spec.camera_mode === "follow-marker" && adaptiveFollow
             ? {
                 center: effectiveFollowCenter,
-                zoom: (effectiveFollowZoom ?? adaptiveFollow.zoom) - Math.log2(overlayScale),
+                zoom: (mapFollowZoom ?? adaptiveFollow.baseZoom) - Math.log2(overlayScale),
                 pitch: cameraFrame.pitch,
                 bearing: cameraFrame.bearing,
+                opticalScale,
               }
             : undefined,
         travelDurationS,
@@ -1308,7 +1503,8 @@ export function TripStageCanvas({
       fitClimbTargets,
       adaptiveFollow,
       effectiveFollowCenter,
-      effectiveFollowZoom,
+      mapFollowZoom,
+      opticalScale,
       cameraFrame.pitch,
       cameraFrame.bearing,
       travelDurationS,
@@ -1359,8 +1555,8 @@ export function TripStageCanvas({
     ) {
       return null;
     }
-    return manualCamera.camera;
-  }, [manualCamera, boundsKey, spec.camera_mode, evaluated.progressRatio]);
+    return { ...manualCamera.camera, opticalScale };
+  }, [manualCamera, boundsKey, spec.camera_mode, evaluated.progressRatio, opticalScale]);
 
   const activeFitCamera = useMemo<ProjectedCameraSnapshot | null>(() => {
     if (
@@ -1388,7 +1584,7 @@ export function TripStageCanvas({
     ) {
       return null;
     }
-    const zoom = effectiveFollowZoom ?? 11.5;
+    const zoom = mapFollowZoom ?? 11.5;
     if (!Number.isFinite(zoom)) {
       return null;
     }
@@ -1398,14 +1594,16 @@ export function TripStageCanvas({
       pitch: cameraFrame.pitch,
       bearing: cameraFrame.bearing,
       padding: followPadding,
+      opticalScale,
     };
   }, [
     spec.camera_mode,
     effectiveFollowCenter,
-    effectiveFollowZoom,
+    mapFollowZoom,
     cameraFrame.pitch,
     cameraFrame.bearing,
     followPadding,
+    opticalScale,
   ]);
 
   const projectionCamera = activeManualCamera ?? activeFollowCamera ?? activeFitCamera;
@@ -1431,6 +1629,7 @@ export function TripStageCanvas({
         viewportSize.width,
         viewportSize.height,
         projectionCamera.padding,
+        projectionCamera.opticalScale,
       );
       if (scr.visible) {
         result.push({ stop, x: scr.x, y: scr.y });
@@ -1466,6 +1665,7 @@ export function TripStageCanvas({
         viewportSize.width,
         viewportSize.height,
         projectionCamera.padding,
+        projectionCamera.opticalScale,
       );
       if (scr.visible) {
         result.push({ photo, x: scr.x, y: scr.y });
@@ -1501,6 +1701,7 @@ export function TripStageCanvas({
         viewportSize.width,
         viewportSize.height,
         projectionCamera.padding,
+        projectionCamera.opticalScale,
       );
       if (scr.visible) result.push({ climb, x: scr.x, y: scr.y });
     }
@@ -1586,6 +1787,7 @@ export function TripStageCanvas({
       viewportSize.width,
       viewportSize.height,
       projectionCamera.padding,
+      projectionCamera.opticalScale,
     );
     return scr.visible ? { x: scr.x, y: scr.y } : null;
   }, [
@@ -1601,15 +1803,13 @@ export function TripStageCanvas({
   const terrain3dStateRef = useRef({
     is3dActive,
     terrainExaggeration: spec.terrain_exaggeration,
-    mapStyle: spec.map_style,
   });
   useLayoutEffect(() => {
     terrain3dStateRef.current = {
       is3dActive,
       terrainExaggeration: spec.terrain_exaggeration,
-      mapStyle: spec.map_style,
     };
-  }, [is3dActive, spec.terrain_exaggeration, spec.map_style]);
+  }, [is3dActive, spec.terrain_exaggeration]);
 
   useLayoutEffect(() => {
     const container = mapContainerRef.current;
@@ -1625,8 +1825,10 @@ export function TripStageCanvas({
         bearing: cameraFrame.bearing,
         interactive: renderMode === "interactive",
         deferStyle: true,
+        pixelRatio: targetMapPixelRatio,
       }),
     );
+    appliedPixelRatioRef.current = targetMapPixelRatio;
     if (markedTrailsOverlayRef.current.pmtilesUrl) {
       ensureMarkedTrailsProtocol();
     }
@@ -1679,7 +1881,7 @@ export function TripStageCanvas({
 
     map.on("style.load", () => {
       const current = terrain3dStateRef.current;
-      sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration, current.mapStyle);
+      sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration);
     });
 
     mapReadyPromiseRef.current = new Promise<void>((resolve) => {
@@ -1691,7 +1893,7 @@ export function TripStageCanvas({
       const timer = window.setTimeout(done, 8000);
       map.once("load", () => {
         const current = terrain3dStateRef.current;
-        sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration, current.mapStyle);
+        sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration);
         map.once("idle", () => {
           window.clearTimeout(timer);
           done();
@@ -1725,9 +1927,28 @@ export function TripStageCanvas({
       map.remove();
       mapRef.current = null;
       overlayRef.current = null;
+      appliedPixelRatioRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [webglAvailable, renderMode]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || appliedPixelRatioRef.current === targetMapPixelRatio) {
+      return;
+    }
+    if (typeof map.setPixelRatio !== "function") {
+      appliedPixelRatioRef.current = targetMapPixelRatio;
+      return;
+    }
+    try {
+      suppressMoveEventRef.current = true;
+      map.setPixelRatio(targetMapPixelRatio);
+      appliedPixelRatioRef.current = targetMapPixelRatio;
+    } finally {
+      suppressMoveEventRef.current = false;
+    }
+  }, [targetMapPixelRatio, webglAvailable, renderMode]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1754,8 +1975,8 @@ export function TripStageCanvas({
     if (!map) {
       return;
     }
-    sync3dBuildingsAndSky(map, is3dActive, spec.terrain_exaggeration, spec.map_style);
-  }, [is3dActive, spec.terrain_exaggeration, spec.map_style]);
+    sync3dBuildingsAndSky(map, is3dActive, spec.terrain_exaggeration);
+  }, [is3dActive, spec.terrain_exaggeration]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1971,7 +2192,7 @@ export function TripStageCanvas({
         fitCameraRef.current = null;
         fitFocusAppliedRef.current = false;
         setFitCamera((prev) => (prev !== null ? null : prev));
-        const followZoom = effectiveFollowZoom ?? 11.5;
+        const followZoom = mapFollowZoom ?? 11.5;
         if (hasValidMarker && Number.isFinite(followZoom)) {
           map.jumpTo({
             center: targetCenter,
@@ -1996,7 +2217,7 @@ export function TripStageCanvas({
     stages,
     fullCurtainData,
     effectiveFollowCenter,
-    effectiveFollowZoom,
+    mapFollowZoom,
     stageFocus.focusWeight,
     stageFocus.targetZoom,
     keyframeZoomOffset,
@@ -2078,25 +2299,33 @@ export function TripStageCanvas({
     [matchedPhotos],
   );
 
-  const hasStageCameraOverrides = Object.keys(spec.stage_camera_overrides ?? {}).length > 0;
-
   useImperativeHandle(
     controllerRef,
     () => ({
       redrawForLocalExport: async (signal, initial = false) => {
         signal.throwIfAborted();
         const photosReady = initial ? preloadAndDecodeImages(photoUrlsKey) : undefined;
-        await settlementControllerRef.current?.waitForSync(initial ? 5000 : 1200);
+        await raceWithAbort(
+          settlementControllerRef.current?.waitForSync(initial ? 5000 : 1200),
+          signal,
+        );
         signal.throwIfAborted();
         const map = mapRef.current;
-        const deadline = performance.now() + (initial ? 8000 : 1200);
+        const deadline = performance.now() + (initial ? 8000 : 4000);
         while (map && mapRef.current === map) {
           signal.throwIfAborted();
+          const deckReady = syncInterleavedDeck(map, overlayRef.current);
+          markTerrainDepthDirty(map);
           map.redraw();
-          if ((map.loaded() && map.areTilesLoaded()) || performance.now() >= deadline) break;
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 32));
+          if (
+            (map.loaded() && map.areTilesLoaded() && deckReady && isMapPlacementSettled(map)) ||
+            performance.now() >= deadline
+          ) {
+            break;
+          }
+          await waitForAbortableTimeout(32, signal);
         }
-        await photosReady;
+        await raceWithAbort(photosReady, signal);
         signal.throwIfAborted();
       },
       waitForReady: async () => {
@@ -2104,6 +2333,17 @@ export function TripStageCanvas({
           mapReadyPromiseRef.current,
           settlementControllerRef.current?.waitForSync(5000),
         ]);
+        const map = mapRef.current;
+        if (map) {
+          const deckDeadline = performance.now() + 4000;
+          while (
+            mapRef.current === map &&
+            !isInterleavedDeckInitialized(map, overlayRef.current) &&
+            performance.now() < deckDeadline
+          ) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 32));
+          }
+        }
         await awaitNextAnimationFrames(2);
       },
       waitForFrameSettle: async (cameraChanged = true) => {
@@ -2113,67 +2353,73 @@ export function TripStageCanvas({
           return;
         }
         await settlementControllerRef.current?.waitForSync(4000);
-        await awaitNextAnimationFrames(1);
-        const rendered = new Promise<void>((resolve) => {
-          const onRender = () => {
-            window.clearTimeout(timeout);
-            resolve();
-          };
-          const timeout = window.setTimeout(() => {
-            map.off("render", onRender);
-            resolve();
-          }, 1200);
-          map.once("render", onRender);
-        });
-        map.triggerRepaint();
-        await rendered;
-        const settlementLayersChanged = settlementLayersChangedRef.current;
-        settlementLayersChangedRef.current = false;
-        const areTilesLoaded =
-          typeof map.areTilesLoaded === "function" ? map.areTilesLoaded() : true;
-        const tilesCached =
-          typeof map.loaded === "function" &&
-          typeof map.areTilesLoaded === "function" &&
-          map.loaded() &&
-          areTilesLoaded;
-        if (tilesCached) {
+        if (mapRef.current !== map) {
           return;
         }
-        const terrainReliefEnabled = Boolean(spec.show_contour_lines || spec.show_hillshade);
-        const settleTimeoutMs = terrainReliefEnabled ? 4000 : 1200;
-        if (
-          (terrainReliefEnabled && !areTilesLoaded) ||
-          cameraChanged ||
-          settlementLayersChanged ||
-          spec.camera_mode === "follow-marker" ||
-          spec.camera_preset !== "flat" ||
-          (spec.camera_keyframes?.length ?? 0) > 0 ||
-          hasStageCameraOverrides
-        ) {
-          await new Promise<void>((resolve) => {
-            const onIdle = () => {
-              window.clearTimeout(timeout);
-              resolve();
-            };
-            const timeout = window.setTimeout(() => {
-              map.off("idle", onIdle);
-              resolve();
-            }, settleTimeoutMs);
-            map.once("idle", onIdle);
-          });
-        }
         await awaitNextAnimationFrames(1);
+        if (mapRef.current !== map) {
+          return;
+        }
+        let idleObserved = false;
+        const onIdleBeforeRender = () => {
+          idleObserved = true;
+        };
+        let deckReady = true;
+        map.on("idle", onIdleBeforeRender);
+        try {
+          await waitForMapEvent(map, "render", 1200, () => {
+            deckReady = syncInterleavedDeck(map, overlayRef.current);
+            markTerrainDepthDirty(map);
+            map.triggerRepaint();
+          });
+        } finally {
+          map.off("idle", onIdleBeforeRender);
+        }
+        if (mapRef.current !== map) {
+          return;
+        }
+        const settlementChanged = settlementLayersChangedRef.current;
+        settlementLayersChangedRef.current = false;
+        const mapLoaded = typeof map.loaded === "function" ? map.loaded() : true;
+        const areTilesLoaded =
+          typeof map.areTilesLoaded === "function" ? map.areTilesLoaded() : true;
+        const tilesCached = mapLoaded && areTilesLoaded;
+        const placementSettled = isMapPlacementSettled(map);
+        if (deckReady && tilesCached && placementSettled) {
+          return;
+        }
+        if (idleObserved && deckReady && mapLoaded && placementSettled) {
+          return;
+        }
+        const settleTimeoutMs =
+          cameraChanged || settlementChanged || !deckReady || !placementSettled ? 4000 : 1200;
+        if (!idleObserved) {
+          await waitForMapEvent(map, "idle", settleTimeoutMs);
+          if (mapRef.current !== map) {
+            return;
+          }
+        }
+        if (!isInterleavedDeckInitialized(map, overlayRef.current)) {
+          const deckDeadline = performance.now() + 4000;
+          while (
+            mapRef.current === map &&
+            !isInterleavedDeckInitialized(map, overlayRef.current) &&
+            performance.now() < deckDeadline
+          ) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 32));
+          }
+          if (mapRef.current !== map) {
+            return;
+          }
+        }
+        await waitForMapEvent(map, "render", 1200, () => {
+          syncInterleavedDeck(map, overlayRef.current);
+          markTerrainDepthDirty(map);
+          map.triggerRepaint();
+        });
       },
     }),
-    [
-      spec.camera_mode,
-      spec.camera_preset,
-      spec.camera_keyframes?.length,
-      spec.show_contour_lines,
-      spec.show_hillshade,
-      hasStageCameraOverrides,
-      photoUrlsKey,
-    ],
+    [photoUrlsKey],
   );
 
   const chartPanelIndex = spec.statistics_panels.findIndex(
@@ -2213,6 +2459,12 @@ export function TripStageCanvas({
       data-visibility-mode={spec.visibility_mode}
       data-resolution={spec.resolution}
       data-follow-zoom={displayedFollowZoom !== null ? displayedFollowZoom.toFixed(3) : undefined}
+      data-map-zoom={
+        spec.camera_mode === "follow-marker" && mapFollowZoom !== null
+          ? mapFollowZoom.toFixed(3)
+          : undefined
+      }
+      data-optical-scale={opticalScale.toFixed(4)}
       data-hud-slot={layout.huds[0]?.slot ?? spec.statistics_panels[0]?.position}
       data-job-id={jobId}
       className={wrapperClass}
@@ -2226,10 +2478,22 @@ export function TripStageCanvas({
         } : undefined}
       >
       {webglAvailable ? (
-        <div
-          ref={mapContainerRef}
-          className={`absolute inset-0 h-full w-full ${pinModeActive ? "cursor-crosshair" : ""}`}
-        />
+        <div data-testid="map-optical-viewport" className="absolute inset-0 overflow-hidden">
+          <div
+            ref={mapContainerRef}
+            data-testid="map-canvas-stage"
+            className={`absolute inset-0 h-full w-full ${pinModeActive ? "cursor-crosshair" : ""}`}
+            style={
+              opticalScale !== 1
+                ? {
+                    transform: `scale(${opticalScale.toFixed(6)})`,
+                    transformOrigin: "50% 50%",
+                    willChange: renderMode === "interactive" ? "transform" : undefined,
+                  }
+                : undefined
+            }
+          />
+        </div>
       ) : (
         <SvgFallbackLayer
           stages={stages}

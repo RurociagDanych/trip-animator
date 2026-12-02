@@ -1,4 +1,3 @@
-/** Renders deterministic editor frames into an exact-size export canvas. */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import type { ActivityWeatherOut, ClimbHighlightOut, ManifestClimb, RenderSpecV2 } from "../../lib/api/types";
@@ -11,7 +10,40 @@ import {
 import type { TimelineStage } from "../../lib/geo/timeline";
 import { TripStageCanvas, type TripStageCanvasHandle } from "../stage/TripStageCanvas";
 
-/** Renders deterministic editor frames into a standalone, exact-size canvas. */
+export interface CompositeCanvasDrawBox {
+  dx: number;
+  dy: number;
+  dw: number;
+  dh: number;
+  clip: { x: number; y: number; width: number; height: number } | null;
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function resolveCompositeCanvasDrawBox(
+  sourceRect: Pick<DOMRectReadOnly, "left" | "top" | "width" | "height">,
+  rootBounds: Pick<DOMRectReadOnly, "left" | "top" | "width" | "height">,
+  outputWidth: number,
+  outputHeight: number,
+  clipRect?: Pick<DOMRectReadOnly, "left" | "top" | "width" | "height"> | null,
+): CompositeCanvasDrawBox {
+  const scaleX = rootBounds.width > 0 ? outputWidth / rootBounds.width : 1;
+  const scaleY = rootBounds.height > 0 ? outputHeight / rootBounds.height : 1;
+  const dx = (sourceRect.left - rootBounds.left) * scaleX;
+  const dy = (sourceRect.top - rootBounds.top) * scaleY;
+  const dw = sourceRect.width * scaleX;
+  const dh = sourceRect.height * scaleY;
+  const clip =
+    clipRect && clipRect.width > 0 && clipRect.height > 0
+      ? {
+          x: (clipRect.left - rootBounds.left) * scaleX,
+          y: (clipRect.top - rootBounds.top) * scaleY,
+          width: clipRect.width * scaleX,
+          height: clipRect.height * scaleY,
+        }
+      : null;
+  return { dx, dy, dw, dh, clip };
+}
+
 export interface LocalExportSceneProps {
   spec: RenderSpecV2;
   stages: TimelineStage[];
@@ -65,7 +97,6 @@ async function paintDomOverlays(
     const copy = copies[index];
     if (copy) copyComputedStyles(element, copy);
   });
-  // SVG images cannot fetch embedded resources, even when the page already loaded them.
   const photoCopies = clone.querySelectorAll("img");
   await Promise.all([...root.querySelectorAll("img")].map(async (image, index) => {
     const url = image.currentSrc || image.src;
@@ -76,6 +107,7 @@ async function paintDomOverlays(
     copy.removeAttribute("srcset");
     copy.src = await embedded;
   }));
+  clone.querySelectorAll('[data-testid="map-optical-viewport"]').forEach((el) => el.remove());
   clone.querySelectorAll("canvas").forEach((canvas) => canvas.remove());
   clone.style.cssText = `position:relative;left:0;top:0;width:${width}px;height:${height}px;overflow:hidden;background:transparent;`;
   const scene = clone.querySelector<HTMLElement>('[data-testid="deterministic-map-frame"]');
@@ -83,7 +115,6 @@ async function paintDomOverlays(
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><foreignObject width="100%" height="100%"><div xmlns="http://www.w3.org/1999/xhtml">${new XMLSerializer().serializeToString(clone)}</div></foreignObject></svg>`;
   try {
     const image = new Image();
-    // A blob URL containing a foreignObject taints the output canvas in Chromium.
     image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
     await image.decode();
     context.drawImage(image, 0, 0, width, height);
@@ -92,7 +123,6 @@ async function paintDomOverlays(
   }
 }
 
-/** Return the timeline timestamp represented by a local export frame. */
 // eslint-disable-next-line react-refresh/only-export-components
 export function localExportFrameTimeS(
   index: number,
@@ -105,7 +135,6 @@ export function localExportFrameTimeS(
   return frameCount <= 1 ? 0 : (index / (frameCount - 1)) * durationS;
 }
 
-/** Keeps the editor renderer isolated while exposing deterministic composited frames. */
 export function LocalExportScene({
   spec,
   stages,
@@ -125,7 +154,6 @@ export function LocalExportScene({
   const sceneRoot = useRef<HTMLDivElement | null>(null);
   const outputRef = useRef<HTMLCanvasElement | null>(null);
   const embeddedPhotos = useRef(new Map<string, Promise<string>>());
-  // The preview flag changes playback timing in the stage; a clip only changes its output length.
   const fullTimelineSpec = useMemo(() => spec.is_preview ? { ...spec, is_preview: false } : spec, [spec]);
   const durationS = useMemo(
     () => fullTimelineSpec.photo_card_style === "cinematic_stop"
@@ -165,20 +193,39 @@ export function LocalExportScene({
     context.fillStyle = "#0b1117";
     context.fillRect(0, 0, width, height);
     const bounds = root.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) {
+      throw new Error("The accelerated map canvas is unavailable.");
+    }
     const mapCanvases = [...root.querySelectorAll("canvas")]
       .filter((source) => source !== outputRef.current && source.width > 0 && source.height > 0)
-      .map((source) => ({ source, rect: source.getBoundingClientRect() }));
+      .map((source) => {
+        const clipHost = source.closest<HTMLElement>('[data-testid="map-optical-viewport"]');
+        return {
+          source,
+          rect: source.getBoundingClientRect(),
+          clipRect: clipHost?.getBoundingClientRect() ?? null,
+        };
+      });
     if (!mapCanvases.some(({ rect }) => rect.width > 0 && rect.height > 0)) {
       throw new Error("The accelerated map canvas is unavailable.");
     }
-    for (const { source, rect } of mapCanvases) {
+    for (const { source, rect, clipRect } of mapCanvases) {
       if (rect.width <= 0 || rect.height <= 0) continue;
+      const box = resolveCompositeCanvasDrawBox(rect, bounds, width, height, clipRect);
+      context.save();
       try {
-        context.drawImage(source, (rect.left - bounds.left) * width / bounds.width,
-          (rect.top - bounds.top) * height / bounds.height,
-          rect.width * width / bounds.width, rect.height * height / bounds.height);
+        if (box.clip) {
+          context.beginPath();
+          context.rect(box.clip.x, box.clip.y, box.clip.width, box.clip.height);
+          context.clip();
+        }
+        context.imageSmoothingEnabled = true;
+        context.imageSmoothingQuality = "high";
+        context.drawImage(source, box.dx, box.dy, box.dw, box.dh);
       } catch (cause) {
         throw new Error("A map layer could not be composited; its canvas is not readable.", { cause });
+      } finally {
+        context.restore();
       }
     }
     await paintDomOverlays(root, context, width, height, embeddedPhotos.current, signal);

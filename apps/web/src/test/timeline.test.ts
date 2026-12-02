@@ -29,10 +29,13 @@ import {
   detectTransferArcs,
   evaluateTimeline,
   frameIndexToProgress,
+  MAX_OPTICAL_SCALE,
+  MAX_OPTICAL_ZOOM_DELTA,
   mapClimbsToTimelineProgress,
   sampleTelemetryReadoutAtProgress,
   sampleTimelinePointAtProgress,
   smoothTelemetryChartPoints,
+  type TimelinePoint,
   type TimelineStage,
 } from "../lib/geo/timeline";
 
@@ -829,7 +832,6 @@ describe("Timeline math and formatting", () => {
     const distSpec = { ...createDefaultRenderSpecV2(), timeline_mode: "distance" as const };
     const timeSpec = { ...createDefaultRenderSpecV2(), timeline_mode: "recorded-time" as const };
 
-    // Identical stages ref under distance vs recorded-time must not collide in WeakMap cache
     const evalDist = evaluateTimeline(stages, distSpec, 0.5);
     const evalTime = evaluateTimeline(stages, timeSpec, 0.5);
     expect(evalDist.distanceTravelledM).toBeCloseTo(1000, 3);
@@ -842,7 +844,6 @@ describe("Timeline math and formatting", () => {
     expect(ptDist?.globalDistM).toBeCloseTo(1000, 3);
     expect(ptTime?.globalElapsedS).toBeCloseTo(500, 3);
 
-    // Elevation curtain WeakMap memoization for visibility_mode === "full"
     const overlay1 = buildDeckOverlayProps(evalDist.visiblePaths, evalDist.markerPosition, {
       elevationCurtain: true,
       terrainExaggeration: 1.8,
@@ -888,7 +889,6 @@ describe("Timeline math and formatting", () => {
     expect(polyExag?.props?.data).not.toBe(poly1?.props?.data);
     expect(polyPartial?.props?.data).not.toBe(poly1?.props?.data);
 
-    // In-place mutation guard invalidates cached bounds and samples
     const boundsBefore = computeTimelineBounds(stages);
     expect(boundsBefore[2]).toBeCloseTo(0.12, 6);
     stages[1]!.points.push({
@@ -1040,5 +1040,276 @@ describe("Timeline math and formatting", () => {
     expect(built[0]?.points[0]?.elevM).toBeCloseTo(expectedSmoothed[0]!.elev_m!, 5);
     expect(built[1]?.points[0]?.elevM).toBeCloseTo(expectedSmoothed[1]!.elev_m!, 5);
     expect(built[1]?.points[1]?.watts).toBeCloseTo(expectedSmoothed[2]!.watts!, 5);
+  });
+});
+
+function buildLinearStage(options: {
+  id: string;
+  stageOrder: number;
+  startLat: number;
+  startLon: number;
+  segments: { distanceM: number; durationS: number; samples: number }[];
+  startGlobalDistM?: number;
+  startGlobalElapsedS?: number;
+  startTsUtcMs?: number;
+}): TimelineStage {
+  const metersPerDegLon = 111_320 * Math.cos((options.startLat * Math.PI) / 180);
+  const points: TimelinePoint[] = [];
+  let lon = options.startLon;
+  let cumDistM = 0;
+  let globalDistM = options.startGlobalDistM ?? 0;
+  let elapsedS = 0;
+  let globalElapsedS = options.startGlobalElapsedS ?? 0;
+  let tsUtcMs = options.startTsUtcMs ?? 1_750_000_000_000;
+
+  points.push({
+    lat: options.startLat,
+    lon,
+    lonUnwrapped: lon,
+    elevM: 500,
+    cumDistM,
+    globalDistM,
+    speedMps:
+      options.segments[0] && options.segments[0].durationS > 0
+        ? options.segments[0].distanceM / options.segments[0].durationS
+        : 0,
+    gradePct: 0,
+    elapsedS,
+    globalElapsedS,
+    tsUtcMs,
+    segmentIdx: 0,
+  });
+
+  for (const seg of options.segments) {
+    const stepDist = seg.distanceM / seg.samples;
+    const stepDur = seg.durationS / seg.samples;
+    const speedMps = stepDur > 0 ? stepDist / stepDur : 0;
+    for (let i = 0; i < seg.samples; i++) {
+      lon += stepDist / metersPerDegLon;
+      cumDistM += stepDist;
+      globalDistM += stepDist;
+      elapsedS += stepDur;
+      globalElapsedS += stepDur;
+      tsUtcMs += stepDur * 1000;
+      points.push({
+        lat: options.startLat,
+        lon,
+        lonUnwrapped: lon,
+        elevM: 500,
+        cumDistM,
+        globalDistM,
+        speedMps,
+        gradePct: 0,
+        elapsedS,
+        globalElapsedS,
+        tsUtcMs,
+        segmentIdx: 0,
+      });
+    }
+  }
+
+  return {
+    id: options.id,
+    name: options.id,
+    dayIndex: options.stageOrder + 1,
+    stageOrder: options.stageOrder,
+    activityType: "cycling",
+    color: "#38bdf8",
+    transition: "none",
+    distanceM: cumDistM,
+    elevationGainM: 0,
+    movingSeconds: elapsedS,
+    elapsedSeconds: elapsedS,
+    hasTimestamps: true,
+    points,
+  };
+}
+
+describe("computeAdaptiveFollowCamera optical zoom", () => {
+  it("keeps baseZoom strictly constant across a single slow-plus-fast stage and clamps opticalScale to [1.0, 1.5]", () => {
+    const stage = buildLinearStage({
+      id: "slow-fast-stage",
+      stageOrder: 0,
+      startLat: 46.0,
+      startLon: 8.0,
+      segments: [
+        { distanceM: 1_500, durationS: 1_000, samples: 40 },
+        { distanceM: 30_000, durationS: 1_000, samples: 40 },
+      ],
+    });
+    const spec = {
+      ...createDefaultRenderSpecV2(),
+      camera_mode: "follow-marker" as const,
+      follow_zoom_mode: "adaptive" as const,
+      timeline_mode: "recorded-time" as const,
+      duration_seconds: 30,
+      intro_hold_seconds: 0,
+      outro_hold_seconds: 0,
+    };
+    const bounds = computeTimelineBounds([stage]);
+    const progressPoints = [0.05, 0.15, 0.25, 0.35, 0.5, 0.65, 0.75, 0.85, 0.95];
+    const results = progressPoints.map((p) =>
+      computeAdaptiveFollowCamera([stage], spec, p, {
+        viewportWidth: 1920,
+        viewportHeight: 1080,
+        durationS: 30,
+        bounds,
+      }),
+    );
+
+    const referenceBaseZoom = results[0]!.baseZoom;
+    for (const result of results) {
+      expect(result.baseZoom).toBe(referenceBaseZoom);
+      expect(result.opticalScale).toBeGreaterThanOrEqual(1.0);
+      expect(result.opticalScale).toBeLessThanOrEqual(MAX_OPTICAL_SCALE + 1e-12);
+      expect(result.zoom).toBeCloseTo(result.baseZoom + Math.log2(result.opticalScale), 10);
+    }
+
+    const slowScale = results[1]!.opticalScale;
+    const fastScale = results[results.length - 2]!.opticalScale;
+    expect(slowScale).toBeCloseTo(MAX_OPTICAL_SCALE, 6);
+    expect(fastScale).toBeCloseTo(1.0, 6);
+    expect(results[1]!.zoom - results[1]!.baseZoom).toBeCloseTo(MAX_OPTICAL_ZOOM_DELTA, 6);
+  });
+
+  it("merges similar-scale consecutive stages into a single constant baseZoom across [0..1]", () => {
+    const stage1 = buildLinearStage({
+      id: "similar-1",
+      stageOrder: 0,
+      startLat: 46.0,
+      startLon: 8.0,
+      segments: [{ distanceM: 12_000, durationS: 1_000, samples: 30 }],
+    });
+    const last1 = stage1.points[stage1.points.length - 1]!;
+    const stage2 = buildLinearStage({
+      id: "similar-2",
+      stageOrder: 1,
+      startLat: 46.0,
+      startLon: last1.lonUnwrapped,
+      segments: [{ distanceM: 13_500, durationS: 1_000, samples: 30 }],
+      startGlobalDistM: last1.globalDistM,
+      startGlobalElapsedS: last1.globalElapsedS,
+      startTsUtcMs: (last1.tsUtcMs ?? 0) + 1000,
+    });
+    const stages = [stage1, stage2];
+    const spec = {
+      ...createDefaultRenderSpecV2(),
+      camera_mode: "follow-marker" as const,
+      follow_zoom_mode: "adaptive" as const,
+      timeline_mode: "recorded-time" as const,
+      duration_seconds: 30,
+      intro_hold_seconds: 0,
+      outro_hold_seconds: 0,
+    };
+    const bounds = computeTimelineBounds(stages);
+    const samples = [0, 0.1, 0.25, 0.48, 0.5, 0.52, 0.75, 0.9, 1].map((p) =>
+      computeAdaptiveFollowCamera(stages, spec, p, {
+        viewportWidth: 1920,
+        viewportHeight: 1080,
+        durationS: 30,
+        bounds,
+      }),
+    );
+
+    const firstBase = samples[0]!.baseZoom;
+    for (const s of samples) {
+      expect(s.baseZoom).toBe(firstBase);
+      expect(s.opticalScale).toBeGreaterThanOrEqual(1.0);
+      expect(s.opticalScale).toBeLessThanOrEqual(MAX_OPTICAL_SCALE + 1e-12);
+    }
+  });
+
+  it("keeps baseZoom stage-constant on mixed-scale trips with C1 boundary transition and no fast-stage bleed", () => {
+    const fastStage = buildLinearStage({
+      id: "fast-cycling",
+      stageOrder: 0,
+      startLat: 46.0,
+      startLon: 8.0,
+      segments: [{ distanceM: 40_000, durationS: 2_000, samples: 50 }],
+    });
+    const lastFast = fastStage.points[fastStage.points.length - 1]!;
+    const slowStage = buildLinearStage({
+      id: "slow-hiking",
+      stageOrder: 1,
+      startLat: 46.0,
+      startLon: lastFast.lonUnwrapped,
+      segments: [{ distanceM: 3_000, durationS: 2_000, samples: 50 }],
+      startGlobalDistM: lastFast.globalDistM,
+      startGlobalElapsedS: lastFast.globalElapsedS,
+      startTsUtcMs: (lastFast.tsUtcMs ?? 0) + 1000,
+    });
+    const stages = [fastStage, slowStage];
+    const spec = {
+      ...createDefaultRenderSpecV2(),
+      camera_mode: "follow-marker" as const,
+      follow_zoom_mode: "adaptive" as const,
+      timeline_mode: "recorded-time" as const,
+      duration_seconds: 40,
+      intro_hold_seconds: 0,
+      outro_hold_seconds: 0,
+    };
+    const bounds = computeTimelineBounds(stages);
+    const evalAt = (p: number) =>
+      computeAdaptiveFollowCamera(stages, spec, p, {
+        viewportWidth: 1920,
+        viewportHeight: 1080,
+        durationS: 40,
+        bounds,
+      });
+
+    const fastInterior = [0.05, 0.15, 0.3, 0.45].map((p) => evalAt(p).baseZoom);
+    const slowInterior = [0.55, 0.7, 0.85, 0.95].map((p) => evalAt(p).baseZoom);
+
+    for (const z of fastInterior) {
+      expect(z).toBe(fastInterior[0]);
+    }
+    for (const z of slowInterior) {
+      expect(z).toBe(slowInterior[0]);
+    }
+    expect(slowInterior[0]!).toBeGreaterThan(fastInterior[0]! + 1.5);
+
+    const standaloneSlow = computeAdaptiveFollowCamera([slowStage], spec, 0.5, {
+      viewportWidth: 1920,
+      viewportHeight: 1080,
+      durationS: 20,
+      bounds,
+    });
+    expect(slowInterior[0]!).toBeCloseTo(standaloneSlow.baseZoom, 3);
+
+    const boundarySamplePoints = [0.47, 0.485, 0.495, 0.5, 0.505, 0.515, 0.53];
+    const boundaryZooms = boundarySamplePoints.map((p) => evalAt(p).baseZoom);
+    expect(boundaryZooms[0]).toBe(fastInterior[0]);
+    expect(boundaryZooms[boundaryZooms.length - 1]).toBe(slowInterior[0]);
+    for (let i = 1; i < boundaryZooms.length; i++) {
+      expect(boundaryZooms[i]!).toBeGreaterThanOrEqual(boundaryZooms[i - 1]!);
+    }
+    expect(boundaryZooms[3]!).toBeCloseTo((fastInterior[0]! + slowInterior[0]!) / 2, 3);
+  });
+
+  it("returns opticalScale === 1 and baseZoom === zoom for fixed follow_zoom_mode and empty stages", () => {
+    const stage = buildLinearStage({
+      id: "fixed-stage",
+      stageOrder: 0,
+      startLat: 46.0,
+      startLon: 8.0,
+      segments: [{ distanceM: 10_000, durationS: 1_000, samples: 20 }],
+    });
+    const fixedSpec = {
+      ...createDefaultRenderSpecV2(),
+      camera_mode: "follow-marker" as const,
+      follow_zoom_mode: "fixed" as const,
+    };
+    const fixedCam = computeAdaptiveFollowCamera([stage], fixedSpec, 0.5);
+    expect(fixedCam.opticalScale).toBe(1);
+    expect(fixedCam.baseZoom).toBe(fixedCam.zoom);
+
+    const adaptiveSpec = {
+      ...createDefaultRenderSpecV2(),
+      camera_mode: "follow-marker" as const,
+      follow_zoom_mode: "adaptive" as const,
+    };
+    const emptyCam = computeAdaptiveFollowCamera([], adaptiveSpec, 0.5);
+    expect(emptyCam.opticalScale).toBe(1);
+    expect(emptyCam.baseZoom).toBe(emptyCam.zoom);
   });
 });

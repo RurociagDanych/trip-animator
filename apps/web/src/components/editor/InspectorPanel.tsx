@@ -646,7 +646,7 @@ export function InspectorPanel({
                 <option value="positron">OpenFreeMap Positron</option>
                 <option value="bright">OpenFreeMap Bright</option>
                 <option value="dark">OpenFreeMap Dark</option>
-                <option value="topo-relief">Topo Relief (3D DEM)</option>
+                <option value="topo-relief">Topo Relief</option>
                 <option value="satellite-hybrid">Satellite Hybrid</option>
                 <option value="editorial-mono">Editorial Monochrome</option>
               </select>

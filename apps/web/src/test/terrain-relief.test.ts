@@ -180,8 +180,8 @@ describe("terrain relief map style injection and z-order", () => {
     expect(ids.indexOf(CONTOUR_LINE_MAJOR_LAYER_ID)).toBeLessThan(ids.indexOf("road"));
     expect(ids.indexOf("road")).toBeLessThan(ids.indexOf(MARKED_TRAILS_HIKING_LAYER_ID));
     expect(ids.indexOf(MARKED_TRAILS_HIKING_LAYER_ID)).toBeLessThan(ids.indexOf(CONTOUR_LABEL_LAYER_ID));
-    expect(ids.indexOf(CONTOUR_LABEL_LAYER_ID)).toBeLessThan(ids.indexOf("place-label"));
-    expect(ids.indexOf("place-label")).toBeLessThan(ids.indexOf(MARKED_TRAILS_LABEL_LAYER_IDS[0]));
+    expect(ids.indexOf(CONTOUR_LABEL_LAYER_ID)).toBeLessThan(ids.indexOf(MARKED_TRAILS_LABEL_LAYER_IDS[0]));
+    expect(ids.indexOf(MARKED_TRAILS_LABEL_LAYER_IDS[0])).toBeLessThan(ids.indexOf("place-label"));
 
     const minor = style.layers.find((l) => l.id === CONTOUR_LINE_MINOR_LAYER_ID);
     const label = style.layers.find((l) => l.id === CONTOUR_LABEL_LAYER_ID) as
@@ -233,8 +233,9 @@ describe("terrain relief map style injection and z-order", () => {
       expect(ids.indexOf("building_footprint")).toBeLessThan(ids.indexOf("road_casing"));
       expect(ids.indexOf("road_major")).toBeLessThan(ids.indexOf(MARKED_TRAILS_HIKING_LAYER_ID));
       expect(ids.indexOf(MARKED_TRAILS_HIKING_LAYER_ID)).toBeLessThan(ids.indexOf(CONTOUR_LABEL_LAYER_ID));
-      expect(ids.indexOf(CONTOUR_LABEL_LAYER_ID)).toBeLessThan(ids.indexOf("road_label"));
-      expect(ids.indexOf("place_label")).toBeLessThan(ids.indexOf(MARKED_TRAILS_LABEL_LAYER_IDS[0]));
+      expect(ids.indexOf(CONTOUR_LABEL_LAYER_ID)).toBeLessThan(ids.indexOf(MARKED_TRAILS_LABEL_LAYER_IDS[0]));
+      expect(ids.indexOf(MARKED_TRAILS_LABEL_LAYER_IDS[0])).toBeLessThan(ids.indexOf("road_label"));
+      expect(ids.indexOf("road_label")).toBeLessThan(ids.indexOf("place_label"));
     }
   });
 
