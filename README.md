@@ -14,7 +14,7 @@ Basemap: [OpenFreeMap](https://openfreemap.org), © [OpenMapTiles](https://openm
 
 ## Status
 
-Active, self-hosted. Last substantive change: 2026-11-26. See [docs/OPERATIONS.md](docs/OPERATIONS.md) for what has and has not been validated.
+Active, self-hosted. Last substantive change: 2026-12-02. See [docs/OPERATIONS.md](docs/OPERATIONS.md) for what has and has not been validated.
 
 ## Architecture
 

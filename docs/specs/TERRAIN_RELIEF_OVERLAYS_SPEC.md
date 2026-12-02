@@ -11,7 +11,7 @@
 - Testing Decisions
 - Out of Scope
 
-Status: Draft.
+Status: Implemented (2D/3D Contour Lines and Hillshade overlays). Delivered: `show_contour_lines` and `show_hillshade` fields in `RenderSpecV2` with legacy `topo-relief` normalization (`show_hillshade` defaults to `true` when omitted), independent Inspector toggles in the editor, on-the-fly Terrarium contour generation via `maplibre-contour` and native MapLibre hillshade layers with automatic light/dark palette adaptation and z-order below routes and Marked Trails, deduplicated Mapzen Terrain Tiles attribution across Editor, ShareView, and MP4 exports, worker anti-SSRF proxy Terrarium allowlist and graceful fallback on upstream errors, plus telemetry schema, API render manifest/hash, worker proxy, and web unit tests. Deferred to a separate specification: 3D Terrain overhaul (camera pitch caps, automatic 3D hillshade, and `deck.gl` route draping over 3D terrain mesh).
 
 ## Problem Statement
 

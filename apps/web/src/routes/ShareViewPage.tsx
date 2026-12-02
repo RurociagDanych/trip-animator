@@ -279,7 +279,6 @@ export function ShareViewPage() {
         await navigator.clipboard.writeText(snippet);
       }
     } catch {
-      // Clipboard may be unavailable in headless tests; still confirm state
     }
     setEmbedCopied(true);
     window.setTimeout(() => setEmbedCopied(false), 2500);

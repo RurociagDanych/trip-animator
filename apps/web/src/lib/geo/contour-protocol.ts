@@ -1,10 +1,14 @@
 import mlcontour from "maplibre-contour";
-import { TERRARIUM_DEM_TILE_URL } from "./map-config";
+import {
+  CONTOUR_ELEVATION_KEY,
+  CONTOUR_LEVEL_KEY,
+  CONTOUR_SOURCE_LAYER,
+  TERRARIUM_DEM_TILE_URL,
+} from "./map-config";
 
 export const CONTOUR_PROTOCOL_ID = "trip-terrarium-contours";
-export const CONTOUR_SOURCE_LAYER = "contours";
-export const CONTOUR_ELEVATION_KEY = "ele";
-export const CONTOUR_LEVEL_KEY = "level";
+export const SHARED_DEM_PROTOCOL_ID = `${CONTOUR_PROTOCOL_ID}-shared`;
+export const CONTOUR_TILE_PROTOCOL_ID = `${CONTOUR_PROTOCOL_ID}-contour`;
 
 const CONTOUR_THRESHOLDS: Record<number, [number, number]> = {
   10: [200, 1000],
@@ -14,7 +18,18 @@ const CONTOUR_THRESHOLDS: Record<number, [number, number]> = {
   14: [10, 50],
 };
 
-interface MapLibreProtocolRegistrar {
+const CONTOUR_TILE_OPTIONS = {
+  multiplier: 1,
+  thresholds: CONTOUR_THRESHOLDS,
+  contourLayer: CONTOUR_SOURCE_LAYER,
+  elevationKey: CONTOUR_ELEVATION_KEY,
+  levelKey: CONTOUR_LEVEL_KEY,
+  extent: 4096,
+  buffer: 1,
+  overzoom: 1,
+} as const;
+
+export interface MapLibreProtocolRegistrar {
   addProtocol: (
     id: string,
     handler: Parameters<InstanceType<typeof mlcontour.DemSource>["setupMaplibre"]>[0]["addProtocol"] extends (
@@ -27,7 +42,29 @@ interface MapLibreProtocolRegistrar {
 }
 
 let sharedDemSource: InstanceType<typeof mlcontour.DemSource> | null = null;
-let contourProtocolRegistered = false;
+const registeredMapLibreInstances = new WeakSet<MapLibreProtocolRegistrar>();
+
+function sortedEntries<T>(record: Record<string, T>): [string, T][] {
+  const entries = Object.entries(record);
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  return entries;
+}
+
+function encodeThresholds(thresholds: Record<number, number | readonly number[]>): string {
+  return sortedEntries(thresholds)
+    .map(([key, value]) => [key, ...(typeof value === "number" ? [value] : value)].join("*"))
+    .join("~");
+}
+
+function encodeContourOptions(options: typeof CONTOUR_TILE_OPTIONS): string {
+  const { thresholds, ...rest } = options;
+  return sortedEntries<string | number>({
+    thresholds: encodeThresholds(thresholds),
+    ...rest,
+  })
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`)
+    .join("&");
+}
 
 function getSharedDemSource(): InstanceType<typeof mlcontour.DemSource> {
   if (!sharedDemSource) {
@@ -46,23 +83,17 @@ function getSharedDemSource(): InstanceType<typeof mlcontour.DemSource> {
 }
 
 export function ensureTerrainContourProtocol(maplibre: MapLibreProtocolRegistrar): string {
-  const source = getSharedDemSource();
-  if (!contourProtocolRegistered) {
-    source.setupMaplibre(maplibre);
-    contourProtocolRegistered = true;
+  if (!registeredMapLibreInstances.has(maplibre)) {
+    getSharedDemSource().setupMaplibre(maplibre);
+    registeredMapLibreInstances.add(maplibre);
   }
   return buildContourTileUrl();
 }
 
+export function buildSharedDemTileUrl(): string {
+  return `${SHARED_DEM_PROTOCOL_ID}://{z}/{x}/{y}`;
+}
+
 export function buildContourTileUrl(): string {
-  return getSharedDemSource().contourProtocolUrl({
-    multiplier: 1,
-    thresholds: CONTOUR_THRESHOLDS,
-    contourLayer: CONTOUR_SOURCE_LAYER,
-    elevationKey: CONTOUR_ELEVATION_KEY,
-    levelKey: CONTOUR_LEVEL_KEY,
-    extent: 4096,
-    buffer: 1,
-    overzoom: 1,
-  });
+  return `${CONTOUR_TILE_PROTOCOL_ID}://{z}/{x}/{y}?${encodeContourOptions(CONTOUR_TILE_OPTIONS)}`;
 }

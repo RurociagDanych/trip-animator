@@ -1,5 +1,3 @@
-"""Canonical telemetry, ingestion, analytics, and render specification schemas."""
-
 import math
 import re
 from datetime import datetime
@@ -80,7 +78,6 @@ _VALID_ACTIVITY_TYPE_SET: frozenset[str] = frozenset(VALID_ACTIVITY_TYPES)
 
 
 def is_activity_type(value: object) -> bool:
-    """Return True if value is one of the 14 canonical ActivityType identifiers."""
     return isinstance(value, str) and value in _VALID_ACTIVITY_TYPE_SET
 
 
@@ -88,7 +85,6 @@ def normalize_activity_type(
     value: object,
     fallback: ActivityType = DEFAULT_ACTIVITY_TYPE,
 ) -> ActivityType:
-    """Normalize an arbitrary string/value to a canonical ActivityType."""
     if isinstance(value, str) and value in _VALID_ACTIVITY_TYPE_SET:
         return value  # type: ignore[return-value]
     if isinstance(value, str) and value.strip():
@@ -525,7 +521,6 @@ def infer_activity_type_from_strava(
     activity_name: str | None = None,
     fallback: ActivityType = DEFAULT_ACTIVITY_TYPE,
 ) -> ActivityType:
-    """Infer canonical ActivityType from Strava sport_type/type or GPX name/type hints."""
     sport_norm, sport_compact, sport_tokens, sport_token_set = _tokenize_activity_text(sport_type)
     name_norm, name_compact, name_tokens, name_token_set = _tokenize_activity_text(activity_name)
 
@@ -578,8 +573,6 @@ PanelPosition = Literal["top", "bottom", "left", "right"]
 
 
 class TrackPoint(BaseModel):
-    """Single sanitized GPS + telemetry observation."""
-
     lat: float = Field(ge=-90.0, le=90.0)
     lon: float = Field(ge=-180.0, le=180.0)
     elev_m: float | None = None
@@ -595,16 +588,12 @@ class TrackPoint(BaseModel):
 
 
 class IngestWarning(BaseModel):
-    """Non-fatal ingestion diagnostic emitted during GPX/FIT/TCX/Strava normalization."""
-
     code: str
     message: str
     count: int = 1
 
 
 class ParsedTrack(BaseModel):
-    """Normalized track parsed from GPX, FIT, TCX, or Strava streams."""
-
     name: str = ""
     activity_type_hint: str = ""
     source_format: SourceFormat = "gpx"
@@ -623,8 +612,6 @@ class ParsedTrack(BaseModel):
 
 
 class SilverTelemetrySummary(BaseModel):
-    """Summary KPIs returned after Polars Silver ETL."""
-
     trip_id: str
     stage_id: str
     point_count: int
@@ -659,8 +646,6 @@ def _default_metrics() -> list[StatisticMetric]:
 
 
 class StatisticsPanelConfig(BaseModel):
-    """Telemetry HUD overlay settings matching and extending v1 parity."""
-
     enabled: bool = True
     position: PanelPosition = "top"
     time_zone: str = "UTC"
@@ -677,8 +662,6 @@ class StatisticsPanelConfig(BaseModel):
 
 
 class CameraKeyframe(BaseModel):
-    """Single timeline-anchored camera/pacing cue for Director storyboarding."""
-
     progress: float = Field(ge=0.0, le=1.0)
     camera_mode: CameraMode = "follow-marker"
     camera_preset: CameraPreset = "dynamic-3d"
@@ -704,8 +687,6 @@ class CameraKeyframe(BaseModel):
 
 
 class StageCameraOverride(BaseModel):
-    """Per-stage camera zoom focus and playback speed override."""
-
     focus_mode: StageFocusMode = "auto"
     target_zoom: float | None = Field(default=None, ge=3.0, le=18.0)
     speed_multiplier: float = Field(default=1.0, ge=0.05, le=3.0)
@@ -739,13 +720,6 @@ class StageCameraOverride(BaseModel):
 
 
 def _move_floating_elevation_chart_into_panel(data: dict[str, Any]) -> dict[str, Any]:
-    """Replace the removed floating chart fields by the chart setting of one panel.
-
-    The chart goes to the enabled bottom panel, else the first enabled top panel. A panel with
-    no metrics counts as enabled, because the editor fills in the default metrics when it loads
-    it. The chart is dropped when no top or bottom panel is enabled (a disabled panel would hide
-    it, and a side panel cannot hold it) or when a panel already holds the chart.
-    """
     if "elevation_chart_overlay" not in data and "elevation_chart_scale" not in data:
         return data
     upgraded = dict(data)
@@ -788,8 +762,6 @@ def _move_floating_elevation_chart_into_panel(data: dict[str, Any]) -> dict[str,
 
 
 class RenderSpecV2(BaseModel):
-    """Immutable versioned animation specification shared by UI, API, and Worker."""
-
     version: Literal[2] = 2
     resolution: ResolutionPreset = "1920x1080"
     fps: Literal[15, 30, 60] = 30
@@ -850,11 +822,6 @@ class RenderSpecV2(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _upgrade_legacy_statistics_panel(cls, data: Any) -> Any:
-        """Turn a stored single `statistics_panel` into a one-element `statistics_panels`.
-
-        The legacy field is discarded when `statistics_panels` is present and not null.
-        The floating `elevation_chart_overlay` and `elevation_chart_scale` move into a panel.
-        """
         if not isinstance(data, dict):
             return data
         upgraded = dict(data)
@@ -925,8 +892,6 @@ class RenderSpecV2(BaseModel):
 
 
 class ClimbHighlight(BaseModel):
-    """Categorized climb detected along a stage track."""
-
     id: str
     stage_id: str
     name: str
@@ -948,8 +913,6 @@ class ClimbHighlight(BaseModel):
 
 
 class MetricSplit(BaseModel):
-    """Distance split (e.g. per-km) summary along a stage."""
-
     split_index: int
     stage_id: str
     start_dist_m: float
@@ -965,8 +928,6 @@ class MetricSplit(BaseModel):
 
 
 class DwellStop(BaseModel):
-    """Stationary dwell-stop cluster (>=180s within 30m) along a stage."""
-
     id: str
     stage_id: str
     lat: float
@@ -980,8 +941,6 @@ class DwellStop(BaseModel):
 
 
 class PeakEffort(BaseModel):
-    """Peak rolling window effort (60s / 300s / 1200s) for power, speed, or HR."""
-
     window_s: int
     metric: Literal["watts", "speed_mps", "hr_bpm"]
     value: float
@@ -991,8 +950,6 @@ class PeakEffort(BaseModel):
 
 
 class StageGeoContext(BaseModel):
-    """Spatial geo-enrichment context resolved from reference GeoParquet tables."""
-
     stage_id: str
     countries: list[str] = Field(default_factory=list)
     regions: list[str] = Field(default_factory=list)
@@ -1000,8 +957,6 @@ class StageGeoContext(BaseModel):
 
 
 class StageEventsBundle(BaseModel):
-    """Complete stage analytics bundle cached in `_events.parquet` sidecar."""
-
     stage_id: str
     trim_start_s: float | None = None
     trim_end_s: float | None = None
@@ -1014,8 +969,6 @@ class StageEventsBundle(BaseModel):
 
 
 class ColorSegment(BaseModel):
-    """Quantized telemetry-colored polyline sub-segment for Deck.gl route ribbons."""
-
     start_idx: int
     end_idx: int
     color: str

@@ -19,6 +19,9 @@ export const CONTOUR_LINE_MAJOR_LAYER_ID = "trip-contour-lines-major";
 export const CONTOUR_LABEL_LAYER_ID = "trip-contour-labels";
 export const CONTOUR_MIN_ZOOM = 10;
 export const CONTOUR_LABEL_MIN_ZOOM = 12;
+export const CONTOUR_SOURCE_LAYER = "contours";
+export const CONTOUR_ELEVATION_KEY = "ele";
+export const CONTOUR_LEVEL_KEY = "level";
 export const MARKED_TRAILS_SOURCE_ID = "trip-marked-trails";
 export const MARKED_TRAILS_HIKING_LAYER_ID = "trip-marked-trails-hiking";
 export const MARKED_TRAILS_CYCLING_LAYER_ID = "trip-marked-trails-cycling";
@@ -28,11 +31,11 @@ export const MARKED_TRAILS_LABEL_LAYER_IDS = [
   "trip-marked-trails-cycling-label",
   "trip-marked-trails-mtb-label",
 ] as const;
-// Matches the profile: tiles stop at z13 and MapLibre overzooms above it.
 const MARKED_TRAILS_MAX_ZOOM = 13;
 const MARKED_TRAILS_MIN_ZOOM = 5;
 const MARKED_TRAILS_LABEL_MIN_ZOOM = 13;
 const MARKED_TRAILS_LABEL_FONT = ["Noto Sans Regular"];
+const DARK_LABEL_PRESETS: ReadonlySet<MapStylePreset> = new Set(["dark", "satellite-hybrid"]);
 
 interface MarkedTrailTypeStyle {
   lineLayerId: string;
@@ -42,10 +45,6 @@ interface MarkedTrailTypeStyle {
   widthScale: number;
 }
 
-// Hiking stays solid; cycling is dashed and MTB is dash-dot. Dash units scale with the line width,
-// so every unit stays at least 1.5 to keep 2 px and 1.5 px lines readable. Ways shared by several
-// types stay readable through drawing order and width: hiking is widest and drawn first, cycling
-// is narrower and MTB is narrowest and drawn last, so each colour shows as an edge of the stack.
 const MARKED_TRAIL_TYPE_STYLES: Record<MarkedTrailType, MarkedTrailTypeStyle> = {
   hiking: {
     lineLayerId: MARKED_TRAILS_HIKING_LAYER_ID,
@@ -71,8 +70,6 @@ const MARKED_TRAIL_TYPE_STYLES: Record<MarkedTrailType, MarkedTrailTypeStyle> = 
 };
 const MARKED_TRAIL_TYPE_ORDER: readonly MarkedTrailType[] = ["hiking", "cycling", "mtb"];
 
-// Widths in px at the zoom stops; an unknown or missing network falls through to the local width.
-// The z5 local width is never drawn: the tile build keeps local ways from z9 only.
 interface NetworkWidthStop {
   zoom: number;
   international: number;
@@ -112,10 +109,6 @@ export interface MarkedTrailsStyleOverlay {
   pmtilesUrl: string | null;
 }
 
-/**
- * Returns the overlay for the map style. The PMTiles URL is kept only while a Marked Trail
- * type is on, so a build published while the overlay is off does not reload the style.
- */
 export function resolveMarkedTrailsOverlay(
   markedTrailTypes: readonly MarkedTrailType[],
   pmtilesUrl: string | null,
@@ -130,6 +123,7 @@ export interface TerrainReliefOverlay {
   showHillshade: boolean;
   showContourLines: boolean;
   contourTileUrl?: string | null;
+  sharedDemTileUrl?: string | null;
 }
 
 export function resolveTerrainReliefOverlay(
@@ -137,13 +131,16 @@ export function resolveTerrainReliefOverlay(
   showHillshade: boolean | undefined,
   showContourLines: boolean | undefined,
   contourTileUrl: string | null,
+  sharedDemTileUrl?: string | null,
 ): TerrainReliefOverlay {
   const hillshade = typeof showHillshade === "boolean" ? showHillshade : mapStyle === "topo-relief";
   const contours = Boolean(showContourLines);
+  const useSharedDem = hillshade && contours && Boolean(contourTileUrl) && Boolean(sharedDemTileUrl);
   return {
     showHillshade: hillshade,
     showContourLines: contours,
     contourTileUrl: contours ? contourTileUrl : null,
+    sharedDemTileUrl: useSharedDem ? sharedDemTileUrl : null,
   };
 }
 
@@ -154,7 +151,7 @@ export function mapStyleKey(
 ): string {
   const types = MARKED_TRAIL_TYPE_ORDER.filter((type) => overlay.markedTrailTypes.includes(type));
   const reliefKey = terrainRelief
-    ? `|${terrainRelief.showHillshade ? "h1" : "h0"}|${terrainRelief.showContourLines ? "c1" : "c0"}|${terrainRelief.contourTileUrl ?? ""}`
+    ? `|${terrainRelief.showHillshade ? "h1" : "h0"}|${terrainRelief.showContourLines ? "c1" : "c0"}|${terrainRelief.contourTileUrl ?? ""}|${terrainRelief.sharedDemTileUrl ?? ""}`
     : "";
   return `${mapStyle}|${overlay.pmtilesUrl ?? ""}|${types.join(",")}${reliefKey}`;
 }
@@ -179,10 +176,12 @@ export function resolveMapStyleUrl(styleId: MapStylePreset): string {
   return OPENFREEMAP_STYLE_URLS[styleId] ?? OPENFREEMAP_STYLE_URLS.liberty;
 }
 
-export function buildTerrariumDemSourceSpec(): RasterDEMSourceSpecification {
+export function buildTerrariumDemSourceSpec(
+  tileUrl: string = TERRARIUM_DEM_TILE_URL,
+): RasterDEMSourceSpecification {
   return {
     type: "raster-dem",
-    tiles: [TERRARIUM_DEM_TILE_URL],
+    tiles: [tileUrl],
     tileSize: 256,
     maxzoom: 15,
     encoding: "terrarium",
@@ -240,17 +239,56 @@ export function sanitizeMapStyle(
   return markedTrails ? injectMarkedTrailLayers(withRelief, markedTrails, styleId) : withRelief;
 }
 
+const GROUND_FILL_SOURCE_LAYERS = new Set(["landcover", "landuse", "park", "water"]);
+const NON_GROUND_FILL_ID_TOKENS = [
+  "building",
+  "road",
+  "highway",
+  "aeroway",
+  "pier",
+  "tunnel",
+  "bridge",
+];
+
+function isGroundBasemapLayer(layer: StyleSpecification["layers"][number]): boolean {
+  if (layer.type === "background" || layer.type === "raster") {
+    return true;
+  }
+  if (layer.type !== "fill") {
+    return false;
+  }
+  const sourceLayer = (layer as { "source-layer"?: string })["source-layer"];
+  if (typeof sourceLayer === "string" && sourceLayer.length > 0) {
+    return GROUND_FILL_SOURCE_LAYERS.has(sourceLayer);
+  }
+  const loweredId = layer.id.toLowerCase();
+  return !NON_GROUND_FILL_ID_TOKENS.some((token) => loweredId.includes(token));
+}
+
 function findReliefInsertIndex(layers: StyleSpecification["layers"]): number {
-  const firstOverlayOrFeatureIdx = layers.findIndex(
-    (layer) =>
-      layer.type === "line" ||
-      layer.type === "fill-extrusion" ||
-      layer.type === "symbol",
+  const lastGroundIdx = layers.findLastIndex(isGroundBasemapLayer);
+  if (lastGroundIdx !== -1) {
+    return lastGroundIdx + 1;
+  }
+  const firstFeatureIdx = layers.findIndex(
+    (layer) => layer.type === "line" || layer.type === "fill-extrusion",
   );
-  if (firstOverlayOrFeatureIdx !== -1) {
-    return firstOverlayOrFeatureIdx;
+  if (firstFeatureIdx !== -1) {
+    return firstFeatureIdx;
   }
   return layers.length;
+}
+
+function findPostFeatureSymbolInsertIndex(layers: StyleSpecification["layers"]): number {
+  const anchorIndex = layers.findLastIndex(
+    (layer) =>
+      layer.type !== "symbol" &&
+      (layer as { "source-layer"?: string })["source-layer"] !== "boundary",
+  );
+  const nextSymbolOffset = layers
+    .slice(anchorIndex + 1)
+    .findIndex((layer) => layer.type === "symbol");
+  return nextSymbolOffset === -1 ? layers.length : anchorIndex + 1 + nextSymbolOffset;
 }
 
 function injectTerrainReliefLayers(
@@ -271,9 +309,13 @@ function injectTerrainReliefLayers(
   const layers = [...style.layers];
   const insertIdx = findReliefInsertIndex(layers);
   const reliefLayers: StyleSpecification["layers"] = [];
+  const hillshadeTileUrl =
+    wantHillshade && wantContours && terrainRelief.sharedDemTileUrl
+      ? terrainRelief.sharedDemTileUrl
+      : TERRARIUM_DEM_TILE_URL;
 
   if (wantHillshade && !layers.some((l) => l.id === HILLSHADE_LAYER_ID)) {
-    nextSources[HILLSHADE_SOURCE_ID] = buildTerrariumDemSourceSpec();
+    nextSources[HILLSHADE_SOURCE_ID] = buildTerrariumDemSourceSpec(hillshadeTileUrl);
     reliefLayers.push({
       id: HILLSHADE_LAYER_ID,
       type: "hillshade",
@@ -299,6 +341,7 @@ function injectTerrainReliefLayers(
     nextSources[CONTOUR_SOURCE_ID] = {
       type: "vector",
       tiles: [terrainRelief.contourTileUrl],
+      minzoom: CONTOUR_MIN_ZOOM,
       maxzoom: 15,
     };
     if (!layers.some((l) => l.id === CONTOUR_LINE_MINOR_LAYER_ID)) {
@@ -306,9 +349,9 @@ function injectTerrainReliefLayers(
         id: CONTOUR_LINE_MINOR_LAYER_ID,
         type: "line",
         source: CONTOUR_SOURCE_ID,
-        "source-layer": "contours",
+        "source-layer": CONTOUR_SOURCE_LAYER,
         minzoom: CONTOUR_MIN_ZOOM,
-        filter: ["==", ["get", "level"], 0],
+        filter: ["==", ["get", CONTOUR_LEVEL_KEY], 0],
         paint: {
           "line-color": onDark ? "rgba(226, 232, 240, 0.28)" : "rgba(120, 74, 34, 0.38)",
           "line-width": 0.75,
@@ -320,9 +363,9 @@ function injectTerrainReliefLayers(
         id: CONTOUR_LINE_MAJOR_LAYER_ID,
         type: "line",
         source: CONTOUR_SOURCE_ID,
-        "source-layer": "contours",
+        "source-layer": CONTOUR_SOURCE_LAYER,
         minzoom: CONTOUR_MIN_ZOOM,
-        filter: [">", ["get", "level"], 0],
+        filter: [">", ["get", CONTOUR_LEVEL_KEY], 0],
         paint: {
           "line-color": onDark ? "rgba(241, 245, 249, 0.52)" : "rgba(104, 61, 24, 0.65)",
           "line-width": 1.35,
@@ -334,15 +377,15 @@ function injectTerrainReliefLayers(
         id: CONTOUR_LABEL_LAYER_ID,
         type: "symbol",
         source: CONTOUR_SOURCE_ID,
-        "source-layer": "contours",
+        "source-layer": CONTOUR_SOURCE_LAYER,
         minzoom: CONTOUR_LABEL_MIN_ZOOM,
-        filter: [">", ["get", "level"], 0],
+        filter: [">", ["get", CONTOUR_LEVEL_KEY], 0],
         layout: {
           "symbol-placement": "line",
           "symbol-spacing": 320,
           "text-size": 10,
           "text-font": MARKED_TRAILS_LABEL_FONT,
-          "text-field": ["concat", ["number-format", ["get", "ele"], {}], " m"],
+          "text-field": ["concat", ["to-string", ["round", ["get", CONTOUR_ELEVATION_KEY]]], " m"],
         },
         paint: {
           "text-color": onDark ? "#e2e8f0" : "#6b3e1a",
@@ -357,12 +400,8 @@ function injectTerrainReliefLayers(
     layers.splice(insertIdx, 0, ...reliefLayers);
   }
   if (contourLabelLayer) {
-    const firstSymbolIdx = layers.findIndex((layer) => layer.type === "symbol");
-    if (firstSymbolIdx !== -1) {
-      layers.splice(firstSymbolIdx, 0, contourLabelLayer);
-    } else {
-      layers.push(contourLabelLayer);
-    }
+    const labelInsertIdx = findPostFeatureSymbolInsertIndex(layers);
+    layers.splice(labelInsertIdx, 0, contourLabelLayer);
   }
 
   return {
@@ -383,7 +422,6 @@ function markedTrailLineLayer(type: MarkedTrailType) {
     filter: ["==", ["get", "type"], type],
     layout: { "line-cap": config.dashArray ? "butt" : "round", "line-join": "round" },
     paint: {
-      // OSM colour values such as "red;white" do not parse; to-color falls back to the default.
       "line-color": ["to-color", ["get", "colour"], config.defaultColour],
       "line-width": networkWidthExpression(config.widthScale),
       "line-opacity": 0.75,
@@ -391,8 +429,6 @@ function markedTrailLineLayer(type: MarkedTrailType) {
     },
   };
 }
-
-const DARK_LABEL_PRESETS: ReadonlySet<MapStylePreset> = new Set(["dark", "satellite-hybrid"]);
 
 function markedTrailLabelLayer(type: MarkedTrailType, styleId?: MapStylePreset) {
   const onDark = styleId !== undefined && DARK_LABEL_PRESETS.has(styleId);
@@ -430,11 +466,7 @@ function injectMarkedTrailLayers(
   const lineLayers = enabled.map(markedTrailLineLayer);
   const labelLayers = enabled.map((type) => markedTrailLabelLayer(type, styleId));
   const layers = [...style.layers];
-  const anchorIndex = layers.findLastIndex(
-    (layer) => layer.type !== "symbol" && (layer as { "source-layer"?: string })["source-layer"] !== "boundary",
-  );
-  const nextSymbolOffset = layers.slice(anchorIndex + 1).findIndex((layer) => layer.type === "symbol");
-  const insertIndex = nextSymbolOffset === -1 ? layers.length : anchorIndex + 1 + nextSymbolOffset;
+  const insertIndex = findPostFeatureSymbolInsertIndex(layers);
   layers.splice(insertIndex, 0, ...(lineLayers as unknown as StyleSpecification["layers"]));
   layers.push(...(labelLayers as unknown as StyleSpecification["layers"]));
   return {
@@ -698,7 +730,6 @@ function computeElevationCurtainData(
     );
     if (pts.length < 2) continue;
 
-    // Stride large tracks to keep polygon count crisp and deterministic
     const stride = Math.max(1, Math.floor(pts.length / 240));
     const sampled = pts.filter((_, i) => i % stride === 0 || i === pts.length - 1);
     const ridgePath: [number, number, number][] = [];

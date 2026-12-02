@@ -121,19 +121,16 @@ export const WEATHER_STATISTIC_METRICS: readonly StatisticMetric[] = [
   "weather-precipitation",
 ];
 
-/** True for the four Activity Weather statistic metrics. */
 export function isWeatherStatisticMetric(metric: StatisticMetric): boolean {
   return WEATHER_STATISTIC_METRICS.includes(metric);
 }
 
-/** True when one enabled statistics panel shows at least one weather metric. */
 export function panelUsesWeatherMetric(
   panel: Pick<StatisticsPanelConfig, "enabled" | "metrics">,
 ): boolean {
   return panel.enabled && panel.metrics.some(isWeatherStatisticMetric);
 }
 
-/** True when any enabled panel shows at least one weather metric. */
 export function usesWeatherMetric(
   panels: readonly Pick<StatisticsPanelConfig, "enabled" | "metrics">[],
 ): boolean {
@@ -1065,12 +1062,10 @@ export interface ManifestPhoto {
   asset_url?: string | null;
 }
 
-/** Marked Trails build the API pinned when the render was enqueued. */
 export interface RenderManifestMarkedTrails {
   build_id: string;
   pmtiles_key: string;
   osm_data_date: string | null;
-  /** Store base as configured: an http(s) URL or a root-relative path (local development). */
   base_url: string;
 }
 
@@ -1089,7 +1084,6 @@ export interface RenderManifest {
   photos?: ManifestPhoto[];
   climbs?: ManifestClimb[];
   marked_trails?: RenderManifestMarkedTrails | null;
-  /** Activity Weather pinned when the render was enqueued; same shape as the editor's. */
   activity_weather?: ActivityWeatherOut | null;
 }
 
@@ -1362,7 +1356,6 @@ function normalizeStatisticsPanel(rawPanel: unknown): StatisticsPanelConfig {
   };
 }
 
-/** Keeps the chart in the first top or bottom panel that holds it and clears every other panel. */
 function keepOneElevationChart(panels: StatisticsPanelConfig[]): void {
   let holder: StatisticsPanelConfig | null = null;
   for (const panel of panels) {
@@ -1375,11 +1368,6 @@ function keepOneElevationChart(panels: StatisticsPanelConfig[]): void {
   }
 }
 
-/**
- * Moves the removed floating chart into a panel: the enabled bottom panel, else the first
- * enabled top panel. The chart is dropped when no top or bottom panel is enabled, and nothing
- * changes when a panel already holds the chart.
- */
 function moveFloatingElevationChart(panels: StatisticsPanelConfig[], raw: LegacyRenderSpecInput): void {
   if (raw.elevation_chart_overlay !== true || panels.some((panel) => panel.elevation_chart)) return;
   const holder =

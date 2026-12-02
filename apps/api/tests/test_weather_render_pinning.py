@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from sqlalchemy import select, update
-from test_postgres_concurrency import (  # noqa: F401  # registers isolated PostgreSQL fixtures
+from test_postgres_concurrency import (  # noqa: F401
     pg_app_factory,
     pg_temp_db_url,
 )

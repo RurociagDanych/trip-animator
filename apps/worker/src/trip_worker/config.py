@@ -1,5 +1,3 @@
-"""Render worker configuration."""
-
 from __future__ import annotations
 
 import ipaddress
@@ -13,8 +11,6 @@ from trip_object_store import ObjectStoreConfig
 
 
 class WorkerSettings(BaseSettings):
-    """Typed environment settings for the deterministic Playwright + FFmpeg render worker."""
-
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
@@ -28,7 +24,7 @@ class WorkerSettings(BaseSettings):
     render_base_url: str = "http://localhost:5173"
     marked_trails_base_url: str = ""
     map_tile_allowlist_raw: str = Field(
-        default="https://tiles.openfreemap.org",
+        default="https://tiles.openfreemap.org,https://s3.amazonaws.com",
         alias="MAP_TILE_ALLOWLIST",
     )
 
@@ -71,7 +67,6 @@ class WorkerSettings(BaseSettings):
 
     @property
     def resolved_tile_cache_dir(self) -> Path | None:
-        """Return resolved Path for tile_cache_dir when configured and non-empty."""
         if self.tile_cache_dir is None:
             return None
         cleaned = self.tile_cache_dir.strip()
@@ -79,13 +74,11 @@ class WorkerSettings(BaseSettings):
 
     @property
     def psycopg_dsn(self) -> str:
-        """Return a libpq-compatible PostgreSQL connection string for psycopg."""
         if self.database_url.startswith("postgresql+psycopg://"):
             return "postgresql://" + self.database_url.removeprefix("postgresql+psycopg://")
         return self.database_url
 
     def object_store_config(self) -> ObjectStoreConfig:
-        """Map the worker object store settings onto the shared `ObjectStoreConfig`."""
         return ObjectStoreConfig(
             backend=self.object_store_backend,
             local_dir=Path(self.local_object_store_dir),
@@ -103,7 +96,6 @@ class WorkerSettings(BaseSettings):
             cleaned = item.strip()
             if not cleaned:
                 continue
-            # Handle bare IPv6 literals (with optional path) before URL parsing.
             if "://" not in cleaned and not cleaned.startswith("[") and cleaned.count(":") > 1:
                 bare_host = cleaned.split("/", 1)[0]
                 try:

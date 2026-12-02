@@ -1,5 +1,3 @@
-"""Headless Playwright Chromium + MapLibre/Deck.gl deterministic frame capture."""
-
 from __future__ import annotations
 
 import asyncio
@@ -7,6 +5,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
@@ -32,11 +31,15 @@ from trip_worker.ssrf import (
 
 logger = logging.getLogger(__name__)
 
-# 300 frames is 10 s at 30 fps and equals the default chunk size, so a chunked render
-# logs roughly one progress line per chunk.
 PROGRESS_LOG_EVERY_FRAMES = 300
 VULKAN_ICD_DIR = Path("/usr/share/vulkan/icd.d")
 _PHOTO_ASSET_PATH = "/render-assets/photos/"
+_OPTIONAL_TERRARIUM_DEM_HOST = "s3.amazonaws.com"
+_OPTIONAL_TERRARIUM_DEM_PATH_PATTERN = re.compile(
+    r"^/elevation-tiles-prod/terrarium/\d+/\d+/\d+\.png$"
+)
+_EXTERNAL_FETCH_MAX_ATTEMPTS = 2
+_EXTERNAL_FETCH_RETRY_DELAY_SECONDS = 0.25
 _TRANSIENT_NAV_ERROR_MARKERS = (
     "ERR_NAME_NOT_RESOLVED",
     "ERR_CONNECTION_REFUSED",
@@ -55,11 +58,11 @@ _MAX_NAV_RETRY_DELAY_SECONDS = 5.0
 
 
 class RenderCancelledError(RuntimeError):
-    """Raised when a render job is cancelled before or during frame capture."""
+    pass
 
 
 class RenderError(RuntimeError):
-    """Raised when headless Chromium rendering fails."""
+    pass
 
 
 @runtime_checkable
@@ -67,14 +70,23 @@ class AsyncRouteHandler(Protocol):
     async def __call__(self, route: Route) -> None: ...
 
 
-# Headers the pinned proxy copies from the page request: PMTiles reads the file with
-# conditional range requests. Everything else (cookies, auth, origin) is deliberately dropped.
 _FORWARDED_REQUEST_HEADERS = ("range", "if-range", "if-match", "if-none-match")
-# Response headers the page needs for ranged reads. Playwright adds Allow-Origin when it
-# fulfills a route but not Expose-Headers, so without the explicit value the cross-origin
-# page cannot read Content-Range or ETag.
 _FORWARDED_RESPONSE_HEADERS = ("content-range", "accept-ranges", "etag", "cache-control")
 _EXPOSED_RESPONSE_HEADERS = "Content-Range, ETag, Accept-Ranges"
+
+
+def _is_optional_terrarium_dem_url(url: str) -> bool:
+    parsed = urlparse(url)
+    return (
+        parsed.scheme == "https"
+        and parsed.port in (None, 443)
+        and (parsed.hostname or "").lower() == _OPTIONAL_TERRARIUM_DEM_HOST
+        and bool(_OPTIONAL_TERRARIUM_DEM_PATH_PATTERN.fullmatch(parsed.path))
+    )
+
+
+def _is_transient_external_status(status_code: int) -> bool:
+    return 500 <= status_code < 600
 
 
 def _forwarded_request_headers(page_headers: Mapping[str, str]) -> dict[str, str]:
@@ -86,11 +98,9 @@ def _external_response_headers(resp: httpx.Response, *, method: str) -> dict[str
     headers = {
         name: resp.headers[name] for name in _FORWARDED_RESPONSE_HEADERS if name in resp.headers
     }
-    # httpx decodes Content-Encoding, so the upstream length only fits a body-less HEAD answer.
     if method == "HEAD" and "content-length" in resp.headers:
         headers["content-length"] = resp.headers["content-length"]
     elif method != "HEAD" and resp.status_code != 304:
-        # A 304 has no body, so a length of 0 would misdescribe the cached entity.
         headers["content-length"] = str(len(resp.content))
     headers["access-control-expose-headers"] = _EXPOSED_RESPONSE_HEADERS
     return headers
@@ -105,8 +115,6 @@ def _detect_image_content_type(data: bytes) -> str:
 
 
 class TileCache:
-    """Bounded disk cache (`{sha256[:2]}/{sha256}.bin` + `.meta.json`) for HTTPS tiles."""
-
     def __init__(self, cache_dir: Path, max_bytes: int = 512 * 1024 * 1024) -> None:
         self.cache_dir = cache_dir.resolve()
         self.max_bytes = max(0, int(max_bytes))
@@ -195,7 +203,6 @@ def _chromium_angle_backend(settings: WorkerSettings) -> str:
 
 
 def build_chromium_launch_args(settings: WorkerSettings) -> list[str]:
-    """Return headless Chromium launch arguments for WebGL MapLibre/Deck.gl rendering."""
     args = [
         "--disable-dev-shm-usage",
         "--enable-webgl",
@@ -229,7 +236,6 @@ def _chromium_launch_env(settings: WorkerSettings) -> dict[str, str | float | bo
             f"Mesa Lavapipe Vulkan driver not found in {VULKAN_ICD_DIR}. "
             "Install mesa-vulkan-drivers or set WORKER_CPU_RENDERER=swiftshader."
         )
-    # Restrict only Chromium to the software driver, even on hosts with GPUs.
     return {
         **os.environ,
         "VK_DRIVER_FILES": os.pathsep.join(map(str, manifests)),
@@ -289,9 +295,7 @@ async def _launch_chromium(playwright: Playwright, settings: WorkerSettings) -> 
 
 
 def build_manifest_init_script(manifest: RenderManifest) -> str:
-    """Return JS init script safely assigning `window.__TRIP_RENDER_MANIFEST__`."""
     payload = manifest.model_dump(mode="json")
-    # Keep stored manifests compatible while allowing Chromium's img-src 'self' check to pass.
     for photo in payload["photos"]:
         if photo["asset_url"] == f"https://render-assets.local/{photo['id']}":
             photo["asset_url"] = f"{_PHOTO_ASSET_PATH}{quote(photo['id'], safe='')}"
@@ -310,11 +314,6 @@ def make_ssrf_route_handler(
     http_client: httpx.AsyncClient | None = None,
     fetch_failures: list[str] | None = None,
 ) -> AsyncRouteHandler:
-    """Create a Playwright `page.route()` handler enforcing SSRF, virtual photos, and tile cache.
-
-    When `fetch_failures` is given, the exception type name of each external fetch that
-    raised is appended to it, so the caller can fail a render that lost map data.
-    """
     owned_client: httpx.AsyncClient | None = None
 
     async def _fetch_external(
@@ -332,15 +331,27 @@ def make_ssrf_route_handler(
             client = owned_client
         req_kwargs = build_external_request_kwargs(target)
         req_kwargs["headers"] = {**extra_headers, **req_kwargs["headers"]}
-        with pin_external_target(target):
-            return await client.request(method, url, follow_redirects=False, **req_kwargs)
+        max_attempts = _EXTERNAL_FETCH_MAX_ATTEMPTS if method == "GET" else 1
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with pin_external_target(target):
+                    resp = await client.request(method, url, follow_redirects=False, **req_kwargs)
+            except httpx.TransportError:
+                if attempt >= max_attempts:
+                    raise
+                await asyncio.sleep(_EXTERNAL_FETCH_RETRY_DELAY_SECONDS * attempt)
+                continue
+            if attempt < max_attempts and _is_transient_external_status(resp.status_code):
+                await asyncio.sleep(_EXTERNAL_FETCH_RETRY_DELAY_SECONDS * attempt)
+                continue
+            return resp
+        raise RuntimeError("External fetch loop exited without returning a response")
 
     async def _handle_route(route: Route) -> None:
         url = route.request.url
         parsed = urlparse(url)
         method = str(getattr(route.request, "method", "GET")).upper()
 
-        # Always evaluate SSRF policy and pin DNS BEFORE consulting tile_cache or fetching
         decision = await resolve_and_validate_external_target_async(
             url,
             render_origin=render_origin,
@@ -379,7 +390,6 @@ def make_ssrf_route_handler(
             await route.continue_()
             return
 
-        # External HTTPS requests must NEVER call route.continue_() (even when tile_cache is None)
         if method not in {"GET", "HEAD"} or decision.target is None:
             logger.warning(
                 "Blocked disallowed external HTTP method=%s host=%s",
@@ -392,14 +402,12 @@ def make_ssrf_route_handler(
         try:
             forwarded_headers = _forwarded_request_headers(await route.request.all_headers())
         except Exception:
-            # Without the page headers a ranged read would get the whole file, so give up.
             logger.warning("Could not read request headers host=%s", parsed.hostname)
             try:
                 await route.abort("failed")
             except Exception:
                 logger.debug("Ignoring error aborting Playwright route", exc_info=True)
             return
-        # The cache is keyed by URL alone, so a partial body must never be stored or served.
         cacheable = tile_cache is not None and method == "GET" and "range" not in forwarded_headers
 
         if tile_cache is not None and cacheable:
@@ -409,20 +417,32 @@ def make_ssrf_route_handler(
                 await route.fulfill(status=200, content_type=content_type, body=body)
                 return
 
+        is_optional_dem = _is_optional_terrarium_dem_url(url)
+
         try:
             resp = await _fetch_external(
                 url, method=method, target=decision.target, extra_headers=forwarded_headers
             )
         except Exception as exc:
-            # Every route must end in fulfill or abort, so any failure of the external
-            # fetch aborts here instead of propagating out of the callback.
-            logger.warning(
-                "External Playwright request failed error_type=%s host=%s",
-                type(exc).__name__,
-                parsed.hostname,
-            )
-            if fetch_failures is not None:
-                fetch_failures.append(type(exc).__name__)
+            if is_optional_dem:
+                logger.warning(
+                    "Optional Terrarium DEM tile request failed error_type=%s host=%s",
+                    type(exc).__name__,
+                    parsed.hostname,
+                    extra={
+                        "event": "optional_dem_tile_failed",
+                        "host": parsed.hostname,
+                        "error_type": type(exc).__name__,
+                    },
+                )
+            else:
+                logger.warning(
+                    "External Playwright request failed error_type=%s host=%s",
+                    type(exc).__name__,
+                    parsed.hostname,
+                )
+                if fetch_failures is not None:
+                    fetch_failures.append(type(exc).__name__)
             try:
                 await route.abort("failed")
             except Exception:
@@ -436,6 +456,23 @@ def make_ssrf_route_handler(
                 parsed.hostname,
             )
             await route.abort("blockedbyclient")
+            return
+
+        if is_optional_dem and not (200 <= resp.status_code < 300) and resp.status_code != 304:
+            logger.warning(
+                "Optional Terrarium DEM tile returned non-2xx status=%d host=%s",
+                resp.status_code,
+                parsed.hostname,
+                extra={
+                    "event": "optional_dem_tile_non_2xx",
+                    "host": parsed.hostname,
+                    "status_code": resp.status_code,
+                },
+            )
+            try:
+                await route.abort("failed")
+            except Exception:
+                logger.debug("Ignoring error aborting Playwright route", exc_info=True)
             return
 
         raw_ct = resp.headers.get("content-type", "application/octet-stream")
@@ -453,8 +490,6 @@ def make_ssrf_route_handler(
 
 
 class _TrackedRouteHandler:
-    """Run each route callback as a task that the render scope can wait for."""
-
     def __init__(self, handler: AsyncRouteHandler) -> None:
         self._handler = handler
         self._tasks: set[asyncio.Task[None]] = set()
@@ -475,10 +510,6 @@ async def _external_route_scope(
     page: Page,
     route_handler: AsyncRouteHandler,
 ) -> AsyncIterator[AsyncRouteHandler]:
-    """Yield a tracked route handler, then unroute it and wait for in-flight calls on exit.
-
-    The pinned HTTP client used by the handler must be closed only after this scope exits.
-    """
     tracked = _TrackedRouteHandler(route_handler)
     try:
         yield tracked
@@ -618,12 +649,6 @@ async def probe_manifest_frame_count(
     browser: Browser | None = None,
     resolve_dns: bool = True,
 ) -> int:
-    """Return the total frame count the browser schedule reports, without capturing frames.
-
-    Cinematic photo stops add time that only the shared web schedule can compute, so the
-    worker asks the same code that renders the frames instead of re-implementing it.
-    """
-
     async def _probe(target: Browser) -> int:
         context = await target.new_context(
             viewport={"width": manifest.width, "height": manifest.height},
@@ -676,7 +701,6 @@ async def render_manifest_with_page(
     photo_assets: Mapping[str, bytes] | None = None,
     tile_cache: TileCache | None = None,
 ) -> int:
-    """Drive `/render/{job_id}` on an open Playwright Page and pipe frames into FFmpeg."""
     if is_cancelled is not None and await asyncio.to_thread(is_cancelled):
         raise RenderCancelledError(f"Render job {manifest.job_id} was cancelled before start")
 
@@ -733,7 +757,6 @@ async def render_manifest_with_page(
         encoder.start()
         frames_written = 0
         try:
-            # Silent preroll settle before capturing [eff_start, eff_end)
             preroll_start = max(0, eff_start - max(0, preroll_frames))
             for pre_idx in range(preroll_start, eff_start):
                 if pre_idx == preroll_start or pre_idx % settings.lease_renew_interval_frames == 0:
@@ -855,8 +878,6 @@ async def render_manifest_with_page(
 
 
 class WarmPlaywrightHost:
-    """Thread-affine persistent asyncio event loop and warm Chromium browser host."""
-
     def __init__(self, settings: WorkerSettings) -> None:
         self._settings = settings
         self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
@@ -872,15 +893,12 @@ class WarmPlaywrightHost:
 
     @property
     def render_count(self) -> int:
-        """Number of renders dispatched to the active Chromium instance."""
         return self._render_count
 
     def run_coro[T](self, coro: Coroutine[Any, Any, T]) -> T:
-        """Execute an async coroutine on the worker thread's persistent event loop."""
         return self._loop.run_until_complete(coro)
 
     async def acquire_browser(self) -> Browser:
-        """Return a connected Chromium Browser, launching or recycling when needed."""
         if self._browser is not None:
             needs_recycle = (
                 not self._browser.is_connected()
@@ -900,7 +918,6 @@ class WarmPlaywrightHost:
         return self._browser
 
     async def reset_browser(self) -> None:
-        """Close the active Browser instance so the next render launches a fresh one."""
         browser = self._browser
         self._browser = None
         self._render_count = 0
@@ -911,7 +928,6 @@ class WarmPlaywrightHost:
                 logger.debug("Ignoring error closing recycled/crashed Chromium", exc_info=True)
 
     async def aclose(self) -> None:
-        """Shut down the active Chromium Browser and Playwright driver."""
         await self.reset_browser()
         pw = self._playwright
         self._playwright = None
@@ -922,7 +938,6 @@ class WarmPlaywrightHost:
                 logger.debug("Ignoring error stopping Playwright", exc_info=True)
 
     def close(self) -> None:
-        """Synchronously close browser resources and the owned event loop."""
         if self._loop.is_closed():
             return
         try:
@@ -984,7 +999,6 @@ async def render_manifest_to_mp4(
     gop_aligned: bool = False,
     browser: Browser | None = None,
 ) -> Path:
-    """Launch or reuse headless Chromium via Playwright, capture frames, and encode MP4."""
     if is_cancelled is not None and is_cancelled():
         raise RenderCancelledError(f"Render job {manifest.job_id} was cancelled before launch")
 

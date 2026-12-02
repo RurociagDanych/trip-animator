@@ -187,7 +187,7 @@ variable "render_retention_days" {
 variable "map_tile_allowlist" {
   description = "Comma-separated allowed map tile origin URLs."
   type        = string
-  default     = "https://tiles.openfreemap.org"
+  default     = "https://tiles.openfreemap.org,https://s3.amazonaws.com"
 }
 
 variable "log_level" {

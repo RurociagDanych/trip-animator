@@ -91,13 +91,13 @@ variable "cloudfront_price_class" {
 variable "map_tile_csp_origins" {
   description = "Space-separated map tile origins for CloudFront CSP header."
   type        = string
-  default     = "https://tiles.openfreemap.org"
+  default     = "https://tiles.openfreemap.org https://s3.amazonaws.com"
 }
 
 variable "map_tile_allowlist" {
   description = "Comma-separated map tile origins for API and worker containers."
   type        = string
-  default     = "https://tiles.openfreemap.org"
+  default     = "https://tiles.openfreemap.org,https://s3.amazonaws.com"
 }
 
 variable "render_retention_days" {
