@@ -83,6 +83,8 @@ export interface OverlayScenario {
   /** Panel that holds the Elevation Chart; absent or null leaves the chart off. */
   chart?: ScenarioChart | null;
   chapterCard: boolean;
+  /** Overrides whether the card is fading in; defaults to `chapterCard`. */
+  chapterCardActive?: boolean;
   watermark: boolean;
   chapterCardScale?: number;
   chapterCardPosition?: ChapterCardPosition;
@@ -142,7 +144,7 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
     viewportH: s.height,
     isPreview: s.watermark,
     hasActivePhoto: s.photo ?? false,
-    hasActiveChapterCard: s.chapterCard,
+    hasActiveChapterCard: s.chapterCardActive ?? s.chapterCard,
     hasActiveFinalePoster: s.finale ?? false,
     mapCredits: s.mapCredits,
     climbCalloutTargets: s.climbCalloutTargets,

@@ -36,9 +36,10 @@ const GRID_CHAPTER_POSITIONS: ChapterCardPosition[] = ["top", "bottom"];
 const GRID_TIMEOUT_MS = 30_000;
 const GRID_MAP_CREDITS = [SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
 // The poster never shrinks (owner decision), so on 720x720 and 720x900 with two panels and a
-// reserved map credit it can have no free place. Measured over this grid: 888 overlaps of the
-// poster with panels, photo cards or the color legend, all in scenarios without a chart.
-const MAX_POSTER_OVERLAPS = 888;
+// reserved map credit it can have no free place. Measured over this grid: 372 overlaps of the
+// poster with panels, photo cards or the color legend per chapter card position, all in
+// scenarios without a chart.
+const MAX_POSTER_OVERLAPS_PER_POSITION = 372;
 // Hidden chapter cards over this grid, measured separately for the scenarios without a chart and
 // with one (of 442,368 scenarios with a chart and 61,440 without). The card keeps a centered
 // x and stacks on the panels, map credit and legend under it, so it is hidden when that stack
@@ -251,13 +252,17 @@ describe("exhaustive overlay grid over every export resolution", () => {
 
   it("lets a finale poster without a free place overlap only panels, photo cards or the legend on 720x720 and 720x900", () => {
     const posterOverlaps = solveGrid().overlaps.filter((overlap) => overlap.includes("finalePoster"));
+    expectNone(posterOverlaps.filter((overlap) => !overlap.includes("|no chart|")));
+    for (const position of GRID_CHAPTER_POSITIONS) {
+      const count = posterOverlaps.filter((overlap) => new RegExp(`\\|chapter [\\d.]+ ${position}\\|`).test(overlap)).length;
+      expect(count, `poster overlaps with the ${position} card`).toBeLessThanOrEqual(MAX_POSTER_OVERLAPS_PER_POSITION);
+    }
     expectNone(
       posterOverlaps.filter(
         (overlap) =>
           !/^720x(720|900)\|/.test(overlap) || !/: (panel\d|photoCard|colorLegend) x finalePoster$/.test(overlap),
       ),
     );
-    expect(posterOverlaps.length).toBeLessThanOrEqual(MAX_POSTER_OVERLAPS);
   });
 
   it("reserves the map credit in every scenario", () => {

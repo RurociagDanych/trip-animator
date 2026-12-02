@@ -26,7 +26,7 @@ import {
   type TimelinePoint,
   type TimelineStage,
 } from "../lib/geo/timeline";
-import { LONG_MAP_CREDITS, solveScenario, type OverlayScenario } from "./overlay-layout-scenarios";
+import { LONG_MAP_CREDITS, SHORT_MAP_CREDITS, overlappingPairs, solveScenario, type OverlayScenario } from "./overlay-layout-scenarios";
 
 function holdElevationChart(spec: RenderSpecV2, enabled: boolean): void {
   const holder = spec.statistics_panels.find((panel) => panel.position === "top" || panel.position === "bottom");
@@ -1033,4 +1033,27 @@ describe("chapter card position", () => {
     expect(rectsIntersect(rect, credit)).toBe(false);
     expect(rectsIntersect(rect, panel)).toBe(false);
   });
+
+  it("re-places the photo card when the finale poster hides the chapter card", () => {
+    const scenario: OverlayScenario = {
+      width: 720,
+      height: 720,
+      firstPanel: "top",
+      secondPanel: "left",
+      chart: { panel: "first", side: "left", scale: 0.5 },
+      chapterCard: true,
+      chapterCardScale: 1,
+      chapterCardPosition: "bottom",
+      watermark: false,
+      colorLegend: true,
+      photo: true,
+      finale: true,
+      mapCredits: SHORT_MAP_CREDITS,
+    };
+    const layout = solveScenario(scenario);
+    expect(layout.chapterCard).toBeNull();
+    expect(layout.photoCard).not.toBeNull();
+    expect(overlappingPairs(layout)).toEqual([]);
+  });
+
 });
