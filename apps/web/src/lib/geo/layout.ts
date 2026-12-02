@@ -1254,8 +1254,11 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
 
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
+  // The slot is solved whenever cards are enabled, not only while one is visible, so the photo
+  // card keeps its place while a card fades in and out.
+  let chapterSlot: StageLayoutSolution["chapterCard"] = null;
   let resolvedChapterCard: StageLayoutSolution["chapterCard"] = null;
-  if (activeChapter) {
+  if (spec.show_chapter_cards || activeChapter) {
     const chBase = estimateChapterCardSize(safeW);
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
@@ -1295,7 +1298,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       chapterScale = Math.max(MIN_CHAPTER_CARD_SCALE, roundScale(chapterScale * 0.9));
       chapterRect = placeChapterCard(scaleOverlaySize(chBase, chapterScale));
     }
-    resolvedChapterCard = chapterRect ? { rect: chapterRect, scale: chapterScale } : null;
+    chapterSlot = chapterRect ? { rect: chapterRect, scale: chapterScale } : null;
   }
 
   const photoStyle: PhotoCardStyle = spec.photo_card_style ?? "corner";
@@ -1451,30 +1454,30 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   };
   let resolvedPhotoCard: StageLayoutSolution["photoCard"] = null;
   if (hasActivePhoto) {
-    resolvedPhotoCard = placePhotoCard(resolvedChapterCard?.rect ?? null);
+    resolvedPhotoCard = placePhotoCard(chapterSlot?.rect ?? null);
     // The chapter card has priority, but when the photo card finds no free place the chapter card
     // is hidden rather than drawn under it, or rather than pushing the photo card onto a panel.
-    if (resolvedChapterCard) {
+    if (chapterSlot) {
       const photoRect = resolvedPhotoCard.rect;
       const hitsFixed = (rect: Rect): boolean =>
         [...placedHudRects, ...(resolvedColorLegend ? [resolvedColorLegend.rect] : []), ...cornerObstacles].some(
           (obstacle) => rectsIntersect(rect, obstacle),
         );
-      let hideChapter = rectsIntersect(photoRect, resolvedChapterCard.rect);
+      let hideChapter = rectsIntersect(photoRect, chapterSlot.rect);
       if (!hideChapter && hitsFixed(photoRect)) {
         hideChapter = !hitsFixed(placePhotoCard(null).rect);
       }
       if (hideChapter) {
-        resolvedChapterCard = null;
+        chapterSlot = null;
         resolvedPhotoCard = placePhotoCard(null);
       }
     }
   }
+  resolvedChapterCard = activeChapter ? chapterSlot : null;
 
   const activeFinale =
     input.hasActiveFinalePoster ?? (spec.show_finale_poster && evaluated.progressRatio >= 0.999);
-  let resolvedFinalePoster: StageLayoutSolution["finalePoster"] = null;
-  const solvePoster = (): void => {
+  const solvePoster = (): StageLayoutSolution["finalePoster"] => {
     if (activeFinale) {
       const fpSize = estimateFinalePosterSize(safeW, safeH);
       const obstacles: Rect[] = [];
@@ -1553,16 +1556,22 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           if (resolvedChapterCard && rectsIntersect(posterRect, resolvedChapterCard.rect)) resolvedChapterCard = null;
         }
       }
-      resolvedFinalePoster = { rect: posterRect };
+      return { rect: posterRect };
     }
+    return null;
   };
-  const chapterBeforePoster = resolvedChapterCard;
-  solvePoster();
-  // The photo card was placed around a chapter card that the poster then hid, so it would stay
-  // displaced for nothing and could end up under the poster.
-  if (chapterBeforePoster && !resolvedChapterCard && resolvedPhotoCard) {
+  let resolvedFinalePoster = solvePoster();
+  // The photo card was placed around a chapter slot that the poster then hid or that is not drawn,
+  // so it would stay displaced for nothing and could end up under the poster.
+  if (
+    chapterSlot &&
+    !resolvedChapterCard &&
+    resolvedPhotoCard &&
+    resolvedFinalePoster &&
+    (activeChapter || rectsIntersect(resolvedFinalePoster.rect, resolvedPhotoCard.rect))
+  ) {
     resolvedPhotoCard = placePhotoCard(null);
-    solvePoster();
+    resolvedFinalePoster = solvePoster();
   }
 
   const resolvedClimbCallouts: ClimbCalloutSlot[] = [];

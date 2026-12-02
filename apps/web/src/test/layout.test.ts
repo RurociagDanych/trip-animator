@@ -973,15 +973,37 @@ describe("chapter card position", () => {
     expect(rect.y + rect.height).toBe(FRAME_H - EDGE);
   });
 
-  it.each(["top", "bottom"] as const)(
-    "keeps the %s card centered and clear of an active photo card",
-    (chapterCardPosition) => {
-      const without = solveCard({ chapterCardPosition, firstPanel: chapterCardPosition });
-      const withPhoto = solveCard({ chapterCardPosition, firstPanel: chapterCardPosition, photo: true });
-      expect(withPhoto.layout.photoCard).not.toBeNull();
-      expect(Math.abs(withPhoto.rect.x - (FRAME_W - withPhoto.rect.width) / 2)).toBeLessThanOrEqual(1);
-      expect(withPhoto.rect).toEqual(without.rect);
+  // Frames where the photo card's default corner is taken by the card's slot, so the two actually meet.
+  const MEETING_FRAMES = [
+    ["720x1280, bottom card, top panel", 720, 1280, "bottom", "top"],
+    ["720x1280, top card, left panel", 720, 1280, "top", "left"],
+    ["720x720, bottom card, top panel", 720, 720, "bottom", "top"],
+    ["720x720, top card, bottom panel", 720, 720, "top", "bottom"],
+  ] as const;
+
+  it.each(MEETING_FRAMES)(
+    "keeps the card centered and the photo card clear of it: %s",
+    (_name, width, height, chapterCardPosition, firstPanel) => {
+      const frame = { width, height, chapterCardPosition, firstPanel, photo: true };
+      const withPhoto = solveCard(frame);
+      const withoutPhoto = solveCard({ ...frame, photo: false });
+      const cardsOff = solveScenario({ ...base, ...frame, chapterCard: false });
+      expect(Math.abs(withPhoto.rect.x - (width - withPhoto.rect.width) / 2)).toBeLessThanOrEqual(1);
+      expect(withPhoto.rect).toEqual(withoutPhoto.rect);
       expect(rectsIntersect(withPhoto.rect, withPhoto.layout.photoCard!.rect)).toBe(false);
+      expect(withPhoto.layout.photoCard!.rect).not.toEqual(cardsOff.photoCard!.rect);
+    },
+  );
+
+  it.each(MEETING_FRAMES)(
+    "does not move the photo card when the chapter card fades in or out: %s",
+    (_name, width, height, chapterCardPosition, firstPanel) => {
+      const frame = { width, height, chapterCardPosition, firstPanel, photo: true };
+      const shown = solveScenario({ ...base, ...frame, chapterCardActive: true });
+      const hidden = solveScenario({ ...base, ...frame, chapterCardActive: false });
+      expect(shown.chapterCard).not.toBeNull();
+      expect(hidden.chapterCard).toBeNull();
+      expect(hidden.photoCard!.rect).toEqual(shown.photoCard!.rect);
     },
   );
 
@@ -1034,8 +1056,9 @@ describe("chapter card position", () => {
     expect(rectsIntersect(rect, panel)).toBe(false);
   });
 
-  it("re-places the photo card when the finale poster hides the chapter card", () => {
+  it.each([true, false])("re-places the photo card when the finale poster hides the chapter card (active %s)", (chapterCardActive) => {
     const scenario: OverlayScenario = {
+      chapterCardActive,
       width: 720,
       height: 720,
       firstPanel: "top",
