@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 from sqlalchemy import select, update
-from test_postgres_concurrency import (  # noqa: F401  # registers isolated PostgreSQL fixtures
+from test_postgres_concurrency import (  # noqa: F401
     pg_app_factory,
     pg_temp_db_url,
 )
@@ -27,7 +27,7 @@ _WEATHER_SPEC: dict[str, Any] = {
     "statistics_panels": [{"metrics": ["speed", "weather-temperature"]}]
 }
 _PLAIN_SPEC: dict[str, Any] = {"statistics_panels": [{"metrics": ["speed", "elevation"]}]}
-_GOLDEN_PLAIN_HASH = "0c4ccdf56244b51c1f5f3fe5c4c4b88be51d4f005f9ee6154c3637ec5bc04377"
+_GOLDEN_PLAIN_HASH = "ee7e9bae9feb64e3f54326d549ce63f3fe6e0d76577e9ea04876218f7c0d7034"
 
 
 @pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])

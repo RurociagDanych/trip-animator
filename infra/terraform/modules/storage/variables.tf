@@ -87,7 +87,7 @@ variable "acm_certificate_arn" {
 variable "map_tile_csp_origins" {
   description = "Space-separated map tile origins allowed in Content-Security-Policy."
   type        = string
-  default     = "https://tiles.openfreemap.org"
+  default     = "https://tiles.openfreemap.org https://s3.amazonaws.com"
 }
 
 variable "kms_deletion_window_days" {

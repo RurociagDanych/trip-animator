@@ -407,7 +407,6 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       render(<RouterProvider router={router} />);
       await screen.findByTestId("stage-split-section");
 
-      // 4.6 s of a 23 s film is 4.6 s of journey, which is progress 0.23 and 9.2 km of stage 1.
       useEditorStore.getState().setCurrentTimeRatio(0.2);
       fireEvent.click(screen.getByTestId("stage-split-use-playhead"));
       expect((screen.getByTestId("stage-split-slider") as HTMLInputElement).value).toBe("9200");
@@ -1012,7 +1011,13 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       );
 
       fireEvent.change(screen.getByLabelText("Map style"), { target: { value: "topo-relief" } });
-      expect(onUpdateSpec).toHaveBeenCalledWith({ map_style: "topo-relief" });
+      expect(onUpdateSpec).toHaveBeenCalledWith({ map_style: "topo-relief", show_hillshade: true });
+
+      fireEvent.click(screen.getByLabelText("Contour Lines"));
+      expect(onUpdateSpec).toHaveBeenCalledWith({ show_contour_lines: true });
+
+      fireEvent.click(screen.getByLabelText("Hillshade"));
+      expect(onUpdateSpec).toHaveBeenCalledWith({ show_hillshade: true });
 
       fireEvent.change(screen.getByLabelText("Color route by"), { target: { value: "grade" } });
       expect(onUpdateSpec).toHaveBeenCalledWith({ color_by: "grade" });

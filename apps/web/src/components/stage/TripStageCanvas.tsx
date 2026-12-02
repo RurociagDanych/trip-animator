@@ -68,17 +68,27 @@ import {
   truncatePinLabel,
 } from "../../lib/geo/climb-names";
 import {
+  CONTOUR_SOURCE_ID,
+  HILLSHADE_SOURCE_ID,
   TERRAIN_SOURCE_ID,
   type MarkedTrailsStyleOverlay,
+  type TerrainReliefOverlay,
   buildDeckOverlayProps,
   buildElevationCurtainData,
   buildMapLibreInitOptions,
   mapStyleKey,
   resolveMarkedTrailsOverlay,
+  resolveTerrainReliefOverlay,
   buildTerrariumDemSourceSpec,
   resolveMapStyleUrl,
   sanitizeMapStyle,
 } from "../../lib/geo/map-config";
+import {
+  CONTOUR_PROTOCOL_ID,
+  buildContourTileUrl,
+  buildSharedDemTileUrl,
+  ensureTerrainContourProtocol,
+} from "../../lib/geo/contour-protocol";
 import {
   MARKED_TRAILS_PMTILES_PROTOCOL,
   type MarkedTrailsBuild,
@@ -116,11 +126,32 @@ import { StatisticsHud } from "./StatisticsHud";
 const BUILDINGS_LAYER_ID = "trip-3d-buildings";
 const EMPTY_MATCHED_PHOTOS: readonly MatchedPhoto[] = [];
 const EMPTY_CLIMBS: readonly (ClimbHighlightOut | ManifestClimb)[] = [];
+const OPTIONAL_TERRAIN_SOURCE_IDS = new Set<string>([
+  TERRAIN_SOURCE_ID,
+  HILLSHADE_SOURCE_ID,
+  CONTOUR_SOURCE_ID,
+]);
+
+function isOptionalTerrainSourceError(event: object): boolean {
+  const record = event as {
+    sourceId?: unknown;
+    error?: { message?: unknown; url?: unknown };
+  };
+  if (typeof record.sourceId === "string" && OPTIONAL_TERRAIN_SOURCE_IDS.has(record.sourceId)) {
+    return true;
+  }
+  const url = typeof record.error?.url === "string" ? record.error.url : "";
+  const message = typeof record.error?.message === "string" ? record.error.message : "";
+  const combined = `${url} ${message}`;
+  return (
+    combined.includes("elevation-tiles-prod/terrarium") ||
+    combined.includes(CONTOUR_PROTOCOL_ID)
+  );
+}
 
 export interface TripStageCanvasHandle {
   waitForReady: () => Promise<void>;
   waitForFrameSettle: (cameraChanged?: boolean) => Promise<void>;
-  /** Settles a local export frame without waiting for browser animation callbacks. */
   redrawForLocalExport: (signal: AbortSignal, initial?: boolean) => Promise<void>;
 }
 
@@ -163,7 +194,6 @@ export interface TripStageCanvasProps {
 
 let markedTrailsProtocolRegistered = false;
 
-/** Registers the `pmtiles://` source scheme once; MapLibre keeps protocols on the global class. */
 function ensureMarkedTrailsProtocol(): void {
   if (markedTrailsProtocolRegistered) {
     return;
@@ -239,7 +269,6 @@ function sync3dBuildingsAndSky(
       return;
     }
 
-    // 3D DEM terrain & hillshade (safe offline fallback)
     const wantTerrain = enable3d || mapStyle === "topo-relief";
     const terrainCapable = map as unknown as {
       getSource?: (id: string) => unknown;
@@ -262,13 +291,11 @@ function sync3dBuildingsAndSky(
           });
         }
       } catch {
-        // Ignore DEM source errors when offline or running in mocked environments
       }
     } else if (typeof terrainCapable.setTerrain === "function") {
       try {
         terrainCapable.setTerrain(null);
       } catch {
-        // Ignore teardown race
       }
     }
 
@@ -344,7 +371,6 @@ function sync3dBuildingsAndSky(
       }
     }
   } catch {
-    // Ignore styles without building vector layers or unsupported sky properties
   }
 }
 
@@ -681,10 +707,6 @@ interface FrameLayerProps {
   children: ReactNode;
 }
 
-/**
- * Lays its children out in export-frame pixels and scales them to the displayed frame, so the
- * editor preview draws overlays exactly like the export. At scale 1 it adds no element.
- */
 function FrameLayer({ frame, scale, zClass, testId, children }: FrameLayerProps) {
   if (scale === 1) {
     return <>{children}</>;
@@ -782,8 +804,6 @@ export function TripStageCanvas({
     if (!el || typeof ResizeObserver === "undefined") {
       return;
     }
-    // Fit the preview box to the dock, so a resolution change re-measures even when
-    // the dock itself does not resize.
     const measure = () => {
       const parent = (reserveCreditStrip ? shellRef.current : el)?.parentElement ?? null;
       const parentStyle = parent ? window.getComputedStyle(parent) : null;
@@ -1181,7 +1201,6 @@ export function TripStageCanvas({
 
   const markedTrailTypesKey = (spec.marked_trail_types ?? []).join(",");
   const markedTrailsPmtilesUrl = markedTrailsBuild?.pmtilesUrl ?? null;
-  // Memoized on strings: a new spec object with the same trail types must not reload the style.
   const markedTrailsOverlay = useMemo<MarkedTrailsStyleOverlay>(
     () =>
       resolveMarkedTrailsOverlay(
@@ -1193,12 +1212,26 @@ export function TripStageCanvas({
     [markedTrailTypesKey, markedTrailsPmtilesUrl],
   );
   const markedTrailsOverlayRef = useRef(markedTrailsOverlay);
-  // The build whose PMTiles file could not be read. The trails are not drawn then, so the
-  // credit line must not claim their data date.
   const [failedMarkedTrailsUrl, setFailedMarkedTrailsUrl] = useState<string | null>(null);
   useEffect(() => {
     markedTrailsOverlayRef.current = markedTrailsOverlay;
   }, [markedTrailsOverlay]);
+
+  const terrainReliefOverlay = useMemo<TerrainReliefOverlay>(
+    () =>
+      resolveTerrainReliefOverlay(
+        spec.map_style,
+        spec.show_hillshade,
+        spec.show_contour_lines,
+        spec.show_contour_lines ? buildContourTileUrl() : null,
+        spec.show_contour_lines ? buildSharedDemTileUrl() : null,
+      ),
+    [spec.map_style, spec.show_hillshade, spec.show_contour_lines],
+  );
+  const terrainReliefOverlayRef = useRef(terrainReliefOverlay);
+  useEffect(() => {
+    terrainReliefOverlayRef.current = terrainReliefOverlay;
+  }, [terrainReliefOverlay]);
 
   const mapCredits = useMemo(
     () =>
@@ -1207,16 +1240,25 @@ export function TripStageCanvas({
         markedTrailsOverlay.pmtilesUrl && markedTrailsOverlay.pmtilesUrl !== failedMarkedTrailsUrl
           ? markedTrailsDataDate(markedTrailsBuild)
           : null,
+        {
+          showHillshade: terrainReliefOverlay.showHillshade,
+          showContourLines: terrainReliefOverlay.showContourLines,
+        },
       ),
-    [spec.map_style, markedTrailsOverlay.pmtilesUrl, failedMarkedTrailsUrl, markedTrailsBuild],
+    [
+      spec.map_style,
+      markedTrailsOverlay.pmtilesUrl,
+      failedMarkedTrailsUrl,
+      markedTrailsBuild,
+      terrainReliefOverlay.showHillshade,
+      terrainReliefOverlay.showContourLines,
+    ],
   );
 
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
 
   const showEditorChip = renderMode === "interactive" && !isPreview && !spec.is_preview;
   const editorChipLabel = showEditorChip ? `${spec.resolution} • ${spec.map_style}` : null;
-  // The strip height depends only on the dock width, never on the fitted frame, so refitting
-  // after a row change cannot loop.
   const creditStripPx =
     MAP_CREDIT_STRIP_PX * (dockWidth === null ? 1 : creditStripRows(mapCredits, editorChipLabel, dockWidth));
   useLayoutEffect(() => {
@@ -1556,6 +1598,18 @@ export function TripStageCanvas({
   ]);
 
   const is3dActive = is3dCameraActive(spec);
+  const terrain3dStateRef = useRef({
+    is3dActive,
+    terrainExaggeration: spec.terrain_exaggeration,
+    mapStyle: spec.map_style,
+  });
+  useLayoutEffect(() => {
+    terrain3dStateRef.current = {
+      is3dActive,
+      terrainExaggeration: spec.terrain_exaggeration,
+      mapStyle: spec.map_style,
+    };
+  }, [is3dActive, spec.terrain_exaggeration, spec.map_style]);
 
   useLayoutEffect(() => {
     const container = mapContainerRef.current;
@@ -1576,9 +1630,17 @@ export function TripStageCanvas({
     if (markedTrailsOverlayRef.current.pmtilesUrl) {
       ensureMarkedTrailsProtocol();
     }
+    if (terrainReliefOverlayRef.current.showContourLines) {
+      ensureTerrainContourProtocol(maplibregl);
+    }
     map.setStyle(resolveMapStyleUrl(spec.map_style), {
       transformStyle: (_prev, next) =>
-        sanitizeMapStyle(next, spec.map_style, markedTrailsOverlayRef.current),
+        sanitizeMapStyle(
+          next,
+          spec.map_style,
+          markedTrailsOverlayRef.current,
+          terrainReliefOverlayRef.current,
+        ),
     });
     const overlay = new MapboxOverlay({
       interleaved: true,
@@ -1587,7 +1649,11 @@ export function TripStageCanvas({
     map.addControl(overlay as unknown as maplibregl.IControl);
     mapRef.current = map;
     overlayRef.current = overlay;
-    loadedStyleRef.current = mapStyleKey(spec.map_style, markedTrailsOverlayRef.current);
+    loadedStyleRef.current = mapStyleKey(
+      spec.map_style,
+      markedTrailsOverlayRef.current,
+      terrainReliefOverlayRef.current,
+    );
     fitAppliedBoundsRef.current = null;
 
     const handleManualMove = () => {
@@ -1612,7 +1678,8 @@ export function TripStageCanvas({
     });
 
     map.on("style.load", () => {
-      sync3dBuildingsAndSky(map, is3dActive, spec.terrain_exaggeration, spec.map_style);
+      const current = terrain3dStateRef.current;
+      sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration, current.mapStyle);
     });
 
     mapReadyPromiseRef.current = new Promise<void>((resolve) => {
@@ -1623,7 +1690,8 @@ export function TripStageCanvas({
       };
       const timer = window.setTimeout(done, 8000);
       map.once("load", () => {
-        sync3dBuildingsAndSky(map, is3dActive, spec.terrain_exaggeration, spec.map_style);
+        const current = terrain3dStateRef.current;
+        sync3dBuildingsAndSky(map, current.is3dActive, current.terrainExaggeration, current.mapStyle);
         map.once("idle", () => {
           window.clearTimeout(timer);
           done();
@@ -1633,8 +1701,11 @@ export function TripStageCanvas({
           done();
         }, 2500);
       });
-      map.on("error", () => {
-        // Avoid hanging forever if external tile host is blocked/offline
+      map.on("error", (event) => {
+        if (isOptionalTerrainSourceError(event)) {
+          console.warn("Optional terrain/contour source error", event);
+          return;
+        }
         window.clearTimeout(timer);
         window.setTimeout(done, 150);
       });
@@ -1649,20 +1720,18 @@ export function TripStageCanvas({
       try {
         map.removeControl(overlay as unknown as maplibregl.IControl);
       } catch {
-        // Ignore teardown race
       }
       overlay.finalize();
       map.remove();
       mapRef.current = null;
       overlayRef.current = null;
     };
-    // Only re-create map instance if container/webgl/renderMode changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [webglAvailable, renderMode]);
 
   useEffect(() => {
     const map = mapRef.current;
-    const styleKey = mapStyleKey(spec.map_style, markedTrailsOverlay);
+    const styleKey = mapStyleKey(spec.map_style, markedTrailsOverlay, terrainReliefOverlay);
     if (!map || loadedStyleRef.current === styleKey) {
       return;
     }
@@ -1670,12 +1739,15 @@ export function TripStageCanvas({
     if (markedTrailsOverlay.pmtilesUrl) {
       ensureMarkedTrailsProtocol();
     }
+    if (terrainReliefOverlay.showContourLines) {
+      ensureTerrainContourProtocol(maplibregl);
+    }
     map.setStyle(resolveMapStyleUrl(spec.map_style), {
       diff: false,
       transformStyle: (_prev, next) =>
-        sanitizeMapStyle(next, spec.map_style, markedTrailsOverlay),
+        sanitizeMapStyle(next, spec.map_style, markedTrailsOverlay, terrainReliefOverlay),
     });
-  }, [spec.map_style, markedTrailsOverlay]);
+  }, [spec.map_style, markedTrailsOverlay, terrainReliefOverlay]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1769,8 +1841,6 @@ export function TripStageCanvas({
           const canvasH = Math.max(120, mapEl?.clientHeight || viewportSize.height);
           const clampedFitPad = clampFitTrackPadding(fitPadding, canvasW, canvasH);
 
-          // Clear any persistent follow-marker padding & pitch before cameraForBounds,
-          // because MapLibre adds map.getPadding() + options.padding when fitting bounds.
           if (typeof map.setPadding === "function") {
             map.setPadding(zeroPadding);
           }
@@ -2059,15 +2129,20 @@ export function TripStageCanvas({
         await rendered;
         const settlementLayersChanged = settlementLayersChangedRef.current;
         settlementLayersChangedRef.current = false;
+        const areTilesLoaded =
+          typeof map.areTilesLoaded === "function" ? map.areTilesLoaded() : true;
         const tilesCached =
           typeof map.loaded === "function" &&
           typeof map.areTilesLoaded === "function" &&
           map.loaded() &&
-          map.areTilesLoaded();
+          areTilesLoaded;
         if (tilesCached) {
           return;
         }
+        const terrainReliefEnabled = Boolean(spec.show_contour_lines || spec.show_hillshade);
+        const settleTimeoutMs = terrainReliefEnabled ? 4000 : 1200;
         if (
+          (terrainReliefEnabled && !areTilesLoaded) ||
           cameraChanged ||
           settlementLayersChanged ||
           spec.camera_mode === "follow-marker" ||
@@ -2076,11 +2151,15 @@ export function TripStageCanvas({
           hasStageCameraOverrides
         ) {
           await new Promise<void>((resolve) => {
-            const timeout = window.setTimeout(resolve, 1200);
-            map.once("idle", () => {
+            const onIdle = () => {
               window.clearTimeout(timeout);
               resolve();
-            });
+            };
+            const timeout = window.setTimeout(() => {
+              map.off("idle", onIdle);
+              resolve();
+            }, settleTimeoutMs);
+            map.once("idle", onIdle);
           });
         }
         await awaitNextAnimationFrames(1);
@@ -2090,6 +2169,8 @@ export function TripStageCanvas({
       spec.camera_mode,
       spec.camera_preset,
       spec.camera_keyframes?.length,
+      spec.show_contour_lines,
+      spec.show_hillshade,
       hasStageCameraOverrides,
       photoUrlsKey,
     ],

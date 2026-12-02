@@ -19,6 +19,7 @@
     "@tanstack/react-query": "^5.107.1",
     "@tanstack/react-router": "^1.170.46",
     "lucide-react": "^1.73.0",
+    "maplibre-contour": "^0.2.0",
     "maplibre-gl": "^5.24.1",
     "mediabunny": "^1.66.2",
     "pbf": "4.0.2",

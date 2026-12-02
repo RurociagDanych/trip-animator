@@ -632,7 +632,14 @@ export function InspectorPanel({
               <select
                 aria-label="Map style"
                 value={spec.map_style}
-                onChange={(e) => onUpdateSpec({ map_style: e.currentTarget.value as MapStylePreset })}
+                onChange={(e) => {
+                  const nextStyle = e.currentTarget.value as MapStylePreset;
+                  onUpdateSpec(
+                    nextStyle === "topo-relief"
+                      ? { map_style: nextStyle, show_hillshade: true }
+                      : { map_style: nextStyle },
+                  );
+                }}
                 className="w-full rounded-md border border-border bg-elevated px-2.5 py-2 text-xs text-ink focus:border-sky-accent focus:outline-none"
               >
                 <option value="liberty">OpenFreeMap Liberty</option>
@@ -644,6 +651,31 @@ export function InspectorPanel({
                 <option value="editorial-mono">Editorial Monochrome</option>
               </select>
             </label>
+
+            <div className="space-y-2">
+              <label className="flex items-center gap-2 text-ink">
+                <input
+                  type="checkbox"
+                  checked={spec.show_contour_lines}
+                  onChange={(e) =>
+                    onUpdateSpec({ show_contour_lines: e.currentTarget.checked })
+                  }
+                  className="h-4 w-4 accent-sky-accent"
+                />
+                <span className="font-medium">Contour Lines</span>
+              </label>
+              <label className="flex items-center gap-2 text-ink">
+                <input
+                  type="checkbox"
+                  checked={spec.show_hillshade}
+                  onChange={(e) =>
+                    onUpdateSpec({ show_hillshade: e.currentTarget.checked })
+                  }
+                  className="h-4 w-4 accent-sky-accent"
+                />
+                <span className="font-medium">Hillshade</span>
+              </label>
+            </div>
 
             {markedTrailsAvailability !== "not-configured" ? (
               <div className="space-y-2">

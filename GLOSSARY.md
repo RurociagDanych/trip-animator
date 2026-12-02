@@ -106,3 +106,15 @@ _Avoid_: Credit counter, wallet table, balance log
 **Marked Trail**:
 A hiking, cycling or MTB trail that is signposted in the terrain and recorded in OpenStreetMap as a named or numbered route, shown on the map as context for a trip.
 _Avoid_: Outdoor Trail, route (reserved for the user's own track), path
+
+**Contour Lines**:
+Elevation isolines with metric height labels drawn over a map style from digital elevation data to show terrain steepness and altitude.
+_Avoid_: Terrain overlay, elevation lines, isolines
+
+**Hillshade**:
+A shaded-relief raster layer simulating light and shadow across terrain slopes over a map style.
+_Avoid_: 3D terrain, topo relief (the map style preset), relief overlay
+
+**3D Terrain**:
+Three-dimensional mesh displacement of the map surface driven by digital elevation data, independent of Hillshade and Contour Lines.
+_Avoid_: Hillshade, terrain overlay
