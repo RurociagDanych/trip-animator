@@ -483,9 +483,11 @@ function injectMarkedTrailLayers(
   };
 }
 
-const STABILIZED_SYMBOL_LAYER_IDS = new Set([
+const STABILIZED_LINE_SYMBOL_IDS = new Set([
   "waterway_line_label",
   "water_name_line_label",
+]);
+const STABILIZED_POINT_SYMBOL_IDS = new Set([
   "water_name_point_label",
   "water_name",
 ]);
@@ -496,6 +498,7 @@ const STABILIZED_LINE_SYMBOL_SOURCE_LAYERS = new Set([
   "transportation_name",
   "transportation",
 ]);
+const STABILIZED_POINT_SYMBOL_SOURCE_LAYERS = new Set(["mountain_peak"]);
 const STABILIZED_LINE_SYMBOL_ID_TOKENS = [
   "water",
   "river",
@@ -509,37 +512,68 @@ const STABILIZED_LINE_SYMBOL_LAYOUT = {
   "text-max-angle": 65,
   "text-padding": 1,
   "symbol-avoid-edges": false,
+} as const;
+const STABILIZED_POINT_SYMBOL_LAYOUT = {
+  "text-padding": 1,
+  "symbol-avoid-edges": false,
   "text-pitch-alignment": "viewport",
 } as const;
 
-function isStabilizedLineSymbolLayer(candidate: Record<string, unknown>): boolean {
+function getCandidateLayout(candidate: Record<string, unknown>): Record<string, unknown> | undefined {
+  if (candidate.layout && typeof candidate.layout === "object" && !Array.isArray(candidate.layout)) {
+    return candidate.layout as Record<string, unknown>;
+  }
+  return undefined;
+}
+
+function isLineSymbolPlacement(value: unknown): boolean {
+  if (value === "line" || value === "line-center") {
+    return true;
+  }
+  if (Array.isArray(value)) {
+    return value.some((entry) => isLineSymbolPlacement(entry));
+  }
+  return false;
+}
+
+function getStabilizedSymbolLayout(
+  candidate: Record<string, unknown>,
+): Record<string, unknown> | null {
   if (candidate.type !== "symbol") {
-    return false;
+    return null;
   }
   const id = typeof candidate.id === "string" ? candidate.id : "";
-  if (
-    id === CONTOUR_LABEL_LAYER_ID ||
-    (MARKED_TRAILS_LABEL_LAYER_IDS as readonly string[]).includes(id) ||
-    id.startsWith("trip-")
-  ) {
-    return false;
-  }
-  if (STABILIZED_SYMBOL_LAYER_IDS.has(id) || id.startsWith("highway-name-")) {
-    return true;
-  }
-  const layout =
-    candidate.layout && typeof candidate.layout === "object"
-      ? (candidate.layout as Record<string, unknown>)
-      : undefined;
-  if (layout?.["symbol-placement"] !== "line") {
-    return false;
-  }
-  const sourceLayer = typeof candidate["source-layer"] === "string" ? candidate["source-layer"] : "";
-  if (sourceLayer.length > 0 && STABILIZED_LINE_SYMBOL_SOURCE_LAYERS.has(sourceLayer)) {
-    return true;
-  }
   const loweredId = id.toLowerCase();
-  return STABILIZED_LINE_SYMBOL_ID_TOKENS.some((token) => loweredId.includes(token));
+  if (id.startsWith("trip-") || loweredId.includes("shield")) {
+    return null;
+  }
+  const layout = getCandidateLayout(candidate);
+  const placement = layout?.["symbol-placement"];
+  const linePlaced = isLineSymbolPlacement(placement);
+  const sourceLayer =
+    typeof candidate["source-layer"] === "string" ? candidate["source-layer"] : "";
+
+  if (
+    STABILIZED_LINE_SYMBOL_IDS.has(id) ||
+    (loweredId.startsWith("highway-name-") && placement !== "point")
+  ) {
+    return STABILIZED_LINE_SYMBOL_LAYOUT;
+  }
+  if (
+    linePlaced &&
+    ((sourceLayer.length > 0 && STABILIZED_LINE_SYMBOL_SOURCE_LAYERS.has(sourceLayer)) ||
+      STABILIZED_LINE_SYMBOL_ID_TOKENS.some((token) => loweredId.includes(token)))
+  ) {
+    return STABILIZED_LINE_SYMBOL_LAYOUT;
+  }
+  if (
+    !linePlaced &&
+    (STABILIZED_POINT_SYMBOL_IDS.has(id) ||
+      (sourceLayer.length > 0 && STABILIZED_POINT_SYMBOL_SOURCE_LAYERS.has(sourceLayer)))
+  ) {
+    return STABILIZED_POINT_SYMBOL_LAYOUT;
+  }
+  return null;
 }
 
 function applyBasemapSanitizers(
@@ -587,14 +621,12 @@ function applyBasemapSanitizers(
       }
     }
 
-    if (isStabilizedLineSymbolLayer(candidate)) {
-      const existingLayout =
-        candidate.layout && typeof candidate.layout === "object"
-          ? (candidate.layout as Record<string, unknown>)
-          : {};
+    const stabilizedLayout = getStabilizedSymbolLayout(candidate);
+    if (stabilizedLayout) {
+      const existingLayout = getCandidateLayout(candidate) ?? {};
       nextLayer.layout = {
         ...existingLayout,
-        ...STABILIZED_LINE_SYMBOL_LAYOUT,
+        ...stabilizedLayout,
       };
       changed = true;
     }

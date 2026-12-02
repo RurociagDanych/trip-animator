@@ -280,19 +280,36 @@ interface MapLibreInternalLike {
   };
 }
 
-function syncInterleavedDeck(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
-  const deck =
+function getInterleavedDeck(
+  map: MapLibreMap,
+  overlay: MapboxOverlay | null,
+): InterleavedDeckLike | undefined {
+  return (
     (overlay as unknown as { _deck?: InterleavedDeckLike } | null)?._deck ??
-    (map as unknown as { __deck?: InterleavedDeckLike }).__deck;
-  if (!deck) {
+    (map as unknown as { __deck?: InterleavedDeckLike }).__deck
+  );
+}
+
+function isInterleavedDeckInitialized(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
+  const deck = getInterleavedDeck(map, overlay);
+  return !deck || deck.isInitialized !== false;
+}
+
+function syncInterleavedDeck(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
+  try {
+    const deck = getInterleavedDeck(map, overlay);
+    if (!deck) {
+      return true;
+    }
+    if (deck.isInitialized === false) {
+      return false;
+    }
+    deck.layerManager?.updateLayers?.();
+    deck.needsRedraw?.({ clearRedrawFlags: true });
+    return true;
+  } catch {
     return true;
   }
-  if (deck.isInitialized === false) {
-    return false;
-  }
-  deck.layerManager?.updateLayers?.();
-  deck.needsRedraw?.({ clearRedrawFlags: true });
-  return true;
 }
 
 function isMapPlacementSettled(map: MapLibreMap): boolean {
@@ -305,14 +322,100 @@ function isMapPlacementSettled(map: MapLibreMap): boolean {
 }
 
 function markTerrainDepthDirty(map: MapLibreMap): void {
-  const internal = map as unknown as MapLibreInternalLike;
-  if (
-    typeof internal.getTerrain === "function" &&
-    internal.getTerrain() &&
-    internal.painter?.terrainFacilitator
-  ) {
-    internal.painter.terrainFacilitator.depthDirty = true;
+  try {
+    const internal = map as unknown as MapLibreInternalLike;
+    if (
+      typeof internal.getTerrain === "function" &&
+      internal.getTerrain() &&
+      internal.painter?.terrainFacilitator
+    ) {
+      internal.painter.terrainFacilitator.depthDirty = true;
+    }
+  } catch {
+    return;
   }
+}
+
+function waitForAbortableTimeout(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function raceWithAbort<T>(promise: Promise<T> | undefined, signal: AbortSignal): Promise<T | undefined> {
+  if (!promise) {
+    return Promise.resolve(undefined);
+  }
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function waitForMapEvent(
+  map: MapLibreMap,
+  event: "render" | "idle",
+  timeoutMs: number,
+  trigger?: () => void,
+): Promise<boolean> {
+  return new Promise<boolean>((resolve, reject) => {
+    let settled = false;
+    const onEvent = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      window.clearTimeout(timeout);
+      resolve(true);
+    };
+    const timeout = window.setTimeout(() => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      map.off(event, onEvent);
+      resolve(false);
+    }, timeoutMs);
+    map.once(event, onEvent);
+    if (trigger) {
+      try {
+        trigger();
+      } catch (error) {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timeout);
+          map.off(event, onEvent);
+        }
+        reject(error);
+      }
+    }
+  });
 }
 
 function sync3dBuildingsAndSky(
@@ -2142,7 +2245,10 @@ export function TripStageCanvas({
       redrawForLocalExport: async (signal, initial = false) => {
         signal.throwIfAborted();
         const photosReady = initial ? preloadAndDecodeImages(photoUrlsKey) : undefined;
-        await settlementControllerRef.current?.waitForSync(initial ? 5000 : 1200);
+        await raceWithAbort(
+          settlementControllerRef.current?.waitForSync(initial ? 5000 : 1200),
+          signal,
+        );
         signal.throwIfAborted();
         const map = mapRef.current;
         const deadline = performance.now() + (initial ? 8000 : 4000);
@@ -2157,9 +2263,9 @@ export function TripStageCanvas({
           ) {
             break;
           }
-          await new Promise<void>((resolve) => window.setTimeout(resolve, 32));
+          await waitForAbortableTimeout(32, signal);
         }
-        await photosReady;
+        await raceWithAbort(photosReady, signal);
         signal.throwIfAborted();
       },
       waitForReady: async () => {
@@ -2167,55 +2273,90 @@ export function TripStageCanvas({
           mapReadyPromiseRef.current,
           settlementControllerRef.current?.waitForSync(5000),
         ]);
+        const map = mapRef.current;
+        if (map) {
+          const deckDeadline = performance.now() + 4000;
+          while (
+            mapRef.current === map &&
+            !isInterleavedDeckInitialized(map, overlayRef.current) &&
+            performance.now() < deckDeadline
+          ) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 32));
+          }
+        }
         await awaitNextAnimationFrames(2);
       },
-      waitForFrameSettle: async () => {
+      waitForFrameSettle: async (cameraChanged = true) => {
         const map = mapRef.current;
         if (!map) {
           await awaitNextAnimationFrames(1);
           return;
         }
         await settlementControllerRef.current?.waitForSync(4000);
-        await awaitNextAnimationFrames(1);
-        const rendered = new Promise<void>((resolve) => {
-          const onRender = () => {
-            window.clearTimeout(timeout);
-            resolve();
-          };
-          const timeout = window.setTimeout(() => {
-            map.off("render", onRender);
-            resolve();
-          }, 1200);
-          map.once("render", onRender);
-        });
-        syncInterleavedDeck(map, overlayRef.current);
-        markTerrainDepthDirty(map);
-        map.triggerRepaint();
-        await rendered;
-        settlementLayersChangedRef.current = false;
-        const areTilesLoaded =
-          typeof map.areTilesLoaded === "function" ? map.areTilesLoaded() : true;
-        const tilesCached =
-          typeof map.loaded === "function" &&
-          typeof map.areTilesLoaded === "function" &&
-          map.loaded() &&
-          areTilesLoaded;
-        if (tilesCached && isMapPlacementSettled(map)) {
+        if (mapRef.current !== map) {
           return;
         }
-        await new Promise<void>((resolve) => {
-          const onIdle = () => {
-            window.clearTimeout(timeout);
-            resolve();
-          };
-          const timeout = window.setTimeout(() => {
-            map.off("idle", onIdle);
-            resolve();
-          }, 4000);
-          map.once("idle", onIdle);
-        });
-        syncInterleavedDeck(map, overlayRef.current);
         await awaitNextAnimationFrames(1);
+        if (mapRef.current !== map) {
+          return;
+        }
+        let idleObserved = false;
+        const onIdleBeforeRender = () => {
+          idleObserved = true;
+        };
+        let deckReady = true;
+        map.on("idle", onIdleBeforeRender);
+        try {
+          await waitForMapEvent(map, "render", 1200, () => {
+            deckReady = syncInterleavedDeck(map, overlayRef.current);
+            markTerrainDepthDirty(map);
+            map.triggerRepaint();
+          });
+        } finally {
+          map.off("idle", onIdleBeforeRender);
+        }
+        if (mapRef.current !== map) {
+          return;
+        }
+        const settlementChanged = settlementLayersChangedRef.current;
+        settlementLayersChangedRef.current = false;
+        const mapLoaded = typeof map.loaded === "function" ? map.loaded() : true;
+        const areTilesLoaded =
+          typeof map.areTilesLoaded === "function" ? map.areTilesLoaded() : true;
+        const tilesCached = mapLoaded && areTilesLoaded;
+        const placementSettled = isMapPlacementSettled(map);
+        if (deckReady && tilesCached && placementSettled) {
+          return;
+        }
+        if (idleObserved && deckReady && mapLoaded && placementSettled) {
+          return;
+        }
+        const settleTimeoutMs =
+          cameraChanged || settlementChanged || !deckReady || !placementSettled ? 4000 : 1200;
+        if (!idleObserved) {
+          await waitForMapEvent(map, "idle", settleTimeoutMs);
+          if (mapRef.current !== map) {
+            return;
+          }
+        }
+        if (!isInterleavedDeckInitialized(map, overlayRef.current)) {
+          const deckDeadline = performance.now() + 4000;
+          while (
+            mapRef.current === map &&
+            !isInterleavedDeckInitialized(map, overlayRef.current) &&
+            performance.now() < deckDeadline
+          ) {
+            await new Promise<void>((resolve) => window.setTimeout(resolve, 32));
+          }
+          if (mapRef.current !== map) {
+            return;
+          }
+        }
+        await waitForMapEvent(map, "render", 1200, () => {
+          syncInterleavedDeck(map, overlayRef.current);
+          markTerrainDepthDirty(map);
+          map.triggerRepaint();
+        });
       },
     }),
     [photoUrlsKey],

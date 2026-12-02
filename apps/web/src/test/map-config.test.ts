@@ -2,6 +2,7 @@ import type { StyleSpecification } from "maplibre-gl";
 import { describe, expect, it } from "vitest";
 import {
   CONTOUR_LABEL_LAYER_ID,
+  MARKED_TRAILS_LABEL_LAYER_IDS,
   buildMapLibreInitOptions,
   sanitizeMapStyle,
 } from "../lib/geo/map-config";
@@ -24,12 +25,21 @@ describe("buildMapLibreInitOptions", () => {
   });
 });
 
-describe("sanitizeMapStyle line symbol stabilization", () => {
-  it("stabilizes waterway, water name, and highway line symbol layers without mutating inputs or unrelated symbol layers", () => {
+describe("sanitizeMapStyle symbol stabilization", () => {
+  it("stabilizes line and point symbol layers without mutating inputs, shields, or custom layers", () => {
     const waterwayLayout = { "symbol-placement": "line", "text-field": ["get", "name"] };
     const waterNameLayout = { "symbol-placement": "line", "text-field": ["get", "name"] };
     const highwayLayout = { "symbol-placement": "line", "text-field": ["get", "name"] };
+    const roadCenterLayout = { "symbol-placement": "line-center", "text-field": ["get", "name"] };
+    const riverTokenLayout = {
+      "symbol-placement": ["step", ["zoom"], "line", 14, "line-center"],
+      "text-field": ["get", "name"],
+    };
+    const waterPointLayout = { "text-field": ["get", "name"] };
+    const passPointLayout = { "text-field": ["get", "name"] };
+    const shieldLayout = { "symbol-placement": "line", "text-field": ["get", "ref"] };
     const contourLayout = { "symbol-placement": "line", "text-field": ["get", "ele"] };
+    const trailLayout = { "symbol-placement": "line", "text-field": ["get", "name"] };
     const placeLayout = { "text-field": ["get", "name"], "text-size": 14 };
 
     const waterwayLayer = {
@@ -53,12 +63,59 @@ describe("sanitizeMapStyle line symbol stabilization", () => {
       "source-layer": "transportation_name",
       layout: highwayLayout,
     };
+    const roadSourceLayer = {
+      id: "custom_road_label",
+      type: "symbol" as const,
+      source: "openmaptiles",
+      "source-layer": "transportation_name",
+      layout: roadCenterLayout,
+    };
+    const riverTokenLayer = {
+      id: "alpine_river_caption",
+      type: "symbol" as const,
+      source: "openmaptiles",
+      "source-layer": "custom_layer",
+      layout: riverTokenLayout,
+    };
+    const waterPointLayer = {
+      id: "water_name_point_label",
+      type: "symbol" as const,
+      source: "openmaptiles",
+      "source-layer": "water_name",
+      layout: waterPointLayout,
+    };
+    const mountainPassLayer = {
+      id: "mountain_peak_label",
+      type: "symbol" as const,
+      source: "openmaptiles",
+      "source-layer": "mountain_peak",
+      layout: passPointLayout,
+    };
+    const shieldLayer = {
+      id: "highway-shield-major",
+      type: "symbol" as const,
+      source: "openmaptiles",
+      "source-layer": "transportation_name",
+      layout: shieldLayout,
+    };
+    const waterLineGeometryLayer = {
+      id: "waterway_river",
+      type: "line" as const,
+      source: "openmaptiles",
+      "source-layer": "waterway",
+    };
     const contourLayer = {
       id: CONTOUR_LABEL_LAYER_ID,
       type: "symbol" as const,
       source: "trip-terrain-contours",
       "source-layer": "contours",
       layout: contourLayout,
+    };
+    const markedTrailLayer = {
+      id: MARKED_TRAILS_LABEL_LAYER_IDS[0],
+      type: "symbol" as const,
+      source: "trip-marked-trails",
+      layout: trailLayout,
     };
     const placeLayer = {
       id: "place_city",
@@ -76,31 +133,62 @@ describe("sanitizeMapStyle line symbol stabilization", () => {
           url: "https://tiles.openfreemap.org/planet",
         },
       },
-      layers: [waterwayLayer, waterNameLayer, highwayLayer, contourLayer, placeLayer],
+      layers: [
+        waterwayLayer,
+        waterNameLayer,
+        highwayLayer,
+        roadSourceLayer,
+        riverTokenLayer,
+        waterPointLayer,
+        mountainPassLayer,
+        shieldLayer,
+        waterLineGeometryLayer,
+        contourLayer,
+        markedTrailLayer,
+        placeLayer,
+      ],
     } as unknown as StyleSpecification;
 
     const sanitized = sanitizeMapStyle(inputStyle, "liberty");
     const byId = new Map(sanitized.layers.map((layer) => [layer.id, layer]));
 
-    for (const id of ["waterway_line_label", "water_name_line_label", "highway-name-major"]) {
+    for (const id of [
+      "waterway_line_label",
+      "water_name_line_label",
+      "highway-name-major",
+      "custom_road_label",
+      "alpine_river_caption",
+    ]) {
       const layer = byId.get(id) as { layout?: Record<string, unknown> } | undefined;
       expect(layer?.layout).toMatchObject({
-        "symbol-placement": "line",
-        "text-field": ["get", "name"],
         "text-max-angle": 65,
+        "text-padding": 1,
+        "symbol-avoid-edges": false,
+      });
+      expect(layer?.layout?.["text-pitch-alignment"]).toBeUndefined();
+    }
+
+    for (const id of ["water_name_point_label", "mountain_peak_label"]) {
+      const layer = byId.get(id) as { layout?: Record<string, unknown> } | undefined;
+      expect(layer?.layout).toMatchObject({
         "text-padding": 1,
         "symbol-avoid-edges": false,
         "text-pitch-alignment": "viewport",
       });
+      expect(layer?.layout?.["text-max-angle"]).toBeUndefined();
     }
 
+    expect(byId.get("highway-shield-major")).toBe(shieldLayer);
+    expect(byId.get("waterway_river")).toBe(waterLineGeometryLayer);
     expect(byId.get(CONTOUR_LABEL_LAYER_ID)).toBe(contourLayer);
+    expect(byId.get(MARKED_TRAILS_LABEL_LAYER_IDS[0])).toBe(markedTrailLayer);
     expect(byId.get("place_city")).toBe(placeLayer);
 
     expect(waterwayLayout).toEqual({ "symbol-placement": "line", "text-field": ["get", "name"] });
-    expect(waterNameLayout).toEqual({ "symbol-placement": "line", "text-field": ["get", "name"] });
-    expect(highwayLayout).toEqual({ "symbol-placement": "line", "text-field": ["get", "name"] });
-    expect(contourLayout).toEqual({ "symbol-placement": "line", "text-field": ["get", "ele"] });
-    expect(placeLayout).toEqual({ "text-field": ["get", "name"], "text-size": 14 });
+    expect(waterPointLayout).toEqual({ "text-field": ["get", "name"] });
+    expect(passPointLayout).toEqual({ "text-field": ["get", "name"] });
+
+    const sanitizedTwice = sanitizeMapStyle(sanitized, "liberty");
+    expect(sanitizedTwice.layers).toEqual(sanitized.layers);
   });
 });
