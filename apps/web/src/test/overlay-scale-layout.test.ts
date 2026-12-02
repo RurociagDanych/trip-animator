@@ -93,21 +93,33 @@ describe("finale poster placement", () => {
     expect(overlappingPairs(layout)).toEqual([]);
   });
 
-  it("keeps the finale poster off the chapter card on a square frame", () => {
-    const layout = solveScenario({
-      width: 720,
-      height: 720,
-      firstPanel: "top",
-      secondPanel: "bottom",
-      chapterCard: true,
-      watermark: false,
-      photo: true,
-      finale: true,
-    });
-    expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 720));
-    expect(layout.chapterCard).not.toBeNull();
-    expect(overlappingPairs(layout)).toEqual([]);
-  });
+  // The poster has priority over the card: with the watermark the bottom card has no free place
+  // beside the poster, so it is not drawn instead of overlapping.
+  it.each([
+    [false, "top", true],
+    [false, "bottom", true],
+    [true, "top", true],
+    [true, "bottom", false],
+  ] as const)(
+    "square frame with top and bottom panels, watermark %s, %s card: card kept %s, poster full size and clear",
+    (watermark, chapterCardPosition, cardKept) => {
+      const layout = solveScenario({
+        width: 720,
+        height: 720,
+        firstPanel: "top",
+        secondPanel: "bottom",
+        chapterCard: true,
+        chapterCardPosition,
+        watermark,
+        photo: true,
+        finale: true,
+      });
+      expect(layout.finalePoster?.rect).toMatchObject(estimateFinalePosterSize(720, 720));
+      expect(layout.chapterCard !== null).toBe(cardKept);
+      expect(layout.photoCard).not.toBeNull();
+      expect(overlappingPairs(layout)).toEqual([]);
+    },
+  );
 });
 
 describe("chapter card fitting", () => {
