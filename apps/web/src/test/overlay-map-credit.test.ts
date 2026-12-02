@@ -19,7 +19,6 @@ const bottomPanel = (width: number, height: number, mapCredits?: readonly string
   height,
   firstPanel: "bottom",
   secondPanel: null,
-  elevation: false,
   chapterCard: false,
   watermark: false,
   mapCredits,
@@ -110,7 +109,7 @@ describe("16:9 layouts the credit never touched", () => {
       const { width, height } = frameOf(preset);
       for (const firstPanel of POSITIONS)
         for (const secondPanel of [null, ...POSITIONS])
-          for (const elevationScale of [0.5, 1, 2])
+          for (const chartScale of [null, 0.5, 2])
             for (const chapterCardScale of [0.5, 1, 2])
               for (const watermark of [false, true])
                 for (const colorLegend of [false, true])
@@ -122,10 +121,12 @@ describe("16:9 layouts the credit never touched", () => {
                           height,
                           firstPanel,
                           secondPanel,
-                          elevation: true,
+                          chart:
+                            chartScale !== null && (firstPanel === "top" || firstPanel === "bottom")
+                              ? { panel: "first", side: "right", scale: chartScale }
+                              : null,
                           chapterCard: true,
                           watermark,
-                          elevationScale,
                           chapterCardScale,
                           photo,
                           finale,
@@ -138,7 +139,7 @@ describe("16:9 layouts the credit never touched", () => {
                         compared++;
                         const next = solveScenario({ ...base, mapCredits });
                         if (JSON.stringify({ ...next, mapCreditRect: null }) !== JSON.stringify(old)) {
-                          changed.push(`${preset}|${firstPanel}|${secondPanel ?? "-"}|e${elevationScale}|c${chapterCardScale}`);
+                          changed.push(`${preset}|${firstPanel}|${secondPanel ?? "-"}|chart ${chartScale}|c${chapterCardScale}`);
                         }
                       }
     }
@@ -153,8 +154,7 @@ describe("climb callouts and the map credit", () => {
     height: 1920,
     firstPanel: "top",
     secondPanel: null,
-    elevation: false,
-    chapterCard: false,
+      chapterCard: false,
     watermark: false,
   };
 

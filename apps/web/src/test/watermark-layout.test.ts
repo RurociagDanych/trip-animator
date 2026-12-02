@@ -77,9 +77,9 @@ function solve(
 ) {
   const spec = createDefaultRenderSpecV2();
   spec.camera_mode = "fit-track";
-  spec.elevation_chart_overlay = options.elevation ?? false;
   spec.statistics_panels[0]!.position = position;
   spec.statistics_panels[0]!.metrics = METRICS.slice(0, metricCount);
+  spec.statistics_panels[0]!.elevation_chart = options.elevation ?? false;
   const evaluated = evaluateTimeline([STAGE], spec, 0.5);
   return solveStageLayout({
     stages: [STAGE],

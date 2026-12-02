@@ -38,11 +38,15 @@ import {
   type HudRowCount,
   type HudSlotId,
   type Rect,
+  elevationChartBoxSize,
+  panelDrawsElevationChart,
   splitMetricsIntoTwoRows,
   weatherCaptionFontPx,
+  weatherCaptionHeightUnscaledPx,
   weatherCaptionMinWidthUnscaledPx,
   weatherCaptionUnit,
 } from "../../lib/geo/layout";
+import type { ElevationProfile } from "../../lib/geo/elevation-profile";
 import type { EvaluatedTimelineState } from "../../lib/geo/timeline";
 import {
   formatWindDirection,
@@ -51,6 +55,7 @@ import {
   weatherArrowRotationDeg,
 } from "../../lib/geo/weather";
 import { ActivityIcon, getActivityIconMeta } from "../icons";
+import { ElevationChart } from "./ElevationChart";
 
 export interface StatisticsHudLayoutPlacement {
   rect: Rect;
@@ -67,6 +72,8 @@ export interface StatisticsHudProps {
   layoutPlacement?: StatisticsHudLayoutPlacement | null;
   /** Map bearing in degrees; the wind arrow is rotated against it. Defaults to north up. */
   mapBearingDeg?: number;
+  /** Whole-trip profile for the panel's Elevation Chart; null draws the chart box without a profile. */
+  elevationProfile?: ElevationProfile | null;
 }
 
 const METRIC_LABELS: Record<StatisticMetric, string> = {
@@ -214,6 +221,7 @@ export function StatisticsHud({
   showActivityChip = true,
   layoutPlacement = null,
   mapBearingDeg = 0,
+  elevationProfile = null,
 }: StatisticsHudProps) {
   const effectivePosition = layoutPlacement
     ? layoutPlacement.slot.startsWith("left")
@@ -225,6 +233,7 @@ export function StatisticsHud({
           : "top"
     : config.position;
   const isHorizontal = effectivePosition === "top" || effectivePosition === "bottom";
+  const chartBox = isHorizontal && panelDrawsElevationChart(config) ? elevationChartBoxSize(config) : null;
 
   if (!config.enabled || config.metrics.length === 0) {
     return null;
@@ -256,15 +265,42 @@ export function StatisticsHud({
         }px`,
       }
     : {};
+  // A panel with a chart is fixed to the placed rect so the chart and the metrics share the
+  // width the solver reserved. The rect also holds the weather caption slot below the box.
+  const chartPlacementSize: React.CSSProperties =
+    chartBox && layoutPlacement
+      ? {
+          width: `${layoutPlacement.rect.width / baseScale}px`,
+          height: `${
+            layoutPlacement.rect.height / baseScale -
+            (showWeatherCaption ? weatherCaptionHeightUnscaledPx(baseScale) : 0)
+          }px`,
+        }
+      : {};
+  // A centre slot reserves a rect wider than a shrink-wrapped panel, so the box is centred on it.
+  const slotCentre = layoutPlacement
+    ? layoutPlacement.slot === "top-center" || layoutPlacement.slot === "bottom-center"
+      ? ({ axis: "x", left: layoutPlacement.rect.x + layoutPlacement.rect.width / 2, top: layoutPlacement.rect.y } as const)
+      : layoutPlacement.slot === "left-center" || layoutPlacement.slot === "right-center"
+        ? ({ axis: "y", left: layoutPlacement.rect.x, top: layoutPlacement.rect.y + layoutPlacement.rect.height / 2 } as const)
+        : null
+    : null;
   const placementStyle: React.CSSProperties = layoutPlacement
     ? {
         ...weatherStyle,
-        left: `${layoutPlacement.rect.x}px`,
-        top: `${layoutPlacement.rect.y}px`,
+        ...chartPlacementSize,
+        left: `${slotCentre?.left ?? layoutPlacement.rect.x}px`,
+        top: `${slotCentre?.top ?? layoutPlacement.rect.y}px`,
         backgroundColor: hexToRgbaCss(config.background_color, config.background_opacity),
         color: config.text_color,
-        transform: `scale(${baseScale})`,
-        transformOrigin: "top left",
+        transform:
+          slotCentre?.axis === "x"
+            ? `translateX(-50%) scale(${baseScale})`
+            : slotCentre?.axis === "y"
+              ? `translateY(-50%) scale(${baseScale})`
+              : `scale(${baseScale})`,
+        transformOrigin:
+          slotCentre?.axis === "x" ? "top center" : slotCentre?.axis === "y" ? "center left" : "top left",
       }
     : {
         ...weatherStyle,
@@ -321,39 +357,60 @@ export function StatisticsHud({
   const metricRows: StatisticMetric[][] =
     layoutPlacement?.rows === 2 ? splitMetricsIntoTwoRows(config.metrics) : [config.metrics];
 
+  const metricsBlock = (
+    <div
+      className={
+        !isHorizontal
+          ? "flex flex-col gap-2.5 px-3.5 py-3 min-w-[132px]"
+          : layoutPlacement
+            ? "flex flex-col gap-y-1.5 px-4 py-2.5"
+            : "flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5"
+      }
+    >
+      {isHorizontal && layoutPlacement ? (
+        metricRows.map((rowMetrics, rowIndex) => (
+          <div key={rowIndex} data-hud-row={rowIndex} className="flex items-center gap-x-5">
+            {rowIndex === 0 ? activityChip : null}
+            {rowMetrics.map(renderMetric)}
+          </div>
+        ))
+      ) : (
+        <>
+          {activityChip}
+          {config.metrics.map(renderMetric)}
+        </>
+      )}
+    </div>
+  );
+  const chart = chartBox ? (
+    <ElevationChart
+      profile={elevationProfile}
+      units={units}
+      scale={config.elevation_chart_scale}
+      box={chartBox}
+    />
+  ) : null;
+
   return (
     <div
       data-testid="statistics-hud"
       data-hud-position={config.position}
       data-hud-slot={layoutPlacement?.slot ?? config.position}
+      data-hud-chart={chartBox ? config.elevation_chart_side : undefined}
       className={`pointer-events-none absolute z-20 rounded-lg border border-white/15 shadow-xl backdrop-blur-md ${
         layoutPlacement ? "" : positionClasses[config.position]
-      }`}
+      }${chartBox ? " flex items-center" : ""}`}
       style={placementStyle}
     >
-      <div
-        className={
-          !isHorizontal
-            ? "flex flex-col gap-2.5 px-3.5 py-3 min-w-[132px]"
-            : layoutPlacement
-              ? "flex flex-col gap-y-1.5 px-4 py-2.5"
-              : "flex flex-wrap items-center gap-x-5 gap-y-1.5 px-4 py-2.5"
-        }
-      >
-        {isHorizontal && layoutPlacement ? (
-          metricRows.map((rowMetrics, rowIndex) => (
-            <div key={rowIndex} data-hud-row={rowIndex} className="flex items-center gap-x-5">
-              {rowIndex === 0 ? activityChip : null}
-              {rowMetrics.map(renderMetric)}
-            </div>
-          ))
-        ) : (
-          <>
-            {activityChip}
-            {config.metrics.map(renderMetric)}
-          </>
-        )}
-      </div>
+      {chartBox ? (
+        <>
+          {config.elevation_chart_side === "left" ? chart : null}
+          <div className="flex min-w-0 flex-1 justify-center">{metricsBlock}</div>
+          {config.elevation_chart_side === "left" ? null : chart}
+        </>
+      ) : (
+        metricsBlock
+      )}
       {showWeatherCaption ? (
         <div
           data-testid="hud-weather-caption"

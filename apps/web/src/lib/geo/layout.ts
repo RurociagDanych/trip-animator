@@ -77,13 +77,6 @@ export type HudRowCount = 1 | 2;
 export interface StageLayoutSolution {
   /** One entry per `spec.statistics_panels` item, in order; null when that panel is not drawn. */
   huds: (HudPlacement | null)[];
-  /** Null when the chart is off, or while a photo card or the finale poster leaves it no free place. */
-  elevation: {
-    rect: Rect;
-    anchorLeft: boolean;
-    /** Factor applied to the unscaled box: user scale x frame factor, reduced when the box had to be fitted. */
-    scale: number;
-  } | null;
   colorLegend: {
     rect: Rect;
   } | null;
@@ -279,10 +272,15 @@ const WEATHER_COMPASS_CHARS = 2;
 
 /**
  * Estimated unscaled value width of one weather metric: the longest value in either unit
- * mode in the monospace value font, plus its icon or arrow. Null for other metrics.
+ * mode in the monospace value font at `advanceEm` per character, plus its icon or arrow.
+ * Null for other metrics.
  */
-export function estimateWeatherMetricWidth(metric: StatisticMetric, valueFontSize: number): number | null {
-  const advance = valueFontSize * MONO_ADVANCE_EM;
+export function estimateWeatherMetricWidth(
+  metric: StatisticMetric,
+  valueFontSize: number,
+  advanceEm = MONO_ADVANCE_EM,
+): number | null {
+  const advance = valueFontSize * advanceEm;
   switch (metric) {
     case "weather-temperature":
       return Math.ceil(WEATHER_TEMPERATURE_CHARS * advance);
@@ -301,6 +299,88 @@ export function estimateWeatherMetricWidth(metric: StatisticMetric, valueFontSiz
 
 /** Portrait and square frames draw the panel this much larger than landscape frames. */
 export const NARROW_FRAME_HUD_SCALE = 1.6;
+
+// Longest realistic value of each other metric in monospace characters, in either unit mode:
+// "Jan 28, 2026", "23:59:59", "Day 100", "999:59:59", "199.9 km/h", "29029 ft", "9999.9 km",
+// "-23.5%", "199 bpm", "1999 W", "9839 ft/h". A longer value overflows its reserved width.
+const METRIC_VALUE_CHARS: Partial<Record<StatisticMetric, number>> = {
+  date: 12,
+  time: 8,
+  "trip-day": 7,
+  "elapsed-time": 9,
+  speed: 10,
+  elevation: 8,
+  "distance-travelled": 9,
+  "distance-remaining": 9,
+  grade: 6,
+  hr: 7,
+  power: 6,
+  vam: 9,
+};
+
+// Width of each metric label (see METRIC_LABELS in StatisticsHud) in em of the label font,
+// measured in Chromium with Noto Sans, the worker's sans font. Labels set the cell width at
+// small text sizes, where the label font stops at 9 px, and for "Temperature".
+const METRIC_LABEL_EM: Record<StatisticMetric, number> = {
+  date: 2.22,
+  time: 4.81,
+  "trip-day": 3.74,
+  "elapsed-time": 3.65,
+  speed: 2.91,
+  elevation: 4.28,
+  "distance-travelled": 4.06,
+  "distance-remaining": 5.06,
+  grade: 2.87,
+  hr: 4.79,
+  power: 2.96,
+  vam: 2.11,
+  "weather-temperature": 6.06,
+  "weather-conditions": 5.06,
+  "weather-wind": 2.43,
+  "weather-precipitation": 5.94,
+};
+
+// Advance of the value font (Noto Mono with the panel's tight tracking), measured in Chromium.
+const HUD_VALUE_ADVANCE_EM = 0.576;
+// Widest activity short label ("Gravel/MTB") in em of the semibold chip font, measured in
+// Chromium with Noto Sans.
+const ACTIVITY_CHIP_LABEL_EM = 5.59;
+// Chip padding (2 x 10 px), border (2 x 1 px) and the gap between icon and label (6 px).
+const ACTIVITY_CHIP_FRAME_PX = 28;
+// Reserve on top of the measured widths for a panel with a chart, which is drawn at exactly its
+// rect and so cannot grow past it when another browser or font version draws wider text.
+const HUD_TEXT_SAFETY = 1.05;
+
+function hudLabelFontSize(valueFontSize: number): number {
+  return Math.max(9, Math.round(valueFontSize * 0.56));
+}
+
+function metricCellDrawnWidth(metric: StatisticMetric, textSize: number): number {
+  const valueFontSize = Math.round(textSize * 0.78);
+  const valueWidth =
+    estimateWeatherMetricWidth(metric, valueFontSize, HUD_VALUE_ADVANCE_EM) ??
+    (METRIC_VALUE_CHARS[metric] ?? 0) * valueFontSize * HUD_VALUE_ADVANCE_EM;
+  return Math.max(valueWidth, METRIC_LABEL_EM[metric] * hudLabelFontSize(valueFontSize));
+}
+
+function activityChipDrawnWidth(textSize: number): number {
+  const labelFontSize = hudLabelFontSize(Math.round(textSize * 0.78));
+  const iconSize = Math.max(13, Math.round(labelFontSize * 1.25));
+  return ACTIVITY_CHIP_FRAME_PX + iconSize + ACTIVITY_CHIP_LABEL_EM * Math.max(10, labelFontSize);
+}
+
+/**
+ * Unscaled width reserved for one metric cell in a top or bottom panel: the wider of its label
+ * and its longest realistic value, plus the safety reserve.
+ */
+export function estimateMetricCellWidth(metric: StatisticMetric, textSize: number): number {
+  return Math.ceil(metricCellDrawnWidth(metric, textSize) * HUD_TEXT_SAFETY);
+}
+
+/** Unscaled width reserved for the activity chip with the widest activity label. */
+export function estimateActivityChipWidth(textSize: number): number {
+  return Math.ceil(activityChipDrawnWidth(textSize) * HUD_TEXT_SAFETY);
+}
 
 /** Panel size multiplier for a frame: 1.6 when the frame is not wider than tall, else 1. */
 export function hudFrameScaleFactor(frameW: number, frameH: number): number {
@@ -324,6 +404,36 @@ export function splitMetricsIntoTwoRows<T>(metrics: readonly T[]): [T[], T[]] {
   return [metrics.slice(0, firstRowCount), metrics.slice(firstRowCount)];
 }
 
+/** Smallest scale the estimator draws a panel at. */
+const MIN_HUD_SCALE = 0.35;
+
+/** Elevation Chart box at chart size 1, drawn inside a top or bottom Statistics Panel. */
+export const ELEVATION_CHART_WIDTH_PX = 236;
+export const ELEVATION_CHART_HEIGHT_PX = 84;
+const PANEL_BORDER_PX = 2;
+
+/** Scale caps the solver tries, largest first, for a panel drawn at `scale` that collides: each 0.9 times the last. */
+export function hudShrinkCaps(scale: number): number[] {
+  const caps: number[] = [];
+  for (let cap = Math.round(scale * 90) / 100; cap >= MIN_HUD_SCALE; cap = Math.round(cap * 90) / 100) {
+    caps.push(cap);
+  }
+  return caps;
+}
+
+/** True when the panel draws its Elevation Chart: only top and bottom panels can hold it. */
+export function panelDrawsElevationChart(config: StatisticsPanelConfig): boolean {
+  return config.elevation_chart && (config.position === "top" || config.position === "bottom");
+}
+
+/** Chart box in panel px before the panel scale, rounded to whole pixels. */
+export function elevationChartBoxSize(config: StatisticsPanelConfig): { width: number; height: number } {
+  return scaleOverlaySize(
+    { width: ELEVATION_CHART_WIDTH_PX, height: ELEVATION_CHART_HEIGHT_PX },
+    config.elevation_chart_scale,
+  );
+}
+
 /**
  * Deterministic analytical footprint estimator for StatisticsHud,
  * quantized to 4px increments so fitBounds boundsKey does not jitter on digit changes.
@@ -331,44 +441,75 @@ export function splitMetricsIntoTwoRows<T>(metrics: readonly T[]): [T[], T[]] {
  * A panel with a weather metric also reserves room for the provider caption drawn below it.
  * A horizontal panel whose metrics do not fit in one row at the configured scale is split into
  * two rows (see `splitMetricsIntoTwoRows`) and shrinks only if two rows still do not fit.
+ * `maxScale` caps the scale below the configured one, for the solver to shrink a panel that
+ * collides with another.
+ * An Elevation Chart sits beside the metrics at its own size; the panel is as tall as the taller
+ * of the chart and the metrics, and the chart shrinks only with the whole panel. A panel with a
+ * chart is drawn at exactly this width, so when two rows do not fit the frame even at the floor
+ * scale it goes below that floor instead of letting the metrics run over the chart.
  */
 export function estimateStatisticsHudSize(
   config: StatisticsPanelConfig,
   hasActivityChip: boolean,
   viewportW = 1920,
   viewportH = 1080,
+  maxScale = Infinity,
 ): { width: number; height: number; scale: number; rows: HudRowCount } {
-  const baseScale = config.scale * hudFrameScaleFactor(viewportW, viewportH);
+  const baseScale = Math.min(config.scale * hudFrameScaleFactor(viewportW, viewportH), maxScale);
   const valueFontSize = Math.round(config.text_size * 0.78);
-  const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
+  const labelFontSize = hudLabelFontSize(valueFontSize);
   const isHorizontal = config.position === "top" || config.position === "bottom";
 
   let unscaledW: number;
   let unscaledH: number;
   let rows: HudRowCount = 1;
+  const chart = panelDrawsElevationChart(config) ? elevationChartBoxSize(config) : null;
 
   if (isHorizontal) {
     const metricWidth = Math.max(66, Math.round(valueFontSize * 4.4));
-    const chipWidth = hasActivityChip ? 88 : 0;
-    const rowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number =>
+    const gaps = (metrics: readonly StatisticMetric[]): number => Math.max(0, metrics.length - 1) * 20;
+    const flatRowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number =>
       32 +
-      (withChip ? chipWidth + 20 : 0) +
+      (withChip ? 88 + 20 : 0) +
       metrics.reduce(
         (sum, metric) => sum + Math.max(metricWidth, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
         0,
       ) +
-      Math.max(0, metrics.length - 1) * 20;
+      gaps(metrics);
+    const textRowWidth = (
+      metrics: readonly StatisticMetric[],
+      withChip: boolean,
+      cellWidth: (metric: StatisticMetric, textSize: number) => number,
+      chipWidth: (textSize: number) => number,
+    ): number =>
+      32 +
+      (withChip ? chipWidth(config.text_size) + 20 : 0) +
+      metrics.reduce((sum, metric) => sum + cellWidth(metric, config.text_size), 0) +
+      gaps(metrics);
+    // The older flat reserve stays a floor. A panel without a chart grows past its rect when the
+    // text is wider, so it takes the measured width without the safety reserve and only when the
+    // text does not fit the rect after it is rounded up to the 4 px step.
+    const rowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number => {
+      const flat = flatRowWidth(metrics, withChip);
+      if (chart) {
+        return Math.max(flat, textRowWidth(metrics, withChip, estimateMetricCellWidth, estimateActivityChipWidth));
+      }
+      const measured = textRowWidth(metrics, withChip, metricCellDrawnWidth, activityChipDrawnWidth);
+      return measured * baseScale <= roundToStep(flat * baseScale, 4) ? flat : Math.ceil(measured);
+    };
     const maxUnscaledW = Math.max(220, (viewportW - EDGE_MARGIN * 2) / Math.max(0.4, baseScale));
-    const singleRowW = rowWidth(config.metrics, hasActivityChip);
+    const chartW = chart ? chart.width + PANEL_BORDER_PX : 0;
+    const singleRowW = rowWidth(config.metrics, hasActivityChip) + chartW;
     if (singleRowW <= maxUnscaledW || config.metrics.length < 2) {
       unscaledW = singleRowW;
     } else {
       const [firstRow, secondRow] = splitMetricsIntoTwoRows(config.metrics);
       rows = 2;
-      unscaledW = Math.max(rowWidth(firstRow, hasActivityChip), rowWidth(secondRow, false));
+      unscaledW = Math.max(rowWidth(firstRow, hasActivityChip), rowWidth(secondRow, false)) + chartW;
     }
     const rowH = Math.ceil(labelFontSize * 1.25) + Math.ceil(valueFontSize * 1.25) + 4;
     unscaledH = 22 + rows * rowH + Math.max(0, rows - 1) * 6;
+    if (chart) unscaledH = Math.max(unscaledH, chart.height + PANEL_BORDER_PX);
   } else {
     const metricWidth = config.metrics.reduce(
       (widest, metric) => Math.max(widest, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
@@ -390,10 +531,8 @@ export function estimateStatisticsHudSize(
   const fitScaleW = maxAllowedW / Math.max(1, unscaledW);
   const fitScaleH =
     maxAllowedH / Math.max(1, unscaledH + (hasWeather ? weatherCaptionHeightUnscaledPx(baseScale) : 0));
-  const effectiveScale = Math.max(
-    0.35,
-    Math.floor(Math.min(baseScale, fitScaleW, fitScaleH) * 100) / 100,
-  );
+  const floorScale = chart ? Math.min(MIN_HUD_SCALE, Math.floor(fitScaleW * 100) / 100) : MIN_HUD_SCALE;
+  const effectiveScale = Math.max(floorScale, Math.floor(Math.min(baseScale, fitScaleW, fitScaleH) * 100) / 100);
 
   return {
     width: Math.min(maxAllowedW, roundToStep(unscaledW * effectiveScale, 4)),
@@ -429,19 +568,13 @@ export function estimateColorLegendSize(
   };
 }
 
-/** Smallest factor the solver shrinks an elevation chart to when it does not fit. */
-export const MIN_FITTED_OVERLAY_SCALE = 0.3;
+const MIN_FITTED_OVERLAY_SCALE = 0.3;
 
 /**
  * Smallest factor a chapter card is drawn at, also when the user scale asks for less.
  * Below it the card text is unreadable, so a card that does not fit at this factor is not drawn.
  */
 export const MIN_CHAPTER_CARD_SCALE = 0.6;
-
-/** Unscaled elevation chart box; the solver scales it with `scaleOverlaySize`. */
-export function estimateElevationOverlaySize(): { width: number; height: number } {
-  return { width: 236, height: 84 };
-}
 
 /** Size of an unscaled overlay box drawn at `scale`, rounded to whole pixels. */
 export function scaleOverlaySize(
@@ -734,7 +867,7 @@ export interface SolveStageLayoutInput {
 }
 
 /**
- * Deterministic HUD, elevation overlay, photo card, and camera padding solver.
+ * Deterministic HUD, photo card, chapter card, and camera padding solver.
  * Produces identical rects and paddings for a given frame across editor, share, and /render/$jobId.
  */
 export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolution {
@@ -807,9 +940,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         ) / 100,
       ),
     );
-  const elevBase = estimateElevationOverlaySize();
-  const elevNominalScale = largestOverlayScale(elevBase, spec.elevation_chart_scale * frameFactor);
-  const elevSize = spec.elevation_chart_overlay ? scaleOverlaySize(elevBase, elevNominalScale) : null;
 
   const rawSafePad: ViewportPadding = {
     top: basePad,
@@ -818,7 +948,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     right: basePad,
   };
 
-  let lowestBottomHudY: number | null = null;
   for (const plan of panelPlans) {
     if (!plan) continue;
     const { slot, rect } = plan;
@@ -826,19 +955,11 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       rawSafePad.top = Math.max(rawSafePad.top, rect.y + rect.height + gutter);
     } else if (slot.startsWith("bottom")) {
       rawSafePad.bottom = Math.max(rawSafePad.bottom, safeH - rect.y + gutter);
-      lowestBottomHudY = lowestBottomHudY === null ? rect.y : Math.min(lowestBottomHudY, rect.y);
     } else if (slot.startsWith("left")) {
       rawSafePad.left = Math.max(rawSafePad.left, rect.x + rect.width + gutter);
     } else if (slot.startsWith("right")) {
       rawSafePad.right = Math.max(rawSafePad.right, safeW - rect.x + gutter);
     }
-  }
-  if (elevSize) {
-    const elevBottomClearance =
-      lowestBottomHudY !== null
-        ? safeH - lowestBottomHudY + 12 + elevSize.height + gutter
-        : EDGE_MARGIN + elevSize.height + gutter;
-    rawSafePad.bottom = Math.max(rawSafePad.bottom, elevBottomClearance);
   }
   const fitPadding = clampViewportPadding(rawSafePad, safeW, safeH);
 
@@ -934,61 +1055,78 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
 
     let resolved: HudPlacement = { rect: nominalRect, slot: nominalSlot, scale: size.scale, rows: size.rows };
     if (markerBlocks(nominalRect) || hitsPlaced(nominalRect)) {
-      const candidateSlots = getSlotOrderForPreferred(nominalSlot);
-      const slotDimensions = (slot: HudSlotId) => {
-        const panelPos = slotToPanelPosition(slot);
-        if (panelPos === panel.position) {
-          return size;
+      // A panel with the chart stays on the top or bottom edge: the chart is not drawn beside the rail.
+      const candidateSlots = getSlotOrderForPreferred(nominalSlot).filter(
+        (slot) => !panelDrawsElevationChart(panel) || ["top", "bottom"].includes(slotToPanelPosition(slot)),
+      );
+      const scanSlots = (maxScale: number) => {
+        const slotDimensions = (slot: HudSlotId) => {
+          const panelPos = slotToPanelPosition(slot);
+          if (panelPos === panel.position && maxScale === Infinity) {
+            return size;
+          }
+          return estimateStatisticsHudSize(
+            { ...panel, position: panelPos },
+            hasActivityChip && planIndex === chipPanelIndex,
+            safeW,
+            safeH,
+            maxScale,
+          );
+        };
+
+        let bestSlot: HudSlotId = nominalSlot;
+        let bestDim = size;
+        let bestRect = nominalRect;
+        let bestScore = Infinity;
+
+        for (let sIdx = 0; sIdx < candidateSlots.length; sIdx++) {
+          const slot = candidateSlots[sIdx]!;
+          const dim = slotDimensions(slot);
+          const rect = liftClearOfCredit(slotToRect(slot, dim.width, dim.height, safeW, safeH));
+
+          let score = markerBlocks(rect) ? 10_000 : 0;
+          if (hitsPlaced(rect)) {
+            score += 10_000;
+          }
+          if (laterNominalRects.some((later) => rectsIntersect(rect, later, 8))) {
+            score += 300;
+          }
+          if (cornerReserve && rectsIntersect(rect, cornerReserve, 8)) {
+            score += 800;
+          }
+          if (mapCreditRect && rectsIntersect(rect, mapCreditRect)) {
+            score += 10_000;
+          }
+          if (slot !== nominalSlot) {
+            const sameEdge = slot.split("-")[0] === nominalSlot.split("-")[0];
+            score += sameEdge ? 120 + sIdx * 10 : 240 + sIdx * 10;
+          }
+
+          if (score < bestScore) {
+            bestScore = score;
+            bestSlot = slot;
+            bestDim = dim;
+            bestRect = rect;
+          }
         }
-        return estimateStatisticsHudSize(
-          { ...panel, position: panelPos },
-          hasActivityChip && planIndex === chipPanelIndex,
-          safeW,
-          safeH,
-        );
+        return { slot: bestSlot, dim: bestDim, rect: bestRect, score: bestScore };
       };
 
-      let bestSlot: HudSlotId = nominalSlot;
-      let bestDim = size;
-      let bestRect = nominalRect;
-      let bestScore = Infinity;
-
-      for (let sIdx = 0; sIdx < candidateSlots.length; sIdx++) {
-        const slot = candidateSlots[sIdx]!;
-        const dim = slotDimensions(slot);
-        const rect = liftClearOfCredit(slotToRect(slot, dim.width, dim.height, safeW, safeH));
-
-        let score = markerBlocks(rect) ? 10_000 : 0;
-        if (hitsPlaced(rect)) {
-          score += 10_000;
-        }
-        if (laterNominalRects.some((later) => rectsIntersect(rect, later, 8))) {
-          score += 300;
-        }
-        if (cornerReserve && rectsIntersect(rect, cornerReserve, 8)) {
-          score += 800;
-        }
-        if (mapCreditRect && rectsIntersect(rect, mapCreditRect)) {
-          score += 10_000;
-        }
-        if (slot !== nominalSlot) {
-          const sameEdge = slot.split("-")[0] === nominalSlot.split("-")[0];
-          score += sameEdge ? 120 + sIdx * 10 : 240 + sIdx * 10;
-        }
-
-        if (score < bestScore) {
-          bestScore = score;
-          bestSlot = slot;
-          bestDim = dim;
-          bestRect = rect;
+      let best = scanSlots(Infinity);
+      // The chart panel cannot move to a rail, so when every top and bottom slot is taken it
+      // shrinks, chart included, until a slot is free.
+      if (panelDrawsElevationChart(panel)) {
+        for (const cap of hudShrinkCaps(best.dim.scale)) {
+          if (best.score < 10_000) break;
+          best = scanSlots(cap);
         }
       }
 
       resolved = {
-        rect: clampRectToViewport(bestRect, safeW, safeH, EDGE_MARGIN),
-        slot: bestSlot,
-        scale: bestDim.scale,
-        rows: bestDim.rows,
+        rect: clampRectToViewport(best.rect, safeW, safeH, EDGE_MARGIN),
+        slot: best.slot,
+        scale: best.dim.scale,
+        rows: best.dim.rows,
       };
     }
     huds.push(resolved);
@@ -1008,94 +1146,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       overlayCorner ? overlayCorner.y - gap : safeH - EDGE_MARGIN,
       mapCreditRect ? mapCreditRect.y - gap : Infinity,
     );
-
-  type ElevationFit = { placement: { rect: Rect; anchorLeft: boolean }; scale: number; clear: boolean };
-  const hitsAnyHud = (rect: Rect, gap = 12): boolean =>
-    placedHudRects.some((hudRect) => rectsIntersect(rect, hudRect, gap));
-  const lowestBlockingY = (rect: Rect): number =>
-    Math.min(
-      ...placedHudRects.filter((hudRect) => rectsIntersect(rect, hudRect, 12)).map((r) => r.y),
-    );
-  const placeElevation = (size: { width: number; height: number }) => {
-    let elevRect: Rect = liftClearOfCredit({
-      x: EDGE_MARGIN,
-      y: safeH - EDGE_MARGIN - size.height,
-      width: size.width,
-      height: size.height,
-    });
-    let anchorLeft = true;
-
-    if (hitsAnyHud(elevRect)) {
-      const liftedY = lowestBlockingY(elevRect) - 12 - size.height;
-      const liftedCandidate: Rect = {
-        ...elevRect,
-        y: liftedY,
-      };
-      if (liftedY >= EDGE_MARGIN && !hitsAnyHud(liftedCandidate)) {
-        elevRect = liftedCandidate;
-      } else {
-        // Flip to right side above watermark if left/bottom-left is blocked by HUD
-        anchorLeft = false;
-        const wmTop = bottomRightTop(12);
-        elevRect = {
-          x: safeW - EDGE_MARGIN - size.width,
-          y: Math.max(EDGE_MARGIN, wmTop - size.height),
-          width: size.width,
-          height: size.height,
-        };
-        if (hitsAnyHud(elevRect)) {
-          elevRect = {
-            ...elevRect,
-            y: Math.max(EDGE_MARGIN, lowestBlockingY(elevRect) - 12 - size.height),
-          };
-        }
-      }
-    }
-
-    return { rect: clampRectToViewport(elevRect, safeW, safeH, EDGE_MARGIN), anchorLeft };
-  };
-  const elevationCollides = (rect: Rect): boolean =>
-    hitsAnyHud(rect, 0) || cornerObstacles.some((corner) => rectsIntersect(rect, corner));
-  /**
-   * Largest chart that clears panels, the watermark and `extraObstacles`.
-   * With `inPlaceOf`, fitting starts at that earlier placement's scale and first tries the chart
-   * shrunk inside it (same bottom corner): that area is already clear of everything placed around it.
-   */
-  const fitElevation = (
-    extraObstacles: readonly Rect[],
-    inPlaceOf?: { rect: Rect; anchorLeft: boolean; scale: number },
-  ): ElevationFit => {
-    const collides = (rect: Rect): boolean =>
-      elevationCollides(rect) || extraObstacles.some((obstacle) => rectsIntersect(rect, obstacle));
-    const placeAt = (scale: number) => {
-      const size = scaleOverlaySize(elevBase, scale);
-      const standard = placeElevation(size);
-      if (!inPlaceOf) return standard;
-      const inPlace = {
-        rect: {
-          x: inPlaceOf.anchorLeft ? inPlaceOf.rect.x : inPlaceOf.rect.x + inPlaceOf.rect.width - size.width,
-          y: inPlaceOf.rect.y + inPlaceOf.rect.height - size.height,
-          width: size.width,
-          height: size.height,
-        },
-        anchorLeft: inPlaceOf.anchorLeft,
-      };
-      return collides(inPlace.rect) ? standard : inPlace;
-    };
-    let elevScale = inPlaceOf?.scale ?? elevNominalScale;
-    let placement = placeAt(elevScale);
-    while (collides(placement.rect) && elevScale > MIN_FITTED_OVERLAY_SCALE) {
-      elevScale = Math.max(MIN_FITTED_OVERLAY_SCALE, roundScale(elevScale * 0.9));
-      placement = placeAt(elevScale);
-    }
-    return { placement, scale: elevScale, clear: !collides(placement.rect) };
-  };
-
-  let resolvedElevation: StageLayoutSolution["elevation"] = null;
-  if (elevSize) {
-    const fit = fitElevation([]);
-    resolvedElevation = { ...fit.placement, scale: fit.scale };
-  }
 
   /** Boxes of `size` 12 px above, below, left and right of each obstacle, aligned to the frame or the obstacle. */
   const rectsBeside = (obstacles: readonly Rect[], size: { width: number; height: number }): Rect[] => {
@@ -1117,7 +1167,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   if (legendSize) {
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
-    if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     obstacles.push(...cornerObstacles);
 
     const lgW = legendSize.width;
@@ -1154,10 +1203,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       },
       {
         x: EDGE_MARGIN,
-        y:
-          (resolvedElevation && resolvedElevation.anchorLeft
-            ? resolvedElevation.rect.y - 10
-            : safeH - EDGE_MARGIN) - lgH,
+        y: safeH - EDGE_MARGIN - lgH,
         width: lgW,
         height: lgH,
       },
@@ -1212,7 +1258,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   if (hasActivePhoto) {
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
-    if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     obstacles.push(...cornerObstacles);
 
@@ -1269,10 +1314,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         corner: "bottom-left",
         rect: {
           x: EDGE_MARGIN,
-          y:
-            (resolvedElevation && resolvedElevation.anchorLeft
-              ? resolvedElevation.rect.y - 12
-              : safeH - EDGE_MARGIN) - card.height,
+          y: safeH - EDGE_MARGIN - card.height,
           width: card.width,
           height: card.height,
         },
@@ -1345,19 +1387,11 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     };
 
     let best = placePhoto(obstacles);
-    // The chart gives way to a photo card, so a photo pushed onto a panel, the legend or the
-    // watermark only by the chart is placed again as if the chart were not there.
-    const elevationRect = resolvedElevation?.rect;
-    const fixedObstacles = obstacles.filter((obstacle) => obstacle !== elevationRect);
-    const hitsFixed = (rect: Rect): boolean => fixedObstacles.some((obstacle) => rectsIntersect(rect, obstacle));
-    if (elevationRect && hitsFixed(best.candidate.rect)) {
-      const withoutChart = placePhoto(fixedObstacles);
-      if (!hitsFixed(withoutChart.candidate.rect)) best = withoutChart;
-    }
+    const hitsFixed = (rect: Rect): boolean => obstacles.some((obstacle) => rectsIntersect(rect, obstacle));
     if (hitsFixed(best.candidate.rect)) {
       for (const shrink of [1, 0.85, 0.7]) {
         const card = estimatePhotoCardSize(safeW, safeH, photoStyle, shrink);
-        const free = rectsBeside(fixedObstacles, card)
+        const free = rectsBeside(obstacles, card)
           .map((rect) => clampRectToViewport(rect, safeW, safeH, EDGE_MARGIN))
           .filter((rect) => !hitsFixed(rect))
           .map((rect) => ({ corner: cornerLabel(rect), rect }));
@@ -1371,36 +1405,22 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     resolvedPhotoCard = { ...best.candidate, style: photoStyle };
   }
 
-  const photoAgnosticElevation = resolvedElevation;
-  if (resolvedElevation && resolvedPhotoCard && rectsIntersect(resolvedElevation.rect, resolvedPhotoCard.rect)) {
-    const fit = fitElevation(
-      resolvedColorLegend ? [resolvedPhotoCard.rect, resolvedColorLegend.rect] : [resolvedPhotoCard.rect],
-      resolvedElevation,
-    );
-    resolvedElevation = fit.clear ? { ...fit.placement, scale: fit.scale } : null;
-  }
-
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
   let resolvedChapterCard: StageLayoutSolution["chapterCard"] = null;
   if (activeChapter) {
     const chBase = estimateChapterCardSize(safeW);
-    type ChapterSurroundings = { elevation: StageLayoutSolution["elevation"]; obstacles: Rect[] };
-    const surroundings = (
-      elevation: StageLayoutSolution["elevation"],
-      photo: StageLayoutSolution["photoCard"],
-    ): ChapterSurroundings => {
+    const surroundings = (photo: StageLayoutSolution["photoCard"]): Rect[] => {
       const obstacles: Rect[] = [];
       obstacles.push(...placedHudRects);
-      if (elevation) obstacles.push(elevation.rect);
       if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
       if (photo) obstacles.push(photo.rect);
       obstacles.push(...cornerObstacles);
-      return { elevation, obstacles };
+      return obstacles;
     };
-    // The size is chosen without the photo card and its effect on the chart, so a photo that
-    // appears while the card is shown can only move the card, never resize it.
-    const sizingSurroundings = surroundings(photoAgnosticElevation, null);
-    const drawingSurroundings = surroundings(resolvedElevation, resolvedPhotoCard);
+    // The size is chosen without the photo card, so a photo that appears while the card is
+    // shown can only move the card, never resize it.
+    const sizingSurroundings = surroundings(null);
+    const drawingSurroundings = surroundings(resolvedPhotoCard);
 
     const scoreChapterCandidates = (
       candidates: Rect[],
@@ -1423,7 +1443,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     };
     const placeChapterCard = (
       chSize: { width: number; height: number },
-      { elevation, obstacles }: ChapterSurroundings,
+      obstacles: readonly Rect[],
     ): Rect | null => {
       const chapterCollides = (rect: Rect): boolean =>
         obstacles.some((obstacle) => rectsIntersect(rect, obstacle));
@@ -1442,10 +1462,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
         },
         {
           x: EDGE_MARGIN,
-          y:
-            (elevation && elevation.anchorLeft
-              ? elevation.rect.y - 12
-              : safeH - EDGE_MARGIN) - chSize.height,
+          y: safeH - EDGE_MARGIN - chSize.height,
           width: chSize.width,
           height: chSize.height,
         },
@@ -1514,7 +1531,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     const fpSize = estimateFinalePosterSize(safeW, safeH);
     const obstacles: Rect[] = [];
     obstacles.push(...placedHudRects);
-    if (resolvedElevation) obstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) obstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) obstacles.push(resolvedPhotoCard.rect);
     if (resolvedChapterCard) obstacles.push(resolvedChapterCard.rect);
@@ -1577,18 +1593,15 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       if (free.length > 0) {
         posterRect = bestPoster(free, obstacles);
       } else {
-        // The poster keeps its size and the overlays under it give way: the chart and the
-        // chapter card are not drawn while the poster covers them.
-        const fixedObstacles = obstacles.filter(
-          (obstacle) => obstacle !== resolvedElevation?.rect && obstacle !== resolvedChapterCard?.rect,
-        );
+        // The poster keeps its size and the chapter card under it gives way: it is not drawn
+        // while the poster covers it.
+        const fixedObstacles = obstacles.filter((obstacle) => obstacle !== resolvedChapterCard?.rect);
         const clearOfFixed = wider.filter((rect) => !hitsAny(rect, fixedObstacles));
         const clearOfWatermark = wider.filter((rect) => !cornerObstacles.some((corner) => rectsIntersect(rect, corner)));
         posterRect = bestPoster(
           clearOfFixed.length > 0 ? clearOfFixed : clearOfWatermark.length > 0 ? clearOfWatermark : wider,
           fixedObstacles,
         );
-        if (resolvedElevation && rectsIntersect(posterRect, resolvedElevation.rect)) resolvedElevation = null;
         if (resolvedChapterCard && rectsIntersect(posterRect, resolvedChapterCard.rect)) resolvedChapterCard = null;
       }
     }
@@ -1642,7 +1655,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     const pillH = 32;
     const staticObstacles: Rect[] = [];
     staticObstacles.push(...placedHudRects);
-    if (resolvedElevation) staticObstacles.push(resolvedElevation.rect);
     if (resolvedColorLegend) staticObstacles.push(resolvedColorLegend.rect);
     if (resolvedPhotoCard) staticObstacles.push(resolvedPhotoCard.rect);
     if (resolvedChapterCard) staticObstacles.push(resolvedChapterCard.rect);
@@ -1705,7 +1717,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
 
   return {
     huds,
-    elevation: resolvedElevation,
     colorLegend: resolvedColorLegend,
     photoCard: resolvedPhotoCard,
     chapterCard: resolvedChapterCard,

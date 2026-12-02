@@ -15,6 +15,7 @@ import type {
   CameraPreset,
   ColorByMode,
   DirectorPreset,
+  ElevationChartSide,
   FollowZoomMode,
   InvalidRenderSpecValue,
   MapStylePreset,
@@ -38,6 +39,7 @@ import {
   OVERLAY_SCALE_STEP,
   createDefaultStatisticsPanelConfig,
   isWeatherStatisticMetric,
+  panelCanHoldElevationChart,
   panelUsesWeatherMetric,
 } from "../../lib/api/types";
 import { generateDirectorKeyframes } from "../../lib/geo/director";
@@ -270,6 +272,44 @@ function StatisticsPanelSection({
         </label>
       </div>
 
+      {hud.position === "top" || hud.position === "bottom" ? (
+        <div className="space-y-2">
+          <label className="flex items-center justify-between cursor-pointer">
+            <span className="text-ink">Elevation Chart</span>
+            <input
+              type="checkbox"
+              checked={hud.elevation_chart}
+              onChange={(e) => onUpdate({ elevation_chart: e.currentTarget.checked })}
+              className="accent-sky-accent"
+            />
+          </label>
+          {hud.elevation_chart ? (
+            <>
+              <label className="block space-y-1">
+                <span className="block font-medium text-ink-muted">Chart side</span>
+                <select
+                  aria-label="Chart side"
+                  value={hud.elevation_chart_side}
+                  onChange={(e) =>
+                    onUpdate({ elevation_chart_side: e.currentTarget.value as ElevationChartSide })
+                  }
+                  className="w-full rounded-md border border-border bg-elevated px-2 py-1.5 text-xs text-ink focus:border-sky-accent focus:outline-none"
+                >
+                  <option value="left">Left</option>
+                  <option value="right">Right</option>
+                </select>
+              </label>
+              <OverlayScaleSlider
+                caption="Chart size"
+                label="Chart size"
+                value={hud.elevation_chart_scale}
+                onChange={(value) => onUpdate({ elevation_chart_scale: value })}
+              />
+            </>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="grid grid-cols-2 gap-3">
         <label className="block space-y-1">
           <div className="flex justify-between text-ink-muted">
@@ -413,15 +453,16 @@ function StatisticsPanelSection({
 
 interface OverlayScaleSliderProps {
   label: string;
+  caption?: string;
   value: number;
   onChange: (value: number) => void;
 }
 
-function OverlayScaleSlider({ label, value, onChange }: OverlayScaleSliderProps) {
+function OverlayScaleSlider({ label, caption = "Scale", value, onChange }: OverlayScaleSliderProps) {
   return (
     <label className="block space-y-1 rounded-md border border-border/70 bg-canvas/50 p-2.5">
       <div className="flex justify-between text-ink-muted">
-        <span>Scale</span>
+        <span>{caption}</span>
         <span className="tabular-telemetry text-ink">{value.toFixed(1)}×</span>
       </div>
       <input
@@ -507,6 +548,22 @@ export function InspectorPanel({
   function handleRemoveKeyframe(idx: number) {
     const next = spec.camera_keyframes.filter((_, i) => i !== idx);
     onUpdateSpec({ camera_keyframes: next });
+  }
+
+  function handleUpdatePanel(index: number, patch: Partial<StatisticsPanelConfig>) {
+    const movesToSide = patch.position !== undefined && !panelCanHoldElevationChart(patch.position);
+    if (patch.elevation_chart !== true && !movesToSide) {
+      onUpdateHud(index, patch);
+      return;
+    }
+    onUpdateSpec({
+      statistics_panels: spec.statistics_panels.map((panel, other) => {
+        if (other === index) return { ...panel, ...patch, ...(movesToSide ? { elevation_chart: false } : {}) };
+        return patch.elevation_chart === true && panel.elevation_chart
+          ? { ...panel, elevation_chart: false }
+          : panel;
+      }),
+    });
   }
 
   function handleAddPanel() {
@@ -1483,7 +1540,7 @@ export function InspectorPanel({
                 weatherStages={weatherStages}
                 weatherSync={weatherSync}
                 showWeatherStatus={index === weatherStatusPanelIndex}
-                onUpdate={(patch) => onUpdateHud(index, patch)}
+                onUpdate={(patch) => handleUpdatePanel(index, patch)}
                 onRemove={() => handleRemovePanel(index)}
               />
             ))}
@@ -1502,23 +1559,6 @@ export function InspectorPanel({
               className="space-y-2 rounded-md border border-border p-3 text-xs"
             >
               <h3 className="font-semibold text-ink">Overlays</h3>
-
-              <label className="flex items-center justify-between cursor-pointer">
-                <span className="text-ink">Elevation Chart</span>
-                <input
-                  type="checkbox"
-                  checked={spec.elevation_chart_overlay}
-                  onChange={(e) => onUpdateSpec({ elevation_chart_overlay: e.currentTarget.checked })}
-                  className="accent-sky-accent"
-                />
-              </label>
-              {spec.elevation_chart_overlay ? (
-                <OverlayScaleSlider
-                  label="Elevation Chart scale"
-                  value={spec.elevation_chart_scale}
-                  onChange={(value) => onUpdateSpec({ elevation_chart_scale: value })}
-                />
-              ) : null}
 
               <label className="flex items-center justify-between cursor-pointer">
                 <span className="text-ink">Stage Chapter Card</span>

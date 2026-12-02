@@ -4,7 +4,7 @@ import pytest
 from pydantic import ValidationError
 from trip_telemetry import RenderSpecV2
 
-SCALE_FIELDS = ["elevation_chart_scale", "chapter_card_scale"]
+SCALE_FIELDS = ["chapter_card_scale"]
 
 
 @pytest.mark.parametrize("field", SCALE_FIELDS)
@@ -14,7 +14,7 @@ def test_overlay_scale_defaults_to_one(field: str) -> None:
 
 @pytest.mark.parametrize("field", SCALE_FIELDS)
 def test_stored_spec_without_overlay_scale_loads_with_default(field: str) -> None:
-    spec = RenderSpecV2.model_validate({"version": 2, "elevation_chart_overlay": True})
+    spec = RenderSpecV2.model_validate({"version": 2, "show_chapter_cards": True})
     assert getattr(spec, field) == 1.0
 
 

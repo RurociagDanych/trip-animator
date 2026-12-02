@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { createDefaultRenderSpecV2, normalizeRenderSpecV2 } from "../lib/api/types";
 
-const FIELDS = ["elevation_chart_scale", "chapter_card_scale"] as const;
+const FIELDS = ["chapter_card_scale"] as const;
 
 describe.each(FIELDS)("%s normalization", (field) => {
   it("defaults to 1 on a new spec", () => {
@@ -9,7 +9,7 @@ describe.each(FIELDS)("%s normalization", (field) => {
   });
 
   it("defaults to 1 when a stored spec predates the field", () => {
-    expect(normalizeRenderSpecV2({ elevation_chart_overlay: true })[field]).toBe(1);
+    expect(normalizeRenderSpecV2({ show_chapter_cards: true })[field]).toBe(1);
   });
 
   it("keeps values inside the bounds", () => {

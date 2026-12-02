@@ -22,7 +22,7 @@ describe("Deterministic Render Harness (/render/$jobId)", () => {
     spec.intro_hold_seconds = 0;
     spec.outro_hold_seconds = 0;
     spec.is_preview = true;
-    spec.elevation_chart_overlay = true;
+    spec.statistics_panels[0]!.elevation_chart = true;
     spec.statistics_panels[0]!.enabled = true;
     spec.statistics_panels[0]!.metrics = ["trip-day", "distance-travelled", "elevation"];
 
@@ -111,7 +111,7 @@ describe("Deterministic Render Harness (/render/$jobId)", () => {
     expect(hud).toHaveTextContent("2000 m");
     expect(screen.getByTestId("hud-activity-chip")).toHaveTextContent("Hiking");
     expect(screen.getByTestId("svg-activity-marker-hiking")).toBeInTheDocument();
-    expect(screen.getByTestId("canvas-elevation-overlay")).toHaveTextContent("2000 m");
+    expect(screen.getByTestId("hud-elevation-chart-current")).toHaveTextContent("2000 m");
   });
 
   it.each(["corner", "cinematic_stop"] as const)("renders a %s manifest photo deterministically with adaptive zoom", async (style) => {
@@ -126,7 +126,7 @@ describe("Deterministic Render Harness (/render/$jobId)", () => {
     spec.photo_card_style = style;
     spec.photo_display_seconds = 10;
     spec.pause_on_photo = true;
-    spec.elevation_chart_overlay = true;
+    spec.statistics_panels[0]!.elevation_chart = true;
 
     const svgDataUri =
       "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI4IiBoZWlnaHQ9IjgiPjxyZWN0IHdpZHRoPSI4IiBoZWlnaHQ9IjgiIGZpbGw9IiMzOGJkZjgiLz48L3N2Zz4=";

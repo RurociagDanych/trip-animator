@@ -48,9 +48,11 @@ import {
   frameInteriorSize,
   parseResolutionPreset,
 } from "../../lib/geo/format";
+import { buildElevationProfile } from "../../lib/geo/elevation-profile";
 import {
   clampFitTrackPadding,
   firstDrawnStatisticsPanelIndex,
+  panelDrawsElevationChart,
   projectLngLatToScreen,
   solveStageLayout,
   scaleViewportPadding,
@@ -344,98 +346,6 @@ function sync3dBuildingsAndSky(
   } catch {
     // Ignore styles without building vector layers or unsupported sky properties
   }
-}
-
-interface MiniElevationProfile {
-  fullPath: string;
-  areaPath: string;
-  progPath: string;
-  progAreaPath: string;
-  cursorX: number;
-  cursorY: number;
-  minElev: number;
-  maxElev: number;
-  currentElev: number | null;
-  currentGradePct: number | null;
-}
-
-const ELEV_W = 240;
-const ELEV_H = 54;
-const ELEV_TOP = 6;
-const ELEV_BOTTOM = 48;
-
-function buildMiniElevationPath(
-  stages: readonly TimelineStage[],
-  evaluated: EvaluatedTimelineState,
-): MiniElevationProfile | null {
-  const pts: { dist: number; elev: number }[] = [];
-  for (const s of stages) {
-    for (const p of s.points) {
-      if (p.elevM !== null) {
-        pts.push({ dist: p.globalDistM, elev: p.elevM });
-      }
-    }
-  }
-  if (pts.length < 2) {
-    return null;
-  }
-  const maxDist = Math.max(pts[pts.length - 1]!.dist, 1);
-  let minE = Infinity;
-  let maxE = -Infinity;
-  for (const p of pts) {
-    if (p.elev < minE) minE = p.elev;
-    if (p.elev > maxE) maxE = p.elev;
-  }
-  const spanE = Math.max(maxE - minE, 10);
-
-  const sampleStep = Math.max(1, Math.floor(pts.length / 120));
-  const sampled = pts.filter((_, i) => i % sampleStep === 0 || i === pts.length - 1);
-
-  const toXY = (dist: number, elev: number): [number, number] => {
-    const x = (dist / maxDist) * ELEV_W;
-    const y = ELEV_BOTTOM - ((elev - minE) / spanE) * (ELEV_BOTTOM - ELEV_TOP);
-    return [x, y];
-  };
-
-  const toLinePath = (coords: [number, number][]) =>
-    coords
-      .map(([x, y], idx) => `${idx === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`)
-      .join(" ");
-
-  const toAreaPath = (coords: [number, number][]) => {
-    if (coords.length < 2) return "";
-    const first = coords[0]!;
-    const last = coords[coords.length - 1]!;
-    return `${toLinePath(coords)} L ${last[0].toFixed(1)} ${ELEV_H} L ${first[0].toFixed(1)} ${ELEV_H} Z`;
-  };
-
-  const fullCoords = sampled.map((p) => toXY(p.dist, p.elev));
-  const cutoffDist = Math.min(maxDist, Math.max(0, evaluated.distanceTravelledM));
-  const currentElev = evaluated.elevM ?? pts[0]!.elev;
-  const [cursorX, cursorY] = toXY(cutoffDist, currentElev);
-
-  const progCoords: [number, number][] = [];
-  for (const p of sampled) {
-    if (p.dist <= cutoffDist) {
-      progCoords.push(toXY(p.dist, p.elev));
-    }
-  }
-  if (progCoords.length >= 1) {
-    progCoords.push([cursorX, cursorY]);
-  }
-
-  return {
-    fullPath: toLinePath(fullCoords),
-    areaPath: toAreaPath(fullCoords),
-    progPath: progCoords.length >= 2 ? toLinePath(progCoords) : "",
-    progAreaPath: progCoords.length >= 2 ? toAreaPath(progCoords) : "",
-    cursorX,
-    cursorY,
-    minElev: minE,
-    maxElev: maxE,
-    currentElev: evaluated.elevM,
-    currentGradePct: evaluated.gradePct,
-  };
 }
 
 function SvgFallbackLayer({
@@ -1582,7 +1492,6 @@ export function TripStageCanvas({
     const obstacles: PinLabelObstacle[] = [
       ...renderedCalloutSlots.map((slot) => ({ ...slot.rect, ownerId: slot.id })),
       ...layout.huds.map((hud) => hud?.rect),
-      layout.elevation?.rect,
       layout.colorLegend?.rect,
       layout.photoCard?.rect,
       layout.chapterCard?.rect,
@@ -1608,7 +1517,6 @@ export function TripStageCanvas({
     climbFadingOutIds,
     overlayScale,
     layout.huds,
-    layout.elevation,
     layout.colorLegend,
     layout.photoCard,
     layout.chapterCard,
@@ -2187,12 +2095,12 @@ export function TripStageCanvas({
     ],
   );
 
-  const miniElevation = useMemo(
-    () =>
-      spec.elevation_chart_overlay
-        ? buildMiniElevationPath(stages, evaluated)
-        : null,
-    [spec.elevation_chart_overlay, stages, evaluated],
+  const chartPanelIndex = spec.statistics_panels.findIndex(
+    (panel) => panel.enabled && panel.metrics.length > 0 && panelDrawsElevationChart(panel),
+  );
+  const elevationProfile = useMemo(
+    () => (chartPanelIndex >= 0 ? buildElevationProfile(stages, evaluated) : null),
+    [chartPanelIndex, stages, evaluated],
   );
 
   const wrapperClass =
@@ -2460,77 +2368,9 @@ export function TripStageCanvas({
           state={evaluated}
           layoutPlacement={layout.huds[index] ?? null}
           mapBearingDeg={projectionCamera?.bearing ?? cameraFrame.bearing}
+          elevationProfile={index === chartPanelIndex ? elevationProfile : null}
         />
       ))}
-
-      {spec.elevation_chart_overlay && miniElevation && layout.elevation ? (
-        <div
-          data-testid="canvas-elevation-overlay"
-          className="pointer-events-none absolute z-20 rounded-lg border border-white/15 bg-canvas/85 px-3 py-2 shadow-lg backdrop-blur-md"
-          style={{
-            left: `${layout.elevation.rect.x}px`,
-            top: `${layout.elevation.rect.y}px`,
-            transform: layout.elevation.scale === 1 ? undefined : `scale(${layout.elevation.scale})`,
-            transformOrigin: layout.elevation.scale === 1 ? undefined : "top left",
-          }}
-        >
-          <div className="mb-1 flex items-center justify-between gap-3 text-[10px] leading-none">
-            <span className="tabular-telemetry font-semibold text-teal-accent">
-              {formatElevation(miniElevation.currentElev, spec.units)}
-            </span>
-            <div className="tabular-telemetry flex items-center gap-2 text-ink-muted">
-              {miniElevation.currentGradePct !== null ? (
-                <span className="rounded bg-elevated/90 px-1 py-0.5 text-[9px] font-semibold text-amber-accent">
-                  {miniElevation.currentGradePct >= 0 ? "+" : ""}
-                  {miniElevation.currentGradePct.toFixed(1)}%
-                </span>
-              ) : null}
-              <span>
-                {formatElevation(miniElevation.minElev, spec.units)}–{formatElevation(miniElevation.maxElev, spec.units)}
-              </span>
-            </div>
-          </div>
-
-          <svg viewBox={`0 0 ${ELEV_W} ${ELEV_H}`} className="h-12 w-52" aria-hidden="true">
-            <defs>
-              <linearGradient id="elev-prog-grad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#14b8a6" stopOpacity="0.45" />
-                <stop offset="100%" stopColor="#14b8a6" stopOpacity="0.03" />
-              </linearGradient>
-            </defs>
-            {miniElevation.areaPath ? (
-              <path d={miniElevation.areaPath} fill="rgba(143, 160, 178, 0.1)" />
-            ) : null}
-            <path
-              d={miniElevation.fullPath}
-              fill="none"
-              stroke="rgba(143, 160, 178, 0.35)"
-              strokeWidth="1.5"
-            />
-            {miniElevation.progAreaPath ? (
-              <path d={miniElevation.progAreaPath} fill="url(#elev-prog-grad)" />
-            ) : null}
-            {miniElevation.progPath ? (
-              <path d={miniElevation.progPath} fill="none" stroke="#14b8a6" strokeWidth="2.2" />
-            ) : null}
-            <circle
-              cx={miniElevation.cursorX}
-              cy={miniElevation.cursorY}
-              r="5.5"
-              fill="#f59e0b"
-              fillOpacity="0.28"
-            />
-            <circle
-              cx={miniElevation.cursorX}
-              cy={miniElevation.cursorY}
-              r="3"
-              fill="#f59e0b"
-              stroke="#0d1319"
-              strokeWidth="1.2"
-            />
-          </svg>
-        </div>
-      ) : null}
 
       {spec.color_by !== "stage" &&
       evaluated.colorLegendStops &&

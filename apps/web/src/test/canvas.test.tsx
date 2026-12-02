@@ -1133,7 +1133,7 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
         const frame = renderClimbFrame(climbs, 0.95, {
           camera_mode: "fit-track",
           climb_callout_duration_s: 0.3,
-          elevation_chart_overlay: true,
+          statistics_panels: [{ ...createDefaultStatisticsPanelConfig(), elevation_chart: true }],
           color_by: "grade",
         });
         const label = screen.queryByTestId("climb-pin-label-A");
@@ -1142,7 +1142,6 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
         );
         const obstacles = [
           ...solved.huds.map((hud) => hud?.rect),
-          solved.elevation?.rect,
           solved.colorLegend?.rect,
         ].filter((rect): rect is Rect => Boolean(rect));
         expect(obstacles.length).toBeGreaterThan(1);
@@ -1439,11 +1438,11 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       };
     }
 
-    it("draws the panel, elevation overlay, legend, watermark and climb callouts inside scaled layers", () => {
+    it("draws the panel, elevation chart, legend, watermark and climb callouts inside scaled layers", () => {
       renderPortrait(
         (spec) => {
           spec.is_preview = true;
-          spec.elevation_chart_overlay = true;
+          spec.statistics_panels[0]!.elevation_chart = true;
           spec.color_by = "grade";
           spec.show_climb_callouts = true;
         },
@@ -1452,7 +1451,6 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       );
       for (const id of [
         "statistics-hud",
-        "canvas-elevation-overlay",
         "color-by-legend",
         "preview-watermark",
         "climb-callout-climb-1",
@@ -1462,24 +1460,38 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       }
     });
 
-    it("draws the elevation chart at the solved scale with its natural width", () => {
+    it("draws the elevation chart box at its own size inside the panel", () => {
       const spec = frameSpec("1920x1080", 5);
-      spec.elevation_chart_overlay = true;
-      spec.elevation_chart_scale = 1.5;
+      spec.statistics_panels[0]!.elevation_chart = true;
+      spec.statistics_panels[0]!.elevation_chart_scale = 1.5;
       renderFrame(spec, "deterministic");
-      const chart = screen.getByTestId("canvas-elevation-overlay");
-      expect(scaleOf(chart)).toBe(1.5);
-      expect(chart.style.width).toBe("");
+      const chart = screen.getByTestId("hud-elevation-chart");
+      expect(chart.style.width).toBe("354px");
+      expect(chart.style.height).toBe("126px");
+      expect(scaleOf(chart.firstElementChild as HTMLElement)).toBe(1.5);
     });
 
-    it("draws the elevation chart at landscape scale 1.0 without a width or transform", () => {
-      const spec = frameSpec("1920x1080", 5);
-      spec.elevation_chart_overlay = true;
+    it("draws the panel with the chart at the solved rect", () => {
+      const spec = frameSpec("1080x1920", 5);
+      spec.statistics_panels[0]!.elevation_chart = true;
       renderFrame(spec, "deterministic");
-      const chart = screen.getByTestId("canvas-elevation-overlay");
-      expect(chart.style.width).toBe("");
-      expect(chart.style.transform).toBe("");
-      expect(chart.style.transformOrigin).toBe("");
+      const hud = screen.getByTestId("statistics-hud");
+      const placed = solveStageLayout(
+        mockState.solveInputs.at(-1) as Parameters<typeof solveStageLayout>[0],
+      ).huds[0]!;
+      expect(placed.slot).toBe("bottom-center");
+      expect(hud.style.left).toBe(`${placed.rect.x + placed.rect.width / 2}px`);
+      expect(hud.style.top).toBe(`${placed.rect.y}px`);
+      expect(scaleOf(hud)).toBe(placed.scale);
+      expect(parseFloat(hud.style.width) * placed.scale).toBeCloseTo(placed.rect.width, 2);
+      expect(parseFloat(hud.style.height) * placed.scale).toBeCloseTo(placed.rect.height, 2);
+    });
+
+    it("draws no floating elevation chart outside a panel", () => {
+      const spec = frameSpec("1920x1080", 5);
+      renderFrame(spec, "deterministic");
+      expect(screen.queryByTestId("hud-elevation-chart")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("canvas-elevation-overlay")).not.toBeInTheDocument();
     });
 
     it("draws the chapter card at landscape scale 1.0 without a transform", () => {

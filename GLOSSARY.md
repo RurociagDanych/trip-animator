@@ -38,7 +38,7 @@ One configurable on-screen readout of live trip metrics during playback; a trip 
 _Avoid_: HUD (a HUD slot is a screen position, not a panel), stats overlay
 
 **Elevation Chart**:
-A small on-screen elevation profile of the whole trip that marks the current position, elevation and grade during playback.
+A small elevation profile of the whole trip shown inside one Statistics Panel, marking the current position, elevation and grade during playback.
 _Avoid_: Elevation curtain (the 3D wall under the route), mini-chart
 
 **Stage Chapter Card**:
