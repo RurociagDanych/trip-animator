@@ -26,6 +26,7 @@ import {
   type TimelinePoint,
   type TimelineStage,
 } from "../lib/geo/timeline";
+import { solveScenario, type OverlayScenario } from "./overlay-layout-scenarios";
 
 function holdElevationChart(spec: RenderSpecV2, enabled: boolean): void {
   const holder = spec.statistics_panels.find((panel) => panel.position === "top" || panel.position === "bottom");
@@ -834,8 +835,8 @@ describe("Climb callout width and placement with summit names", () => {
       "1080x1350": [["a", 256, 361, 136, 32], ["b", 299, 402, 136, 32], ["c", 688, 824, 136, 32]],
       "1080x1920": [["a", 256, 532, 136, 32], ["b", 299, 590, 136, 32], ["c", 688, 1108, 136, 32]],
       "720x1280": [["a", 148, 340, 136, 32], ["b", 177, 378, 136, 32], ["c", 436, 782, 136, 32]],
-      "720x900": [["a", 148, 226, 136, 32], ["b", 259, 281, 136, 32]],
-      "720x720": [["a", 148, 172, 136, 32]],
+      "720x900": [["a", 230, 254, 136, 32]],
+      "720x720": [],
     };
     for (const preset of RESOLUTION_PRESETS) {
       const { width: w, height: h } = parseResolutionPreset(preset);
@@ -907,5 +908,104 @@ describe("Climb callout width and placement with summit names", () => {
       followCamera: { center: evaluated.markerPosition, zoom: 12, pitch: 0, bearing: 0 },
     });
     expect(layout.climbCallouts.map((c) => c.id)).toEqual(["named"]);
+  });
+});
+
+describe("chapter card position", () => {
+  const FRAME_W = 1920;
+  const FRAME_H = 1080;
+  const EDGE = 12;
+  const GAP = 12;
+  const base: OverlayScenario = {
+    width: FRAME_W,
+    height: FRAME_H,
+    firstPanel: "top",
+    secondPanel: null,
+    chapterCard: true,
+    watermark: false,
+  };
+
+  function solveCard(overrides: Partial<OverlayScenario>) {
+    const layout = solveScenario({ ...base, ...overrides });
+    const card = layout.chapterCard;
+    expect(card).not.toBeNull();
+    return { layout, rect: card!.rect };
+  }
+
+  it.each([
+    ["top", "top"],
+    ["top", "bottom"],
+    ["bottom", "top"],
+    ["bottom", "bottom"],
+  ] as const)("centers the %s card next to a %s panel", (chapterCardPosition, firstPanel) => {
+    const { rect } = solveCard({ chapterCardPosition, firstPanel });
+    expect(Math.abs(rect.x - (FRAME_W - rect.width) / 2)).toBeLessThanOrEqual(1);
+  });
+
+  it("puts a top card 12 px below a top panel", () => {
+    const { layout, rect } = solveCard({ chapterCardPosition: "top", firstPanel: "top" });
+    const hud = layout.huds[0]!.rect;
+    expect(rect.y).toBe(hud.y + hud.height + GAP);
+  });
+
+  it("puts a top card at the edge margin when the panel is on the bottom edge", () => {
+    const { rect } = solveCard({ chapterCardPosition: "top", firstPanel: "bottom" });
+    expect(rect.y).toBe(EDGE);
+  });
+
+  it("puts a bottom card 12 px above a bottom panel", () => {
+    const { layout, rect } = solveCard({ chapterCardPosition: "bottom", firstPanel: "bottom" });
+    expect(rect.y + rect.height).toBe(layout.huds[0]!.rect.y - GAP);
+  });
+
+  it("puts a bottom card on the bottom margin when the panel is on the top edge", () => {
+    const { rect } = solveCard({ chapterCardPosition: "bottom", firstPanel: "top" });
+    expect(rect.y + rect.height).toBe(FRAME_H - EDGE);
+  });
+
+  it("stays at the edge margin with no panels on a top card", () => {
+    const { rect } = solveCard({ chapterCardPosition: "top", firstPanel: "left" });
+    expect(rect.y).toBe(EDGE);
+  });
+
+  it("defaults to the bottom edge", () => {
+    const { rect } = solveCard({ firstPanel: "left" });
+    expect(rect.y + rect.height).toBe(FRAME_H - EDGE);
+  });
+
+  it.each(["top", "bottom"] as const)(
+    "keeps the %s card centered and clear of an active photo card",
+    (chapterCardPosition) => {
+      const without = solveCard({ chapterCardPosition, firstPanel: chapterCardPosition });
+      const withPhoto = solveCard({ chapterCardPosition, firstPanel: chapterCardPosition, photo: true });
+      expect(withPhoto.layout.photoCard).not.toBeNull();
+      expect(Math.abs(withPhoto.rect.x - (FRAME_W - withPhoto.rect.width) / 2)).toBeLessThanOrEqual(1);
+      expect(withPhoto.rect).toEqual(without.rect);
+      expect(rectsIntersect(withPhoto.rect, withPhoto.layout.photoCard!.rect)).toBe(false);
+    },
+  );
+
+  it.each(["top", "bottom"] as const)(
+    "ignores a panel the solver moved to a rail when anchoring the %s card",
+    (edge) => {
+      const { layout, rect } = solveCard({
+        width: 1280,
+        height: 720,
+        chapterCardPosition: edge,
+        firstPanel: edge,
+        secondPanel: edge,
+      });
+      const [first, second] = layout.huds;
+      expect(second!.slot).toBe("right-center");
+      if (edge === "top") expect(rect.y).toBe(first!.rect.y + first!.rect.height + GAP);
+      else expect(rect.y + rect.height).toBe(first!.rect.y - GAP);
+    },
+  );
+
+  it("anchors below the lowest of several top-edge panels", () => {
+    const { layout, rect } = solveCard({ chapterCardPosition: "top", firstPanel: "top", secondPanel: "top" });
+    const bottoms = layout.huds.map((hud) => hud!.rect.y + hud!.rect.height);
+    expect(layout.huds.every((hud) => hud!.slot.startsWith("top"))).toBe(true);
+    expect(rect.y).toBe(Math.max(...bottoms) + GAP);
   });
 });

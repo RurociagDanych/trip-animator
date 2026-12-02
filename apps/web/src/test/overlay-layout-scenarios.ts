@@ -2,6 +2,7 @@ import {
   type RESOLUTION_PRESETS,
   createDefaultRenderSpecV2,
   createDefaultStatisticsPanelConfig,
+  type ChapterCardPosition,
   type ElevationChartSide,
   type PanelPosition,
   type StatisticMetric,
@@ -84,6 +85,7 @@ export interface OverlayScenario {
   chapterCard: boolean;
   watermark: boolean;
   chapterCardScale?: number;
+  chapterCardPosition?: ChapterCardPosition;
   photo?: boolean;
   finale?: boolean;
   colorLegend?: boolean;
@@ -113,6 +115,7 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
   if (s.colorLegend) spec.color_by = "speed";
   spec.show_chapter_cards = s.chapterCard;
   if (s.chapterCardScale !== undefined) spec.chapter_card_scale = s.chapterCardScale;
+  if (s.chapterCardPosition !== undefined) spec.chapter_card_position = s.chapterCardPosition;
   const first = createDefaultStatisticsPanelConfig();
   first.position = s.firstPanel;
   first.metrics = scenarioPanelMetrics("first", s.chart);
@@ -224,7 +227,7 @@ export function scenarioLabel(s: OverlayScenario): string {
     s.firstPanel,
     s.secondPanel ?? "-",
     s.chart ? `chart ${s.chart.panel} ${s.chart.side} ${s.chart.scale}${s.chart.weather ? " weather" : ""}` : "no chart",
-    `chapter ${s.chapterCardScale}`,
+    `chapter ${s.chapterCardScale} ${s.chapterCardPosition ?? "bottom"}`,
     s.watermark ? "wm" : "-",
     s.photo ? "photo" : "-",
     s.colorLegend ? "legend" : "-",

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   RESOLUTION_PRESETS,
   createDefaultStatisticsPanelConfig,
+  type ChapterCardPosition,
   type ElevationChartSide,
   type PanelPosition,
   type StatisticsPanelConfig,
@@ -31,17 +32,19 @@ const POSITIONS: PanelPosition[] = ["top", "bottom", "left", "right"];
 const CHART_SIDES: ElevationChartSide[] = ["left", "right"];
 const GRID_CHART_SCALES = [0.5, 1, 1.5, 2];
 const GRID_CHAPTER_SCALES = [0.5, 1, 2];
+const GRID_CHAPTER_POSITIONS: ChapterCardPosition[] = ["top", "bottom"];
 const GRID_TIMEOUT_MS = 30_000;
 const GRID_MAP_CREDITS = [SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
 // The poster never shrinks (owner decision), so on 720x720 and 720x900 with two panels and a
-// reserved map credit it can have no free place. Measured over this grid: 372 overlaps of the
+// reserved map credit it can have no free place. Measured over this grid: 740 overlaps of the
 // poster with panels, photo cards or the color legend, all in scenarios without a chart.
-const MAX_POSTER_OVERLAPS = 372;
+const MAX_POSTER_OVERLAPS = 740;
 // Hidden chapter cards over this grid, measured separately for the scenarios without a chart and
-// with one (of 221,184 scenarios with a chart and 30,720 without). A rise means the solver
-// dropped a free position and hides the card instead.
-const MAX_HIDDEN_CHAPTER_CARDS_WITHOUT_CHART = 1_511;
-const MAX_HIDDEN_CHAPTER_CARDS_WITH_CHART = 12_168;
+// with one (of 442,368 scenarios with a chart and 61,440 without). The card has one fixed centered
+// anchor per edge, so it is hidden whenever the map credit or the legend sits on that anchor even
+// at the minimum size; a rise means the solver hides the card in more cases than that.
+const MAX_HIDDEN_CHAPTER_CARDS_WITHOUT_CHART = 18_093;
+const MAX_HIDDEN_CHAPTER_CARDS_WITH_CHART = 97_128;
 
 interface GridFindings {
   scenarios: number;
@@ -80,7 +83,7 @@ function expectedScenarioCount(): number {
   let pairs = 0;
   for (const firstPanel of POSITIONS)
     for (const secondPanel of [null, ...POSITIONS]) pairs += chartPlacements(firstPanel, secondPanel).length;
-  return RESOLUTION_PRESETS.length * pairs * GRID_CHAPTER_SCALES.length * 2 ** 5 * GRID_MAP_CREDITS.length;
+  return RESOLUTION_PRESETS.length * pairs * GRID_CHAPTER_SCALES.length * GRID_CHAPTER_POSITIONS.length * 2 ** 5 * GRID_MAP_CREDITS.length;
 }
 
 interface ChartPanelCheck {
@@ -149,62 +152,64 @@ function solveGrid(): GridFindings {
       for (const secondPanel of [null, ...POSITIONS])
         for (const chart of chartPlacements(firstPanel, secondPanel))
           for (const chapterCardScale of GRID_CHAPTER_SCALES)
-            for (const watermark of [false, true])
-              for (const colorLegend of [false, true])
-                for (const followCamera of [false, true])
-                  for (const finale of [false, true])
-                    for (const mapCredits of GRID_MAP_CREDITS) {
-                      const chapterScales: (number | null)[] = [];
-                      for (const photo of [false, true]) {
-                        const scenario: OverlayScenario = {
-                          width,
-                          height,
-                          firstPanel,
-                          secondPanel,
-                          chart,
-                          chapterCard: true,
-                          watermark,
-                          chapterCardScale,
-                          photo,
-                          finale,
-                          colorLegend,
-                          followCamera,
-                          mapCredits,
-                        };
-                        findings.scenarios++;
-                        if (chart) findings.withChart++;
-                        const layout = solveScenario(scenario);
-                        const label = scenarioLabel(scenario);
-                        for (const [name, rect] of drawnRects(layout)) {
-                          if (!insideFrame(rect, width, height)) findings.outside.push(`${label}: ${name}`);
-                        }
-                        if (!layout.mapCreditRect) findings.mapCreditMissing.push(label);
-                        for (const pair of overlappingPairs(layout)) findings.overlaps.push(`${label}: ${pair}`);
-                        if (layout.chapterCard && layout.chapterCard.scale < MIN_CHAPTER_CARD_SCALE) {
-                          findings.chapterBelowFloor.push(`${label}: ${layout.chapterCard.scale}`);
-                        }
-                        if (!layout.chapterCard) {
-                          if (chart) findings.hiddenChapterCardsWithChart++;
-                          else findings.hiddenChapterCardsWithoutChart++;
-                        }
-                        chapterScales.push(layout.chapterCard?.scale ?? null);
-                        if (chart) {
-                          const check = checkChartPanel(scenario, layout, label);
-                          if (check === "missing") findings.chartPanelMissing.push(label);
-                          else {
-                            findings.chartPanelOffEdge.push(...check.offEdge);
-                            findings.panelSizeMismatch.push(...check.sizeMismatch);
-                            if (check.shrunk) findings.shrunkChartPanels++;
+            for (const chapterCardPosition of GRID_CHAPTER_POSITIONS)
+              for (const watermark of [false, true])
+                for (const colorLegend of [false, true])
+                  for (const followCamera of [false, true])
+                    for (const finale of [false, true])
+                      for (const mapCredits of GRID_MAP_CREDITS) {
+                        const chapterScales: (number | null)[] = [];
+                        for (const photo of [false, true]) {
+                          const scenario: OverlayScenario = {
+                            width,
+                            height,
+                            firstPanel,
+                            secondPanel,
+                            chart,
+                            chapterCard: true,
+                            watermark,
+                            chapterCardScale,
+                            chapterCardPosition,
+                            photo,
+                            finale,
+                            colorLegend,
+                            followCamera,
+                            mapCredits,
+                          };
+                          findings.scenarios++;
+                          if (chart) findings.withChart++;
+                          const layout = solveScenario(scenario);
+                          const label = scenarioLabel(scenario);
+                          for (const [name, rect] of drawnRects(layout)) {
+                            if (!insideFrame(rect, width, height)) findings.outside.push(`${label}: ${name}`);
+                          }
+                          if (!layout.mapCreditRect) findings.mapCreditMissing.push(label);
+                          for (const pair of overlappingPairs(layout)) findings.overlaps.push(`${label}: ${pair}`);
+                          if (layout.chapterCard && layout.chapterCard.scale < MIN_CHAPTER_CARD_SCALE) {
+                            findings.chapterBelowFloor.push(`${label}: ${layout.chapterCard.scale}`);
+                          }
+                          if (!layout.chapterCard) {
+                            if (chart) findings.hiddenChapterCardsWithChart++;
+                            else findings.hiddenChapterCardsWithoutChart++;
+                          }
+                          chapterScales.push(layout.chapterCard?.scale ?? null);
+                          if (chart) {
+                            const check = checkChartPanel(scenario, layout, label);
+                            if (check === "missing") findings.chartPanelMissing.push(label);
+                            else {
+                              findings.chartPanelOffEdge.push(...check.offEdge);
+                              findings.panelSizeMismatch.push(...check.sizeMismatch);
+                              if (check.shrunk) findings.shrunkChartPanels++;
+                            }
                           }
                         }
+                        const [withoutPhoto, withPhoto] = chapterScales;
+                        if (withoutPhoto != null && withPhoto != null && withoutPhoto !== withPhoto) {
+                          findings.chapterResizedByPhoto.push(
+                            `${preset}|${firstPanel}|${secondPanel ?? "-"}|${chart ? `chart ${chart.panel} ${chart.side} ${chart.scale}` : "no chart"}|chapter ${chapterCardScale} ${chapterCardPosition}: ${withoutPhoto} -> ${withPhoto}`,
+                          );
+                        }
                       }
-                      const [withoutPhoto, withPhoto] = chapterScales;
-                      if (withoutPhoto != null && withPhoto != null && withoutPhoto !== withPhoto) {
-                        findings.chapterResizedByPhoto.push(
-                          `${preset}|${firstPanel}|${secondPanel ?? "-"}|${chart ? `chart ${chart.panel} ${chart.side} ${chart.scale}` : "no chart"}|chapter ${chapterCardScale}: ${withoutPhoto} -> ${withPhoto}`,
-                        );
-                      }
-                    }
   }
   gridFindings = findings;
   return findings;
