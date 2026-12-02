@@ -29,9 +29,9 @@ const PANEL_VARIANTS: PanelVariant[] = ["default", "scaled", "weather"];
 const CHAPTER_CARDS: (number | null)[] = [null, 1, 2];
 const CREDITS = [undefined, SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
 
-// Digest of every layout the grid below solves, taken from the solver before the elevation
-// chart moved into the Statistics Panel. A project without a chart must keep these layouts.
-const LEGACY_LAYOUT_SHA256 = "a8c9e84689199895868b308a7f40f81eb02fc7169d4a6472e4bd0a201f878d69";
+// Digest of every layout the grid below solves. None of these projects has a chart, so moving
+// the chart into the Statistics Panel must not change them.
+const LEGACY_LAYOUT_SHA256 = "d0e3ca2e893b42c5631654979595d07aa3a5b8312b54075bc1217dc83b5953dc";
 const LEGACY_SCENARIO_COUNT = 138_240;
 
 function panelFor(position: PanelPosition, metrics: StatisticMetric[], variant: PanelVariant): StatisticsPanelConfig {
@@ -104,7 +104,7 @@ function digestGrid(): { sha256: string; scenarios: number } {
 }
 
 describe("projects without an elevation chart keep their legacy layouts", () => {
-  it("solves the legacy grid to the digest recorded before the chart moved into the panel", () => {
+  it("solves the grid without a chart to the recorded digest", () => {
     expect(digestGrid()).toEqual({ sha256: LEGACY_LAYOUT_SHA256, scenarios: LEGACY_SCENARIO_COUNT });
   }, 60_000);
 });

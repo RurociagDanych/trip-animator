@@ -94,19 +94,19 @@ const PARITY: Record<
   string,
   { rect: { x: number; y: number; width: number; height: number }; slot: string; scale: number; fitPadding: unknown }
 > = {
-  "1920x1080-5-top-render": {"rect": {"x": 640, "y": 12, "width": 640, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
-  "1920x1080-5-bottom-render": {"rect": {"x": 640, "y": 1004, "width": 640, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
-  "1920x1080-8-top-render": {"rect": {"x": 484, "y": 12, "width": 952, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
-  "1920x1080-8-bottom-render": {"rect": {"x": 484, "y": 1004, "width": 952, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
-  "1280x720-5-top-render": {"rect": {"x": 320, "y": 12, "width": 640, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
-  "1280x720-5-bottom-render": {"rect": {"x": 320, "y": 644, "width": 640, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
-  "1280x720-8-top-render": {"rect": {"x": 164, "y": 12, "width": 952, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
-  "1280x720-8-bottom-render": {"rect": {"x": 164, "y": 644, "width": 952, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
+  "1920x1080-5-top-render": {"rect": {"x": 590, "y": 12, "width": 740, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
+  "1920x1080-5-bottom-render": {"rect": {"x": 590, "y": 1004, "width": 740, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
+  "1920x1080-8-top-render": {"rect": {"x": 434, "y": 12, "width": 1052, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
+  "1920x1080-8-bottom-render": {"rect": {"x": 434, "y": 1004, "width": 1052, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
+  "1280x720-5-top-render": {"rect": {"x": 270, "y": 12, "width": 740, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
+  "1280x720-5-bottom-render": {"rect": {"x": 270, "y": 644, "width": 740, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
+  "1280x720-8-top-render": {"rect": {"x": 114, "y": 12, "width": 1052, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
+  "1280x720-8-bottom-render": {"rect": {"x": 114, "y": 644, "width": 1052, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
 };
 
-describe("landscape parity with the single-row solver", () => {
+describe("landscape panels at the default text size", () => {
   for (const [key, expected] of Object.entries(PARITY)) {
-    it(`keeps ${key} identical to the previous solver output`, () => {
+    it(`pins ${key} to its solved layout`, () => {
       const [size, count, position] = key.split("-") as [string, string, PanelPosition];
       const [w, h] = size.split("x").map(Number) as [number, number];
       const config = panel(count === "8" ? EIGHT : createDefaultStatisticsPanelConfig().metrics, { position });
@@ -120,30 +120,30 @@ const LARGE_TEXT_LANDSCAPE: Record<
   string,
   { rect: { x: number; y: number; width: number; height: number }; scale: number }
 > = {
-  "1280x720-5-top-48-1": { rect: { x: 122, y: 12, width: 1036, height: 100 }, scale: 1 },
-  "1280x720-5-top-48-1.5": { rect: { x: 138, y: 12, width: 1004, height: 276 }, scale: 1.5 },
-  "1280x720-5-top-72-1.5": { rect: { x: 14, y: 12, width: 1252, height: 348 }, scale: 1.36 },
-  "1280x720-8-top-48-1": { rect: { x: 214, y: 12, width: 852, height: 184 }, scale: 1 },
-  "1280x720-8-top-48-1.5": { rect: { x: 12, y: 12, width: 1256, height: 272 }, scale: 1.47 },
-  "1280x720-8-top-72-1.5": { rect: { x: 12, y: 12, width: 1256, height: 272 }, scale: 1.06 },
-  "1280x720-5-bottom-48-1": { rect: { x: 122, y: 608, width: 1036, height: 100 }, scale: 1 },
-  "1280x720-5-bottom-48-1.5": { rect: { x: 138, y: 432, width: 1004, height: 276 }, scale: 1.5 },
-  "1280x720-5-bottom-72-1.5": { rect: { x: 14, y: 360, width: 1252, height: 348 }, scale: 1.36 },
-  "1280x720-8-bottom-48-1": { rect: { x: 214, y: 524, width: 852, height: 184 }, scale: 1 },
-  "1280x720-8-bottom-48-1.5": { rect: { x: 12, y: 436, width: 1256, height: 272 }, scale: 1.47 },
-  "1280x720-8-bottom-72-1.5": { rect: { x: 12, y: 436, width: 1256, height: 272 }, scale: 1.06 },
-  "1920x1080-5-top-48-1": { rect: { x: 442, y: 12, width: 1036, height: 100 }, scale: 1 },
-  "1920x1080-5-top-48-1.5": { rect: { x: 182, y: 12, width: 1556, height: 152 }, scale: 1.5 },
-  "1920x1080-5-top-72-1.5": { rect: { x: 270, y: 12, width: 1380, height: 384 }, scale: 1.5 },
-  "1920x1080-8-top-48-1": { rect: { x: 168, y: 12, width: 1584, height: 100 }, scale: 1 },
-  "1920x1080-8-top-48-1.5": { rect: { x: 320, y: 12, width: 1280, height: 276 }, scale: 1.5 },
-  "1920x1080-8-top-72-1.5": { rect: { x: 72, y: 12, width: 1776, height: 384 }, scale: 1.5 },
-  "1920x1080-5-bottom-48-1": { rect: { x: 442, y: 968, width: 1036, height: 100 }, scale: 1 },
-  "1920x1080-5-bottom-48-1.5": { rect: { x: 182, y: 916, width: 1556, height: 152 }, scale: 1.5 },
-  "1920x1080-5-bottom-72-1.5": { rect: { x: 270, y: 684, width: 1380, height: 384 }, scale: 1.5 },
-  "1920x1080-8-bottom-48-1": { rect: { x: 168, y: 968, width: 1584, height: 100 }, scale: 1 },
-  "1920x1080-8-bottom-48-1.5": { rect: { x: 320, y: 792, width: 1280, height: 276 }, scale: 1.5 },
-  "1920x1080-8-bottom-72-1.5": { rect: { x: 72, y: 684, width: 1776, height: 384 }, scale: 1.5 },
+  "1280x720-5-top-48-1": { rect: { x: 212, y: 12, width: 856, height: 184 }, scale: 1 },
+  "1280x720-5-top-48-1.5": { rect: { x: 14, y: 12, width: 1252, height: 272 }, scale: 1.46 },
+  "1280x720-5-top-72-1.5": { rect: { x: 14, y: 12, width: 1252, height: 260 }, scale: 1.02 },
+  "1280x720-8-top-48-1": { rect: { x: 100, y: 12, width: 1080, height: 184 }, scale: 1 },
+  "1280x720-8-top-48-1.5": { rect: { x: 14, y: 12, width: 1252, height: 216 }, scale: 1.16 },
+  "1280x720-8-top-72-1.5": { rect: { x: 18, y: 12, width: 1244, height: 204 }, scale: 0.8 },
+  "1280x720-5-bottom-48-1": { rect: { x: 212, y: 524, width: 856, height: 184 }, scale: 1 },
+  "1280x720-5-bottom-48-1.5": { rect: { x: 14, y: 436, width: 1252, height: 272 }, scale: 1.46 },
+  "1280x720-5-bottom-72-1.5": { rect: { x: 14, y: 448, width: 1252, height: 260 }, scale: 1.02 },
+  "1280x720-8-bottom-48-1": { rect: { x: 100, y: 524, width: 1080, height: 184 }, scale: 1 },
+  "1280x720-8-bottom-48-1.5": { rect: { x: 14, y: 492, width: 1252, height: 216 }, scale: 1.16 },
+  "1280x720-8-bottom-72-1.5": { rect: { x: 18, y: 504, width: 1244, height: 204 }, scale: 0.8 },
+  "1920x1080-5-top-48-1": { rect: { x: 320, y: 12, width: 1280, height: 100 }, scale: 1 },
+  "1920x1080-5-top-48-1.5": { rect: { x: 318, y: 12, width: 1284, height: 276 }, scale: 1.5 },
+  "1920x1080-5-top-72-1.5": { rect: { x: 38, y: 12, width: 1844, height: 384 }, scale: 1.5 },
+  "1920x1080-8-top-48-1": { rect: { x: 44, y: 12, width: 1832, height: 100 }, scale: 1 },
+  "1920x1080-8-top-48-1.5": { rect: { x: 152, y: 12, width: 1616, height: 276 }, scale: 1.5 },
+  "1920x1080-8-top-72-1.5": { rect: { x: 12, y: 12, width: 1896, height: 312 }, scale: 1.22 },
+  "1920x1080-5-bottom-48-1": { rect: { x: 320, y: 968, width: 1280, height: 100 }, scale: 1 },
+  "1920x1080-5-bottom-48-1.5": { rect: { x: 318, y: 792, width: 1284, height: 276 }, scale: 1.5 },
+  "1920x1080-5-bottom-72-1.5": { rect: { x: 38, y: 684, width: 1844, height: 384 }, scale: 1.5 },
+  "1920x1080-8-bottom-48-1": { rect: { x: 44, y: 968, width: 1832, height: 100 }, scale: 1 },
+  "1920x1080-8-bottom-48-1.5": { rect: { x: 152, y: 792, width: 1616, height: 276 }, scale: 1.5 },
+  "1920x1080-8-bottom-72-1.5": { rect: { x: 12, y: 756, width: 1896, height: 312 }, scale: 1.22 },
 };
 
 describe("landscape panels at large text size and scale", () => {
@@ -173,13 +173,13 @@ describe("two-row horizontal statistics panel", () => {
     const size = estimateStatisticsHudSize(panel(EIGHT), true, 720, 405);
     expect(size.rows).toBe(2);
     expect(size.scale).toBe(1);
-    expect(size.width).toBe(536);
+    expect(size.width).toBe(628);
     expect(size.height).toBe(112);
   });
 
-  it("keeps the default five metrics in one row at 720 wide and splits them in two at 600 wide", () => {
-    expect(estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), true, 720, 405).rows).toBe(1);
-    const narrow = estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), true, 600, 338);
+  it("keeps the default five metrics in one row at 840 wide and splits them in two at 720 wide", () => {
+    expect(estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), true, 840, 473).rows).toBe(1);
+    const narrow = estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), true, 720, 405);
     expect(narrow.rows).toBe(2);
     expect(narrow.scale).toBe(1);
   });
@@ -187,10 +187,10 @@ describe("two-row horizontal statistics panel", () => {
   it("shrinks only when two rows still do not fit", () => {
     const eight = estimateStatisticsHudSize(panel(EIGHT), true, 303, 540);
     expect(eight.rows).toBe(2);
-    expect(eight.scale).toBe(0.52);
+    expect(eight.scale).toBe(0.44);
     const five = estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), true, 303, 540);
     expect(five.rows).toBe(2);
-    expect(five.scale).toBe(0.64);
+    expect(five.scale).toBe(0.55);
   });
 
   it("never reports more than two rows and keeps a single metric in one row", () => {

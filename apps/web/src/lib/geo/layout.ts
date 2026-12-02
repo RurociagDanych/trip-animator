@@ -272,10 +272,15 @@ const WEATHER_COMPASS_CHARS = 2;
 
 /**
  * Estimated unscaled value width of one weather metric: the longest value in either unit
- * mode in the monospace value font, plus its icon or arrow. Null for other metrics.
+ * mode in the monospace value font at `advanceEm` per character, plus its icon or arrow.
+ * Null for other metrics.
  */
-export function estimateWeatherMetricWidth(metric: StatisticMetric, valueFontSize: number): number | null {
-  const advance = valueFontSize * MONO_ADVANCE_EM;
+export function estimateWeatherMetricWidth(
+  metric: StatisticMetric,
+  valueFontSize: number,
+  advanceEm = MONO_ADVANCE_EM,
+): number | null {
+  const advance = valueFontSize * advanceEm;
   switch (metric) {
     case "weather-temperature":
       return Math.ceil(WEATHER_TEMPERATURE_CHARS * advance);
@@ -294,6 +299,87 @@ export function estimateWeatherMetricWidth(metric: StatisticMetric, valueFontSiz
 
 /** Portrait and square frames draw the panel this much larger than landscape frames. */
 export const NARROW_FRAME_HUD_SCALE = 1.6;
+
+// Longest realistic value of each other metric in monospace characters, in either unit mode:
+// "Jan 28, 2026", "23:59:59", "Day 100", "999:59:59", "199.9 km/h", "29029 ft", "9999.9 km",
+// "-23.5%", "199 bpm", "1999 W", "9839 ft/h". A longer value overflows its reserved width.
+const METRIC_VALUE_CHARS: Partial<Record<StatisticMetric, number>> = {
+  date: 12,
+  time: 8,
+  "trip-day": 7,
+  "elapsed-time": 9,
+  speed: 10,
+  elevation: 8,
+  "distance-travelled": 9,
+  "distance-remaining": 9,
+  grade: 6,
+  hr: 7,
+  power: 6,
+  vam: 9,
+};
+
+// Width of each metric label (see METRIC_LABELS in StatisticsHud) in em of the label font,
+// measured in Chromium with Noto Sans, the worker's sans font. Labels set the cell width at
+// small text sizes, where the label font stops at 9 px, and for "Temperature".
+const METRIC_LABEL_EM: Record<StatisticMetric, number> = {
+  date: 2.22,
+  time: 4.81,
+  "trip-day": 3.74,
+  "elapsed-time": 3.65,
+  speed: 2.91,
+  elevation: 4.28,
+  "distance-travelled": 4.06,
+  "distance-remaining": 5.06,
+  grade: 2.87,
+  hr: 4.79,
+  power: 2.96,
+  vam: 2.11,
+  "weather-temperature": 6.06,
+  "weather-conditions": 5.06,
+  "weather-wind": 2.43,
+  "weather-precipitation": 5.94,
+};
+
+// Advance of the value font (Noto Mono with the panel's tight tracking), measured in Chromium.
+const HUD_VALUE_ADVANCE_EM = 0.576;
+// Widest activity short label ("Gravel/MTB") in em of the semibold chip font, measured in
+// Chromium with Noto Sans.
+const ACTIVITY_CHIP_LABEL_EM = 5.59;
+// Chip padding (2 x 10 px), border (2 x 1 px) and the gap between icon and label (6 px).
+const ACTIVITY_CHIP_FRAME_PX = 28;
+// Reserve on top of the measured widths, for other browsers and font versions.
+const HUD_TEXT_SAFETY = 1.05;
+
+function hudLabelFontSize(valueFontSize: number): number {
+  return Math.max(9, Math.round(valueFontSize * 0.56));
+}
+
+function metricCellDrawnWidth(metric: StatisticMetric, textSize: number): number {
+  const valueFontSize = Math.round(textSize * 0.78);
+  const valueWidth =
+    estimateWeatherMetricWidth(metric, valueFontSize, HUD_VALUE_ADVANCE_EM) ??
+    (METRIC_VALUE_CHARS[metric] ?? 0) * valueFontSize * HUD_VALUE_ADVANCE_EM;
+  return Math.max(valueWidth, METRIC_LABEL_EM[metric] * hudLabelFontSize(valueFontSize));
+}
+
+function activityChipDrawnWidth(textSize: number): number {
+  const labelFontSize = hudLabelFontSize(Math.round(textSize * 0.78));
+  const iconSize = Math.max(13, Math.round(labelFontSize * 1.25));
+  return ACTIVITY_CHIP_FRAME_PX + iconSize + ACTIVITY_CHIP_LABEL_EM * Math.max(10, labelFontSize);
+}
+
+/**
+ * Unscaled width reserved for one metric cell in a top or bottom panel: the wider of its label
+ * and its longest realistic value, plus the safety reserve.
+ */
+export function estimateMetricCellWidth(metric: StatisticMetric, textSize: number): number {
+  return Math.ceil(metricCellDrawnWidth(metric, textSize) * HUD_TEXT_SAFETY);
+}
+
+/** Unscaled width reserved for the activity chip with the widest activity label. */
+export function estimateActivityChipWidth(textSize: number): number {
+  return Math.ceil(activityChipDrawnWidth(textSize) * HUD_TEXT_SAFETY);
+}
 
 /** Panel size multiplier for a frame: 1.6 when the frame is not wider than tall, else 1. */
 export function hudFrameScaleFactor(frameW: number, frameH: number): number {
@@ -357,7 +443,9 @@ export function elevationChartBoxSize(config: StatisticsPanelConfig): { width: n
  * `maxScale` caps the scale below the configured one, for the solver to shrink a panel that
  * collides with another.
  * An Elevation Chart sits beside the metrics at its own size; the panel is as tall as the taller
- * of the chart and the metrics, and the chart shrinks only with the whole panel.
+ * of the chart and the metrics, and the chart shrinks only with the whole panel. A panel with a
+ * chart is drawn at exactly this width, so when two rows do not fit the frame even at the floor
+ * scale it goes below that floor instead of letting the metrics run over the chart.
  */
 export function estimateStatisticsHudSize(
   config: StatisticsPanelConfig,
@@ -368,7 +456,7 @@ export function estimateStatisticsHudSize(
 ): { width: number; height: number; scale: number; rows: HudRowCount } {
   const baseScale = Math.min(config.scale * hudFrameScaleFactor(viewportW, viewportH), maxScale);
   const valueFontSize = Math.round(config.text_size * 0.78);
-  const labelFontSize = Math.max(9, Math.round(valueFontSize * 0.56));
+  const labelFontSize = hudLabelFontSize(valueFontSize);
   const isHorizontal = config.position === "top" || config.position === "bottom";
 
   let unscaledW: number;
@@ -378,15 +466,33 @@ export function estimateStatisticsHudSize(
 
   if (isHorizontal) {
     const metricWidth = Math.max(66, Math.round(valueFontSize * 4.4));
-    const chipWidth = hasActivityChip ? 88 : 0;
-    const rowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number =>
+    const gaps = (metrics: readonly StatisticMetric[]): number => Math.max(0, metrics.length - 1) * 20;
+    const flatRowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number =>
       32 +
-      (withChip ? chipWidth + 20 : 0) +
+      (withChip ? 88 + 20 : 0) +
       metrics.reduce(
         (sum, metric) => sum + Math.max(metricWidth, estimateWeatherMetricWidth(metric, valueFontSize) ?? 0),
         0,
       ) +
-      Math.max(0, metrics.length - 1) * 20;
+      gaps(metrics);
+    const textRowWidth = (
+      metrics: readonly StatisticMetric[],
+      withChip: boolean,
+      cellWidth: (metric: StatisticMetric, textSize: number) => number,
+      chipWidth: (textSize: number) => number,
+    ): number =>
+      32 +
+      (withChip ? chipWidth(config.text_size) + 20 : 0) +
+      metrics.reduce((sum, metric) => sum + cellWidth(metric, config.text_size), 0) +
+      gaps(metrics);
+    // The older flat reserve stays a floor. A panel without a chart grows past its rect when the
+    // text is wider, so it leaves that reserve only when the measured text does not fit it.
+    const rowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number => {
+      const flat = flatRowWidth(metrics, withChip);
+      const measured = textRowWidth(metrics, withChip, metricCellDrawnWidth, activityChipDrawnWidth);
+      if (!chart && measured <= flat) return flat;
+      return Math.max(flat, textRowWidth(metrics, withChip, estimateMetricCellWidth, estimateActivityChipWidth));
+    };
     const maxUnscaledW = Math.max(220, (viewportW - EDGE_MARGIN * 2) / Math.max(0.4, baseScale));
     const chartW = chart ? chart.width + PANEL_BORDER_PX : 0;
     const singleRowW = rowWidth(config.metrics, hasActivityChip) + chartW;
@@ -421,10 +527,8 @@ export function estimateStatisticsHudSize(
   const fitScaleW = maxAllowedW / Math.max(1, unscaledW);
   const fitScaleH =
     maxAllowedH / Math.max(1, unscaledH + (hasWeather ? weatherCaptionHeightUnscaledPx(baseScale) : 0));
-  const effectiveScale = Math.max(
-    MIN_HUD_SCALE,
-    Math.floor(Math.min(baseScale, fitScaleW, fitScaleH) * 100) / 100,
-  );
+  const floorScale = chart ? Math.min(MIN_HUD_SCALE, Math.floor(fitScaleW * 100) / 100) : MIN_HUD_SCALE;
+  const effectiveScale = Math.max(floorScale, Math.floor(Math.min(baseScale, fitScaleW, fitScaleH) * 100) / 100);
 
   return {
     width: Math.min(maxAllowedW, roundToStep(unscaledW * effectiveScale, 4)),

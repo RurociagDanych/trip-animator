@@ -40,10 +40,10 @@ describe("frame-relative statistics panel size", () => {
     expect(hudFrameScaleFactor(1080, 1350)).toBe(1.6);
   });
 
-  it("draws a five metric panel at scale 1.6 in one row on a 1080x1920 frame", () => {
+  it("draws a five metric panel at scale 1.6 in two rows on a 1080x1920 frame", () => {
     const size = estimateStatisticsHudSize(panel(FIVE), true, 1080, 1920);
     expect(size.scale).toBe(1.6);
-    expect(size.rows).toBe(1);
+    expect(size.rows).toBe(2);
   });
 
   it("multiplies the configured scale instead of replacing it", () => {
@@ -60,7 +60,7 @@ describe("frame-relative statistics panel size", () => {
   it("shrinks only after two rows no longer fit on a 720x1280 frame", () => {
     const five = estimateStatisticsHudSize(panel(FIVE), true, 720, 1280);
     expect(five.rows).toBe(2);
-    expect(five.scale).toBe(1.6);
+    expect(five.scale).toBe(1.38);
     const eight = estimateStatisticsHudSize(panel(EIGHT), true, 720, 1280);
     expect(eight.rows).toBe(2);
     expect(eight.scale).toBeLessThan(1.6);
