@@ -2,6 +2,7 @@ import {
   type RESOLUTION_PRESETS,
   createDefaultRenderSpecV2,
   createDefaultStatisticsPanelConfig,
+  type ChapterCardPosition,
   type ElevationChartSide,
   type PanelPosition,
   type StatisticMetric,
@@ -82,8 +83,11 @@ export interface OverlayScenario {
   /** Panel that holds the Elevation Chart; absent or null leaves the chart off. */
   chart?: ScenarioChart | null;
   chapterCard: boolean;
+  /** Overrides whether the card is fading in; defaults to `chapterCard`. */
+  chapterCardActive?: boolean;
   watermark: boolean;
   chapterCardScale?: number;
+  chapterCardPosition?: ChapterCardPosition;
   photo?: boolean;
   finale?: boolean;
   colorLegend?: boolean;
@@ -113,6 +117,7 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
   if (s.colorLegend) spec.color_by = "speed";
   spec.show_chapter_cards = s.chapterCard;
   if (s.chapterCardScale !== undefined) spec.chapter_card_scale = s.chapterCardScale;
+  if (s.chapterCardPosition !== undefined) spec.chapter_card_position = s.chapterCardPosition;
   const first = createDefaultStatisticsPanelConfig();
   first.position = s.firstPanel;
   first.metrics = scenarioPanelMetrics("first", s.chart);
@@ -139,7 +144,7 @@ export function solveScenario(s: OverlayScenario): StageLayoutSolution {
     viewportH: s.height,
     isPreview: s.watermark,
     hasActivePhoto: s.photo ?? false,
-    hasActiveChapterCard: s.chapterCard,
+    hasActiveChapterCard: s.chapterCardActive ?? s.chapterCard,
     hasActiveFinalePoster: s.finale ?? false,
     mapCredits: s.mapCredits,
     climbCalloutTargets: s.climbCalloutTargets,
@@ -224,7 +229,7 @@ export function scenarioLabel(s: OverlayScenario): string {
     s.firstPanel,
     s.secondPanel ?? "-",
     s.chart ? `chart ${s.chart.panel} ${s.chart.side} ${s.chart.scale}${s.chart.weather ? " weather" : ""}` : "no chart",
-    `chapter ${s.chapterCardScale}`,
+    `chapter ${s.chapterCardScale} ${s.chapterCardPosition ?? "bottom"}`,
     s.watermark ? "wm" : "-",
     s.photo ? "photo" : "-",
     s.colorLegend ? "legend" : "-",

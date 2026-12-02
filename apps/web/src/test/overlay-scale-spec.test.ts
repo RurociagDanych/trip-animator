@@ -27,3 +27,21 @@ describe.each(FIELDS)("%s normalization", (field) => {
     }
   });
 });
+
+describe("chapter_card_position normalization", () => {
+  it("defaults to bottom on a new spec and on a stored spec without the field", () => {
+    expect(createDefaultRenderSpecV2().chapter_card_position).toBe("bottom");
+    expect(normalizeRenderSpecV2({ show_chapter_cards: true }).chapter_card_position).toBe("bottom");
+  });
+
+  it("keeps top and bottom", () => {
+    expect(normalizeRenderSpecV2({ chapter_card_position: "top" }).chapter_card_position).toBe("top");
+    expect(normalizeRenderSpecV2({ chapter_card_position: "bottom" }).chapter_card_position).toBe("bottom");
+  });
+
+  it("falls back to bottom for any other value", () => {
+    for (const bad of ["auto", "left", "", null, 3]) {
+      expect(normalizeRenderSpecV2({ chapter_card_position: bad } as never).chapter_card_position).toBe("bottom");
+    }
+  });
+});

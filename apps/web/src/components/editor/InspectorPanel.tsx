@@ -13,6 +13,7 @@ import type {
   CameraKeyframe,
   CameraMode,
   CameraPreset,
+  ChapterCardPosition,
   ColorByMode,
   DirectorPreset,
   ElevationChartSide,
@@ -457,6 +458,11 @@ interface OverlayScaleSliderProps {
   value: number;
   onChange: (value: number) => void;
 }
+
+const CHAPTER_CARD_POSITIONS: { id: ChapterCardPosition; label: string }[] = [
+  { id: "top", label: "Top" },
+  { id: "bottom", label: "Bottom" },
+];
 
 function OverlayScaleSlider({ label, caption = "Scale", value, onChange }: OverlayScaleSliderProps) {
   return (
@@ -1570,11 +1576,36 @@ export function InspectorPanel({
                 />
               </label>
               {spec.show_chapter_cards ? (
-                <OverlayScaleSlider
-                  label="Stage Chapter Card scale"
-                  value={spec.chapter_card_scale}
-                  onChange={(value) => onUpdateSpec({ chapter_card_scale: value })}
-                />
+                <>
+                  <div className="space-y-1.5">
+                    <span className="block font-medium text-ink-muted">Position</span>
+                    <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Stage Chapter Card position">
+                      {CHAPTER_CARD_POSITIONS.map((position) => {
+                        const active = spec.chapter_card_position === position.id;
+                        return (
+                          <button
+                            key={position.id}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => onUpdateSpec({ chapter_card_position: position.id })}
+                            className={`rounded-md border px-2 py-1.5 text-[11px] font-semibold transition-colors ${
+                              active
+                                ? "border-sky-accent bg-sky-accent/15 text-ink"
+                                : "border-border bg-elevated/60 text-ink-muted hover:text-ink"
+                            }`}
+                          >
+                            {position.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <OverlayScaleSlider
+                    label="Stage Chapter Card scale"
+                    value={spec.chapter_card_scale}
+                    onChange={(value) => onUpdateSpec({ chapter_card_scale: value })}
+                  />
+                </>
               ) : null}
 
               <label className="flex items-center justify-between cursor-pointer">

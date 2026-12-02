@@ -31,3 +31,20 @@ def test_overlay_scale_accepts_values_inside_bounds(field: str, value: float) ->
 def test_overlay_scale_rejects_values_outside_bounds(field: str, value: float) -> None:
     with pytest.raises(ValidationError):
         RenderSpecV2.model_validate({field: value})
+
+
+def test_chapter_card_position_defaults_to_bottom() -> None:
+    assert RenderSpecV2().chapter_card_position == "bottom"
+
+
+@pytest.mark.parametrize("value", ["top", "bottom"])
+def test_chapter_card_position_accepts_edges(value: str) -> None:
+    spec = RenderSpecV2.model_validate({"chapter_card_position": value})
+    assert spec.chapter_card_position == value
+    assert RenderSpecV2.model_validate(spec.model_dump(mode="json")).chapter_card_position == value
+
+
+@pytest.mark.parametrize("value", ["auto", "left", "", None, 1])
+def test_chapter_card_position_rejects_other_values(value: object) -> None:
+    with pytest.raises(ValidationError):
+        RenderSpecV2.model_validate({"chapter_card_position": value})

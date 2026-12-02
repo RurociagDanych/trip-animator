@@ -80,6 +80,7 @@ export type PhotoSourceType = "upload" | "google_photos";
 export type PhotoMatchMethod = "timestamp" | "gps" | "manual" | "unmatched";
 export type StageFormat = "gpx" | "fit" | "tcx" | "strava";
 export type ColorByMode = "stage" | "grade" | "speed" | "hr" | "watts";
+export type ChapterCardPosition = "top" | "bottom";
 export type DirectorPreset = "none" | "expedition-doc" | "climb-spotlight" | "social-reel";
 export type PhotoCardStyle = "corner" | "polaroid" | "cinematic" | "cinematic_stop";
 export type PalettePreset = "alpine-dawn" | "topo-emerald" | "stage-by-stage";
@@ -363,6 +364,7 @@ export interface RenderSpecV2 {
   outro_hold_seconds: number;
   show_overnight_stops: boolean;
   chapter_card_scale: number;
+  chapter_card_position: ChapterCardPosition;
   show_photos: boolean;
   photo_display_seconds: number;
   photo_group_gap_seconds: number;
@@ -1148,6 +1150,7 @@ export function createDefaultRenderSpecV2(): RenderSpecV2 {
     outro_hold_seconds: 1.5,
     show_overnight_stops: true,
     chapter_card_scale: 1.0,
+    chapter_card_position: "bottom",
     show_photos: true,
     photo_display_seconds: 3.0,
     photo_group_gap_seconds: 1,
@@ -1194,6 +1197,7 @@ const VALID_DIRECTOR_PRESET_SET = new Set<DirectorPreset>([
   "climb-spotlight",
   "social-reel",
 ]);
+const VALID_CHAPTER_CARD_POSITION_SET = new Set<ChapterCardPosition>(["top", "bottom"]);
 const VALID_PHOTO_CARD_STYLE_SET = new Set<PhotoCardStyle>(["corner", "polaroid", "cinematic", "cinematic_stop"]);
 const VALID_STATISTIC_METRIC_SET = new Set<StatisticMetric>(ALL_STATISTIC_METRICS);
 const VALID_STAGE_FOCUS_MODE_SET = new Set<StageFocusMode>(["auto", "close", "street", "custom"]);
@@ -1528,6 +1532,9 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
       OVERLAY_SCALE_MAX,
       defaults.chapter_card_scale,
     ),
+    chapter_card_position: VALID_CHAPTER_CARD_POSITION_SET.has(raw.chapter_card_position as ChapterCardPosition)
+      ? (raw.chapter_card_position as ChapterCardPosition)
+      : defaults.chapter_card_position,
     show_chapter_cards:
       typeof raw.show_chapter_cards === "boolean"
         ? raw.show_chapter_cards
