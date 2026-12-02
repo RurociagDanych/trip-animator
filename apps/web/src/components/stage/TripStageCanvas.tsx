@@ -76,6 +76,7 @@ import {
   buildDeckOverlayProps,
   buildElevationCurtainData,
   buildMapLibreInitOptions,
+  computeMapPixelRatio,
   mapStyleKey,
   resolveMarkedTrailsOverlay,
   resolveTerrainReliefOverlay,
@@ -774,6 +775,7 @@ interface ProjectedCameraSnapshot {
   pitch: number;
   bearing: number;
   padding?: ViewportPadding;
+  opticalScale?: number;
 }
 
 interface ManualCameraState {
@@ -924,6 +926,7 @@ export function TripStageCanvas({
   const mapRef = useRef<MapLibreMap | null>(null);
   const overlayRef = useRef<MapboxOverlay | null>(null);
   const loadedStyleRef = useRef<string | null>(null);
+  const appliedPixelRatioRef = useRef<number | null>(null);
   const mapReadyPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const settlementControllerRef = useRef<SettlementLabelController | null>(null);
   const settlementLayersChangedRef = useRef(false);
@@ -1053,7 +1056,7 @@ export function TripStageCanvas({
               durationS: journeyDurationS,
               travelDurationS,
               isPreview,
-            }).zoom,
+            }).baseZoom,
         )
         .filter(Number.isFinite)
         .sort((a, b) => a - b);
@@ -1238,21 +1241,49 @@ export function TripStageCanvas({
   );
 
   const keyframeZoomOffset = Number.isFinite(cameraFrame.zoomOffset) ? cameraFrame.zoomOffset! : 0;
-  const baseFollowZoom = adaptiveFollow
-    ? Math.min(18, Math.max(3, adaptiveFollow.zoom + keyframeZoomOffset))
+  const keyframedBaseZoom = adaptiveFollow
+    ? Math.min(18, Math.max(3, adaptiveFollow.baseZoom + keyframeZoomOffset))
     : null;
-  const effectiveFollowZoom =
-    baseFollowZoom !== null
-      ? stageFocus.focusWeight > 0 && stageFocus.targetZoom !== null
+  const hasStageZoomOverride = stageFocus.focusWeight > 0 && stageFocus.targetZoom !== null;
+  const mapFollowZoom =
+    keyframedBaseZoom !== null
+      ? hasStageZoomOverride
         ? Math.min(
             18,
             Math.max(
               3,
-              baseFollowZoom + (stageFocus.targetZoom - baseFollowZoom) * stageFocus.focusWeight,
+              keyframedBaseZoom +
+                (stageFocus.targetZoom! - keyframedBaseZoom) * stageFocus.focusWeight,
             ),
           )
-        : baseFollowZoom
+        : keyframedBaseZoom
       : null;
+  const rawOpticalDeltaZ = adaptiveFollow
+    ? Math.log2(Math.max(1, adaptiveFollow.opticalScale))
+    : 0;
+  const attenuatedOpticalDeltaZ = hasStageZoomOverride
+    ? rawOpticalDeltaZ * (1 - stageFocus.focusWeight)
+    : rawOpticalDeltaZ;
+  const followOpticalDeltaZ =
+    spec.camera_mode === "follow-marker" && mapFollowZoom !== null
+      ? Math.min(attenuatedOpticalDeltaZ, Math.max(0, 18 - mapFollowZoom))
+      : 0;
+  const opticalScale = followOpticalDeltaZ > 1e-6 ? Math.pow(2, followOpticalDeltaZ) : 1;
+  const effectiveFollowZoom =
+    mapFollowZoom !== null ? Math.min(18, mapFollowZoom + followOpticalDeltaZ) : null;
+
+  const opticalZoomEnabled =
+    spec.camera_mode === "follow-marker" && spec.follow_zoom_mode === "adaptive";
+  const targetMapPixelRatio = useMemo(
+    () =>
+      computeMapPixelRatio({
+        viewportWidth: viewportSize.width,
+        viewportHeight: viewportSize.height,
+        renderMode,
+        opticalZoomEnabled,
+      }),
+    [viewportSize.width, viewportSize.height, renderMode, opticalZoomEnabled],
+  );
 
   const effectiveFollowCenter = useMemo<[number, number]>(() => {
     if (!adaptiveFollow) {
@@ -1446,9 +1477,10 @@ export function TripStageCanvas({
           spec.camera_mode === "follow-marker" && adaptiveFollow
             ? {
                 center: effectiveFollowCenter,
-                zoom: (effectiveFollowZoom ?? adaptiveFollow.zoom) - Math.log2(overlayScale),
+                zoom: (mapFollowZoom ?? adaptiveFollow.baseZoom) - Math.log2(overlayScale),
                 pitch: cameraFrame.pitch,
                 bearing: cameraFrame.bearing,
+                opticalScale,
               }
             : undefined,
         travelDurationS,
@@ -1471,7 +1503,8 @@ export function TripStageCanvas({
       fitClimbTargets,
       adaptiveFollow,
       effectiveFollowCenter,
-      effectiveFollowZoom,
+      mapFollowZoom,
+      opticalScale,
       cameraFrame.pitch,
       cameraFrame.bearing,
       travelDurationS,
@@ -1522,8 +1555,8 @@ export function TripStageCanvas({
     ) {
       return null;
     }
-    return manualCamera.camera;
-  }, [manualCamera, boundsKey, spec.camera_mode, evaluated.progressRatio]);
+    return { ...manualCamera.camera, opticalScale };
+  }, [manualCamera, boundsKey, spec.camera_mode, evaluated.progressRatio, opticalScale]);
 
   const activeFitCamera = useMemo<ProjectedCameraSnapshot | null>(() => {
     if (
@@ -1551,7 +1584,7 @@ export function TripStageCanvas({
     ) {
       return null;
     }
-    const zoom = effectiveFollowZoom ?? 11.5;
+    const zoom = mapFollowZoom ?? 11.5;
     if (!Number.isFinite(zoom)) {
       return null;
     }
@@ -1561,14 +1594,16 @@ export function TripStageCanvas({
       pitch: cameraFrame.pitch,
       bearing: cameraFrame.bearing,
       padding: followPadding,
+      opticalScale,
     };
   }, [
     spec.camera_mode,
     effectiveFollowCenter,
-    effectiveFollowZoom,
+    mapFollowZoom,
     cameraFrame.pitch,
     cameraFrame.bearing,
     followPadding,
+    opticalScale,
   ]);
 
   const projectionCamera = activeManualCamera ?? activeFollowCamera ?? activeFitCamera;
@@ -1594,6 +1629,7 @@ export function TripStageCanvas({
         viewportSize.width,
         viewportSize.height,
         projectionCamera.padding,
+        projectionCamera.opticalScale,
       );
       if (scr.visible) {
         result.push({ stop, x: scr.x, y: scr.y });
@@ -1629,6 +1665,7 @@ export function TripStageCanvas({
         viewportSize.width,
         viewportSize.height,
         projectionCamera.padding,
+        projectionCamera.opticalScale,
       );
       if (scr.visible) {
         result.push({ photo, x: scr.x, y: scr.y });
@@ -1664,6 +1701,7 @@ export function TripStageCanvas({
         viewportSize.width,
         viewportSize.height,
         projectionCamera.padding,
+        projectionCamera.opticalScale,
       );
       if (scr.visible) result.push({ climb, x: scr.x, y: scr.y });
     }
@@ -1749,6 +1787,7 @@ export function TripStageCanvas({
       viewportSize.width,
       viewportSize.height,
       projectionCamera.padding,
+      projectionCamera.opticalScale,
     );
     return scr.visible ? { x: scr.x, y: scr.y } : null;
   }, [
@@ -1786,8 +1825,10 @@ export function TripStageCanvas({
         bearing: cameraFrame.bearing,
         interactive: renderMode === "interactive",
         deferStyle: true,
+        pixelRatio: targetMapPixelRatio,
       }),
     );
+    appliedPixelRatioRef.current = targetMapPixelRatio;
     if (markedTrailsOverlayRef.current.pmtilesUrl) {
       ensureMarkedTrailsProtocol();
     }
@@ -1886,9 +1927,28 @@ export function TripStageCanvas({
       map.remove();
       mapRef.current = null;
       overlayRef.current = null;
+      appliedPixelRatioRef.current = null;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [webglAvailable, renderMode]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || appliedPixelRatioRef.current === targetMapPixelRatio) {
+      return;
+    }
+    if (typeof map.setPixelRatio !== "function") {
+      appliedPixelRatioRef.current = targetMapPixelRatio;
+      return;
+    }
+    try {
+      suppressMoveEventRef.current = true;
+      map.setPixelRatio(targetMapPixelRatio);
+      appliedPixelRatioRef.current = targetMapPixelRatio;
+    } finally {
+      suppressMoveEventRef.current = false;
+    }
+  }, [targetMapPixelRatio, webglAvailable, renderMode]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2132,7 +2192,7 @@ export function TripStageCanvas({
         fitCameraRef.current = null;
         fitFocusAppliedRef.current = false;
         setFitCamera((prev) => (prev !== null ? null : prev));
-        const followZoom = effectiveFollowZoom ?? 11.5;
+        const followZoom = mapFollowZoom ?? 11.5;
         if (hasValidMarker && Number.isFinite(followZoom)) {
           map.jumpTo({
             center: targetCenter,
@@ -2157,7 +2217,7 @@ export function TripStageCanvas({
     stages,
     fullCurtainData,
     effectiveFollowCenter,
-    effectiveFollowZoom,
+    mapFollowZoom,
     stageFocus.focusWeight,
     stageFocus.targetZoom,
     keyframeZoomOffset,
@@ -2399,6 +2459,12 @@ export function TripStageCanvas({
       data-visibility-mode={spec.visibility_mode}
       data-resolution={spec.resolution}
       data-follow-zoom={displayedFollowZoom !== null ? displayedFollowZoom.toFixed(3) : undefined}
+      data-map-zoom={
+        spec.camera_mode === "follow-marker" && mapFollowZoom !== null
+          ? mapFollowZoom.toFixed(3)
+          : undefined
+      }
+      data-optical-scale={opticalScale.toFixed(4)}
       data-hud-slot={layout.huds[0]?.slot ?? spec.statistics_panels[0]?.position}
       data-job-id={jobId}
       className={wrapperClass}
@@ -2412,10 +2478,22 @@ export function TripStageCanvas({
         } : undefined}
       >
       {webglAvailable ? (
-        <div
-          ref={mapContainerRef}
-          className={`absolute inset-0 h-full w-full ${pinModeActive ? "cursor-crosshair" : ""}`}
-        />
+        <div data-testid="map-optical-viewport" className="absolute inset-0 overflow-hidden">
+          <div
+            ref={mapContainerRef}
+            data-testid="map-canvas-stage"
+            className={`absolute inset-0 h-full w-full ${pinModeActive ? "cursor-crosshair" : ""}`}
+            style={
+              opticalScale !== 1
+                ? {
+                    transform: `scale(${opticalScale.toFixed(6)})`,
+                    transformOrigin: "50% 50%",
+                    willChange: renderMode === "interactive" ? "transform" : undefined,
+                  }
+                : undefined
+            }
+          />
+        </div>
       ) : (
         <SvgFallbackLayer
           stages={stages}

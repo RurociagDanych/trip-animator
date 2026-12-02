@@ -10,6 +10,7 @@ import {
   normalizeRenderSpecV2,
 } from "../lib/api/types";
 import {
+  CONTOUR_LABEL_LAYER_ID,
   MARKED_TRAILS_CYCLING_LAYER_ID,
   MARKED_TRAILS_HIKING_LAYER_ID,
   MARKED_TRAILS_MTB_LAYER_ID,
@@ -17,6 +18,7 @@ import {
   MARKED_TRAILS_SOURCE_ID,
   mapStyleKey,
   resolveMarkedTrailsOverlay,
+  resolveTerrainReliefOverlay,
   sanitizeMapStyle,
 } from "../lib/geo/map-config";
 import {
@@ -284,7 +286,7 @@ describe("Marked Trails layer order", () => {
     }
   });
 
-  it.each(PRESETS)("orders lines above basemap lines and fills, below basemap symbols, labels last for %s", (preset) => {
+  it.each(PRESETS)("orders lines above basemap lines and fills, and labels below post-feature basemap symbols for %s", (preset) => {
     for (const basemap of [basemapStyle(), darkLikeBasemap()]) {
       const style = sanitizeMapStyle(basemap, preset, { markedTrailTypes: ALL_TYPES, pmtilesUrl: PMTILES_URL });
       const isTrail = (l: { id: string }) => l.id.startsWith("trip-marked-trails");
@@ -294,12 +296,16 @@ describe("Marked Trails layer order", () => {
       const baseNonSymbol = style.layers.flatMap((l, i) =>
         !isTrail(l) && l.type !== "symbol" && !isBoundary(l) ? [i] : [],
       );
-      const baseSymbols = style.layers.flatMap((l, i) => (!isTrail(l) && l.type === "symbol" ? [i] : []));
+      const maxBaseNonSymbol = Math.max(...baseNonSymbol);
+      const postFeatureBaseSymbols = style.layers.flatMap((l, i) =>
+        !isTrail(l) && l.type === "symbol" && i > maxBaseNonSymbol ? [i] : [],
+      );
       expect(lineIdx.length).toBe(3);
-      expect(Math.min(...lineIdx)).toBeGreaterThan(Math.max(...baseNonSymbol));
-      const lastBasemapSymbol = Math.max(...baseSymbols);
-      expect(lineIdx.every((i) => i < lastBasemapSymbol)).toBe(true);
-      expect(labelIdx).toEqual([style.layers.length - 3, style.layers.length - 2, style.layers.length - 1]);
+      expect(labelIdx.length).toBe(3);
+      expect(Math.min(...lineIdx)).toBeGreaterThan(maxBaseNonSymbol);
+      expect(Math.min(...labelIdx)).toBeGreaterThan(Math.max(...lineIdx));
+      const firstPostFeatureBasemapSymbol = Math.min(...postFeatureBaseSymbols);
+      expect(Math.max(...labelIdx)).toBeLessThan(firstPostFeatureBasemapSymbol);
     }
   });
 
@@ -710,5 +716,212 @@ describe("pinned build resolution", () => {
     expect(isMarkedTrailsSourceError({ sourceId: MARKED_TRAILS_SOURCE_ID })).toBe(true);
     expect(isMarkedTrailsSourceError({ sourceId: "openmaptiles" })).toBe(false);
     expect(isMarkedTrailsSourceError({})).toBe(false);
+  });
+});
+
+function realisticOpenFreeMapStyle(shape: "liberty" | "bright" | "positron" | "dark"): StyleSpecification {
+  const labelLayers =
+    shape === "liberty"
+      ? [
+          {
+            id: "waterway_line_label",
+            type: "symbol" as const,
+            source: "openmaptiles",
+            "source-layer": "waterway",
+            layout: { "symbol-placement": "line", "text-field": ["get", "name"] },
+          },
+          {
+            id: "water_name_line_label",
+            type: "symbol" as const,
+            source: "openmaptiles",
+            "source-layer": "water_name",
+            layout: { "symbol-placement": "line", "text-field": ["get", "name"] },
+          },
+          {
+            id: "poi_r20",
+            type: "symbol" as const,
+            source: "openmaptiles",
+            "source-layer": "poi",
+            layout: { "text-field": ["get", "name"] },
+          },
+          {
+            id: "road_label",
+            type: "symbol" as const,
+            source: "openmaptiles",
+            "source-layer": "transportation_name",
+            layout: { "symbol-placement": "line", "text-field": ["get", "name"] },
+          },
+          {
+            id: "place_label",
+            type: "symbol" as const,
+            source: "openmaptiles",
+            "source-layer": "place",
+            layout: { "text-field": ["get", "name"] },
+          },
+        ]
+      : shape === "bright"
+        ? [
+            {
+              id: "waterway_line_label",
+              type: "symbol" as const,
+              source: "openmaptiles",
+              "source-layer": "waterway",
+              layout: { "symbol-placement": "line", "text-field": ["get", "name"] },
+            },
+            {
+              id: "highway-name-major",
+              type: "symbol" as const,
+              source: "openmaptiles",
+              "source-layer": "transportation_name",
+              layout: { "symbol-placement": "line", "text-field": ["get", "name"] },
+            },
+            {
+              id: "label_city",
+              type: "symbol" as const,
+              source: "openmaptiles",
+              "source-layer": "place",
+              layout: { "text-field": ["get", "name"] },
+            },
+          ]
+        : [
+            {
+              id: "waterway_line_label",
+              type: "symbol" as const,
+              source: "openmaptiles",
+              "source-layer": "waterway",
+              layout: { "symbol-placement": "line", "text-field": ["get", "name"] },
+            },
+            {
+              id: "highway-name-minor",
+              type: "symbol" as const,
+              source: "openmaptiles",
+              "source-layer": "transportation_name",
+              layout: { "symbol-placement": "line", "text-field": ["get", "name"] },
+            },
+            {
+              id: "place_town",
+              type: "symbol" as const,
+              source: "openmaptiles",
+              "source-layer": "place",
+              layout: { "text-field": ["get", "name"] },
+            },
+          ];
+
+  return {
+    version: 8,
+    sources: {
+      openmaptiles: { type: "vector", url: "https://tiles.openfreemap.org/planet" },
+    },
+    layers: [
+      { id: "background", type: "background", paint: { "background-color": "#f4f1ea" } },
+      { id: "water", type: "fill", source: "openmaptiles", "source-layer": "water" },
+      {
+        id: "road_major",
+        type: "line",
+        source: "openmaptiles",
+        "source-layer": "transportation",
+      },
+      {
+        id: "building",
+        type: "fill",
+        source: "openmaptiles",
+        "source-layer": "building",
+      },
+      ...labelLayers,
+    ],
+  } as unknown as StyleSpecification;
+}
+
+describe("marked trails label priority and idempotency", () => {
+  it("orders trail lines, contour labels, trail labels, and basemap labels across all 7 presets and OpenFreeMap shapes", () => {
+    const shapes = ["liberty", "bright", "positron", "dark"] as const;
+    const trailsOverlay = resolveMarkedTrailsOverlay(["hiking", "cycling", "mtb"], PMTILES_URL);
+
+    for (const preset of PRESETS) {
+      for (const shape of shapes) {
+        const terrainOverlay = resolveTerrainReliefOverlay(
+          preset,
+          true,
+          true,
+          "contour://terrarium/{z}/{x}/{y}",
+          "dem://terrarium/{z}/{x}/{y}",
+        );
+        const sanitized = sanitizeMapStyle(
+          realisticOpenFreeMapStyle(shape),
+          preset,
+          trailsOverlay,
+          terrainOverlay,
+        );
+        const ids = sanitized.layers.map((layer) => layer.id);
+
+        const buildingIdx = ids.indexOf("building");
+        const hikingLineIdx = ids.indexOf(MARKED_TRAILS_HIKING_LAYER_ID);
+        const cyclingLineIdx = ids.indexOf(MARKED_TRAILS_CYCLING_LAYER_ID);
+        const mtbLineIdx = ids.indexOf(MARKED_TRAILS_MTB_LAYER_ID);
+        const contourLabelIdx = ids.indexOf(CONTOUR_LABEL_LAYER_ID);
+        const trailLabelIndices = MARKED_TRAILS_LABEL_LAYER_IDS.map((id) => ids.indexOf(id));
+        const waterwayLabelIdx = ids.indexOf("waterway_line_label");
+        const roadLabelIdx = ids.findIndex(
+          (id) => id === "road_label" || id === "highway-name-major" || id === "highway-name-minor",
+        );
+        const placeLabelIdx = ids.findIndex(
+          (id) => id === "place_label" || id === "label_city" || id === "place_town",
+        );
+
+        expect(buildingIdx).toBeGreaterThanOrEqual(0);
+        expect(hikingLineIdx).toBeGreaterThan(buildingIdx);
+        expect(cyclingLineIdx).toBeGreaterThan(buildingIdx);
+        expect(mtbLineIdx).toBeGreaterThan(buildingIdx);
+        expect(contourLabelIdx).toBeGreaterThan(mtbLineIdx);
+
+        for (const trailLabelIdx of trailLabelIndices) {
+          expect(trailLabelIdx).toBeGreaterThan(contourLabelIdx);
+          expect(trailLabelIdx).toBeLessThan(waterwayLabelIdx);
+          expect(trailLabelIdx).toBeLessThan(roadLabelIdx);
+          expect(trailLabelIdx).toBeLessThan(placeLabelIdx);
+        }
+      }
+    }
+  });
+
+  it("sets stable marked trail label layout without overlap/ignore-placement overrides", () => {
+    const trailsOverlay = resolveMarkedTrailsOverlay(["hiking", "cycling", "mtb"], PMTILES_URL);
+    const sanitized = sanitizeMapStyle(realisticOpenFreeMapStyle("liberty"), "liberty", trailsOverlay);
+
+    for (const labelId of MARKED_TRAILS_LABEL_LAYER_IDS) {
+      const layer = sanitized.layers.find((l) => l.id === labelId) as
+        | { layout?: Record<string, unknown> }
+        | undefined;
+      expect(layer?.layout).toBeDefined();
+      expect(layer?.layout?.["symbol-spacing"]).toBe(350);
+      expect(layer?.layout?.["text-max-angle"]).toBe(65);
+      expect(layer?.layout?.["text-padding"]).toBe(1);
+      expect(layer?.layout?.["symbol-avoid-edges"]).toBe(false);
+      expect(layer?.layout?.["text-allow-overlap"]).toBeUndefined();
+      expect(layer?.layout?.["text-ignore-placement"]).toBeUndefined();
+    }
+  });
+
+  it("is idempotent when sanitizeMapStyle is applied twice with marked trails and contours", () => {
+    const trailsOverlay = resolveMarkedTrailsOverlay(["hiking", "cycling", "mtb"], PMTILES_URL);
+    const terrainOverlay = resolveTerrainReliefOverlay(
+      "topo-relief",
+      true,
+      true,
+      "contour://terrarium/{z}/{x}/{y}",
+      "dem://terrarium/{z}/{x}/{y}",
+    );
+    const first = sanitizeMapStyle(
+      realisticOpenFreeMapStyle("liberty"),
+      "topo-relief",
+      trailsOverlay,
+      terrainOverlay,
+    );
+    const second = sanitizeMapStyle(first, "topo-relief", trailsOverlay, terrainOverlay);
+
+    const firstIds = first.layers.map((l) => l.id);
+    const secondIds = second.layers.map((l) => l.id);
+    expect(secondIds).toEqual(firstIds);
+    expect(new Set(secondIds).size).toBe(secondIds.length);
   });
 });

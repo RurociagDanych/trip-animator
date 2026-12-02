@@ -19,7 +19,13 @@ import type {
   TransitionIcon,
 } from "../api/types";
 import { normalizeSummitName } from "./climb-names";
-import { circularMeanBearingDeg, computeBearingDeg } from "./camera";
+import {
+  circularMeanBearingDeg,
+  computeBearingDeg,
+  computeStageProgressSpans,
+  smoothstep01,
+  type StageProgressSpan,
+} from "./camera";
 import { hexToRgbTuple } from "./format";
 import { type EvaluatedWeather, evaluateActivityWeather } from "./weather";
 
@@ -28,14 +34,14 @@ export interface TimelinePoint {
   lon: number;
   lonUnwrapped: number;
   elevM: number | null;
-  cumDistM: number; // local stage cumulative distance
-  globalDistM: number; // cumulative across all stages
+  cumDistM: number;
+  globalDistM: number;
   speedMps: number;
   gradePct: number | null;
   hrBpm?: number | null;
   watts?: number | null;
-  elapsedS: number; // local stage elapsed seconds
-  globalElapsedS: number; // cumulative recorded seconds across stages
+  elapsedS: number;
+  globalElapsedS: number;
   tsUtcMs: number | null;
   segmentIdx: number;
 }
@@ -53,7 +59,6 @@ export interface TimelineStage {
   movingSeconds: number;
   elapsedSeconds: number;
   hasTimestamps: boolean;
-  /** True when point timestamps are recorded clock times, not a constant-speed estimate. */
   realTimestamps?: boolean;
   points: TimelinePoint[];
   colorSegments?: ManifestColorSegment[];
@@ -352,8 +357,6 @@ function indexRealTimestamps(points: readonly TelemetryTimelinePoint[]): RealTim
   return distM.length >= 2 ? { distM, tsMs } : null;
 }
 
-// Lower-bound search so repeated distances (a stop) resolve to the first timestamp
-// at that distance and the division below never sees a zero-length span.
 function interpolateRealTimestampMs(index: RealTimestampIndex, distM: number): number {
   const { distM: dists, tsMs } = index;
   const last = dists.length - 1;
@@ -374,11 +377,6 @@ function interpolateRealTimestampMs(index: RealTimestampIndex, distM: number): n
   return t0 + ((distM - d0) / (d1 - d0)) * (t1 - t0);
 }
 
-/**
- * Builds timeline stages from geometry and chart data. When `timeline` carries real
- * `ts_ms` samples for a stage, point timestamps are interpolated from them; otherwise
- * they fall back to the constant-speed estimate over the stage duration.
- */
 export function buildTimelineFromProject(
   stages: readonly (StageOut | PublicStageOut)[],
   geometry: TelemetryGeometryOut | readonly TelemetryGeometryFeature[] | undefined,
@@ -472,8 +470,6 @@ export function buildTimelineFromProject(
         watts: sampled.watts,
         elapsedS,
         globalElapsedS: globalElapsedOffset + elapsedS,
-        // Photo matching needs the recorded clock: a constant-speed estimate misplaces
-        // points after breaks by kilometres, so real timestamps take precedence.
         tsUtcMs: realTimestamps
           ? interpolateRealTimestampMs(realTimestamps, cumDistM)
           : startMs !== null && Number.isFinite(startMs)
@@ -577,7 +573,7 @@ export function frameIndexToProgress(
 interface FlatSample {
   stageIndex: number;
   point: TimelinePoint;
-  metricValue: number; // either globalDistM or globalElapsedS
+  metricValue: number;
 }
 
 interface IndexedTimelineSamples {
@@ -587,6 +583,12 @@ interface IndexedTimelineSamples {
   maxMetric: number;
   maxGlobalDist: number;
   maxGlobalElapsed: number;
+}
+
+interface StageBaseZoomProfile {
+  spans: StageProgressSpan[];
+  stageBaseZooms: number[];
+  boundaries: { bk: number; deltaK: number }[];
 }
 
 interface CachedTimelineEntry {
@@ -603,6 +605,7 @@ interface CachedTimelineEntry {
     distance?: IndexedTimelineSamples;
     "recorded-time"?: IndexedTimelineSamples;
   };
+  stageBaseZoomCache: Map<string, StageBaseZoomProfile>;
 }
 
 const TIMELINE_CACHE = new WeakMap<readonly TimelineStage[], CachedTimelineEntry>();
@@ -636,6 +639,7 @@ function getTimelineCache(stages: readonly TimelineStage[]): CachedTimelineEntry
     nonEmptyStages,
     transferArcs: detectTransferArcs(nonEmptyStages),
     byMode: {},
+    stageBaseZoomCache: new Map<string, StageBaseZoomProfile>(),
   };
   TIMELINE_CACHE.set(stages, entry);
   return entry;
@@ -945,7 +949,6 @@ function sliceStageColorByPaths(
     }
 
     if (!rgbEqual(item.rgb, curColor)) {
-      // Overlap boundary vertex so adjacent colored ribbons connect seamlessly
       curPath.push(item.coord);
       if (curPath.length >= 2) {
         out.push({
@@ -995,9 +998,6 @@ function buildArcWaypoints(
   return pts;
 }
 
-/**
- * Detects >2km geographic gaps between consecutive non-empty stages.
- */
 export function detectTransferArcs(stages: readonly TimelineStage[]): TransferArcSegment[] {
   const nonEmpty = stages.filter((s) => s.points.length > 0);
   const arcs: TransferArcSegment[] = [];
@@ -1026,9 +1026,6 @@ export function detectTransferArcs(stages: readonly TimelineStage[]): TransferAr
   return arcs;
 }
 
-/**
- * Centered rolling average smoother for TelemetryChartPoint series (`windowSize` 1..31).
- */
 export function smoothTelemetryChartPoints(
   points: readonly TelemetryChartPoint[],
   windowSize: number,
@@ -1068,9 +1065,6 @@ export function smoothTelemetryChartPoints(
   }));
 }
 
-/**
- * Maps stage-local climb highlights onto global timeline [0, 1] progress.
- */
 export function mapClimbsToTimelineProgress(
   climbs: readonly (ClimbHighlightOut | ManifestClimb)[],
   stages: readonly TimelineStage[],
@@ -1397,7 +1391,6 @@ export function evaluateTimeline(
   const activeStageIndex = sampleA.stageIndex;
   const activeStage = nonEmptyStages[activeStageIndex] ?? null;
 
-  // Smoothed lookback point for deterministic camera bearing hints
   let prevIdx = Math.max(0, lo - 1);
   for (let back = 1; back <= 6 && lo - back >= 0; back++) {
     const candidate = allSamples[lo - back]!;
@@ -1535,9 +1528,6 @@ export function evaluateTimeline(
   };
 }
 
-/**
- * Unified telemetry readout sampler shared by TelemetryChart hover/playhead and StatisticsHud.
- */
 export function sampleTelemetryReadoutAtProgress(
   stages: readonly TimelineStage[],
   spec: RenderSpecV2,
@@ -1576,10 +1566,16 @@ export function computeFollowZoom(bounds: [number, number, number, number]): num
   const lonSpan = Math.abs(bounds[2] - bounds[0]);
   const latSpan = Math.abs(bounds[3] - bounds[1]);
   const maxSpan = Math.max(lonSpan, latSpan, 0.005);
-  // Dynamic follow-marker zoom: closer than fit-track so the camera tracks the athlete
   const fitApproxZoom = Math.log2(360 / maxSpan) - 1;
   return Math.min(15.2, Math.max(11.5, fitApproxZoom + 2.3));
 }
+
+export const MAX_OPTICAL_SCALE = 1.5;
+export const MAX_OPTICAL_ZOOM_DELTA = Math.log2(MAX_OPTICAL_SCALE);
+export const STAGE_BASE_ZOOM_MERGE_THRESHOLD = 0.45;
+const STAGE_BASE_ZOOM_TRANSITION_MARGIN = 0.02;
+const STAGE_BASE_ZOOM_SAMPLES = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] as const;
+const MAX_STAGE_BASE_ZOOM_CACHE_ENTRIES = 16;
 
 export interface AdaptiveFollowCameraOptions {
   viewportWidth?: number;
@@ -1593,6 +1589,8 @@ export interface AdaptiveFollowCameraOptions {
 export interface AdaptiveFollowCameraResult {
   center: [number, number];
   zoom: number;
+  baseZoom: number;
+  opticalScale: number;
   velocityMps: number;
   courseBearingDeg: number | null;
 }
@@ -1604,9 +1602,6 @@ function sampleIndexedAtProgress(
   return locateIndexedSample(indexed, progressRatio).activePoint;
 }
 
-/**
- * Samples the interpolated timeline point at any progress in [0, 1].
- */
 export function sampleTimelinePointAtProgress(
   stages: readonly TimelineStage[],
   spec: RenderSpecV2,
@@ -1619,16 +1614,6 @@ export function sampleTimelinePointAtProgress(
   return sampleIndexedAtProgress(indexed, progressRatio);
 }
 
-function smoothstep01(t: number): number {
-  const x = clamp01(t);
-  return x * x * (3 - 2 * x);
-}
-
-/**
- * Computes velocity-aware dynamic zoom, raised-cosine zoom damping,
- * asymmetric lookahead center smoothing, and circular course bearing
- * so multi-week / 21-day trips pan smoothly without tile blur.
- */
 export function computeAdaptiveFollowCamera(
   stages: readonly TimelineStage[],
   spec: RenderSpecV2,
@@ -1638,9 +1623,12 @@ export function computeAdaptiveFollowCamera(
   const { cache, indexed } = getIndexedTimelineSamples(stages, spec);
   const bounds = options?.bounds ?? cache.bounds;
   if (!indexed) {
+    const fallbackZoom = computeFollowZoom(bounds);
     return {
       center: [(bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2],
-      zoom: computeFollowZoom(bounds),
+      zoom: fallbackZoom,
+      baseZoom: fallbackZoom,
+      opticalScale: 1,
       velocityMps: 0,
       courseBearingDeg: null,
     };
@@ -1657,7 +1645,6 @@ export function computeAdaptiveFollowCamera(
   const outroHold = Math.min(spec.outro_hold_seconds * holdScale, actualDurationS * 0.35);
   const activeActualDurationS = Math.max(0.5, actualDurationS - introHold - outroHold);
 
-  // Exclude photo pause time from velocity estimation so pausing never causes a zoom-in spike.
   const travelFraction =
     options?.travelDurationS !== undefined && activeActualDurationS > 0
       ? Math.min(1, Math.max(0.2, options.travelDurationS / activeActualDurationS))
@@ -1673,14 +1660,19 @@ export function computeAdaptiveFollowCamera(
     (isPreview ? baseFullActive : activeActualDurationS) * travelFraction,
   );
 
-  const estimateVelocityAt = (q: number): { vEff: number; pt: TimelinePoint } => {
+  const estimateVelocityInSpan = (
+    q: number,
+    spanStart: number,
+    spanEnd: number,
+  ): { vEff: number; pt: TimelinePoint } => {
     const dp = Math.min(0.06, 1.5 / effectiveZoomDurationS);
-    const q0 = clamp01(q - dp);
-    const q1 = clamp01(q + dp);
+    const qClamped = Math.max(spanStart, Math.min(spanEnd, q));
+    const q0 = Math.max(spanStart, Math.min(spanEnd, qClamped - dp));
+    const q1 = Math.max(spanStart, Math.min(spanEnd, qClamped + dp));
     const dt = Math.max(0.05, (q1 - q0) * effectiveZoomDurationS);
     const p0 = sampleIndexedAtProgress(indexed, q0);
     const p1 = sampleIndexedAtProgress(indexed, q1);
-    const pt = sampleIndexedAtProgress(indexed, q);
+    const pt = sampleIndexedAtProgress(indexed, qClamped);
 
     const chordDist = haversineMeters(p0.lonUnwrapped, p0.lat, p1.lonUnwrapped, p1.lat);
     const pathDist = Math.abs(p1.globalDistM - p0.globalDistM);
@@ -1689,6 +1681,9 @@ export function computeAdaptiveFollowCamera(
     const vEff = Math.max(vChord, 0.5 * vPath, 1.0);
     return { vEff, pt };
   };
+
+  const estimateVelocityAt = (q: number): { vEff: number; pt: TimelinePoint } =>
+    estimateVelocityInSpan(q, 0, 1);
 
   const { vEff: currentVelocity } = estimateVelocityAt(progress);
 
@@ -1720,6 +1715,8 @@ export function computeAdaptiveFollowCamera(
     return {
       center: [exactPt.lonUnwrapped, exactPt.lat],
       zoom: fixedZoom,
+      baseZoom: fixedZoom,
+      opticalScale: 1,
       velocityMps: currentVelocity,
       courseBearingDeg,
     };
@@ -1740,16 +1737,19 @@ export function computeAdaptiveFollowCamera(
   const minZoom = Math.max(4.5, fitZoom + 0.4);
   const maxZoom = 15.8;
 
-  const rawZoomAt = (q: number): number => {
-    const { vEff, pt } = estimateVelocityAt(q);
+  const zoomFromVelocity = (vEff: number, lat: number): number => {
     const reqMetersPerPx = vEff / targetScreenPxPerSec;
-    const cosLat = Math.max(0.15, Math.cos((pt.lat * Math.PI) / 180));
+    const cosLat = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
     const metersPerWorldPx = (40_075_016.686 * cosLat) / (512 * reqMetersPerPx);
     const zRaw = Math.log2(Math.max(1e-6, metersPerWorldPx)) + zoomOffset;
     return Math.min(maxZoom, Math.max(minZoom, zRaw));
   };
 
-  // 15-tap raised-cosine damping (+/- 1.8s) to prevent sudden zoom snaps between fast & slow days
+  const rawZoomAt = (q: number): number => {
+    const { vEff, pt } = estimateVelocityAt(q);
+    return zoomFromVelocity(vEff, pt.lat);
+  };
+
   const zoomHalfWinP = Math.min(0.12, 1.8 / effectiveZoomDurationS);
   let zoomSum = 0;
   let zoomWeightSum = 0;
@@ -1762,7 +1762,118 @@ export function computeAdaptiveFollowCamera(
   }
   const dampedZoom = zoomWeightSum > 0 ? zoomSum / zoomWeightSum : rawZoomAt(progress);
 
-  // Asymmetric 11-tap lookahead center smoothing ([-0.6s, +1.0s]), tapered to 0 at trip endpoints
+  const modeKey: "distance" | "recorded-time" =
+    spec.timeline_mode === "recorded-time" ? "recorded-time" : "distance";
+  const profileKey = `${modeKey}|${effectiveZoomDurationS.toFixed(4)}|${targetScreenPxPerSec.toFixed(4)}|${zoomOffset.toFixed(4)}|${minZoom.toFixed(4)}|${bounds.map((v) => v.toFixed(6)).join(",")}`;
+  let profile = cache.stageBaseZoomCache.get(profileKey);
+  if (!profile) {
+    const spans = computeStageProgressSpans(cache.nonEmptyStages, spec);
+    const stageDampedZoomAt = (q: number, spanStart: number, spanEnd: number): number => {
+      let sum = 0;
+      let weightSum = 0;
+      for (let k = -7; k <= 7; k++) {
+        const u = k / 7;
+        const w = 0.54 + 0.46 * Math.cos(Math.PI * u);
+        const sampleQ = Math.max(spanStart, Math.min(spanEnd, q + u * zoomHalfWinP));
+        const { vEff, pt } = estimateVelocityInSpan(sampleQ, spanStart, spanEnd);
+        sum += zoomFromVelocity(vEff, pt.lat) * w;
+        weightSum += w;
+      }
+      if (weightSum > 0) {
+        return sum / weightSum;
+      }
+      const { vEff, pt } = estimateVelocityInSpan(q, spanStart, spanEnd);
+      return zoomFromVelocity(vEff, pt.lat);
+    };
+
+    const stageRawBases = spans.map((span) => {
+      const spanLen = span.endProgress - span.startProgress;
+      if (spanLen <= 1e-9) {
+        return rawZoomAt(span.startProgress);
+      }
+      let minStageZoom = Infinity;
+      for (const s of STAGE_BASE_ZOOM_SAMPLES) {
+        const q = span.startProgress + s * spanLen;
+        const z = stageDampedZoomAt(q, span.startProgress, span.endProgress);
+        if (z < minStageZoom) {
+          minStageZoom = z;
+        }
+      }
+      return Number.isFinite(minStageZoom) ? minStageZoom : rawZoomAt(span.startProgress);
+    });
+
+    const stageBaseZooms = new Array<number>(stageRawBases.length);
+    let runStart = 0;
+    while (runStart < stageRawBases.length) {
+      let runMin = stageRawBases[runStart]!;
+      let runMax = runMin;
+      let runEnd = runStart;
+      while (runEnd + 1 < stageRawBases.length) {
+        const nextVal = stageRawBases[runEnd + 1]!;
+        const candMin = Math.min(runMin, nextVal);
+        const candMax = Math.max(runMax, nextVal);
+        if (candMax - candMin <= STAGE_BASE_ZOOM_MERGE_THRESHOLD) {
+          runMin = candMin;
+          runMax = candMax;
+          runEnd += 1;
+        } else {
+          break;
+        }
+      }
+      for (let k = runStart; k <= runEnd; k++) {
+        stageBaseZooms[k] = runMin;
+      }
+      runStart = runEnd + 1;
+    }
+
+    const boundaries: { bk: number; deltaK: number }[] = [];
+    for (let k = 1; k < spans.length; k++) {
+      const bk = spans[k]!.startProgress;
+      const lenPrev = Math.max(0, spans[k - 1]!.endProgress - spans[k - 1]!.startProgress);
+      const lenCurr = Math.max(0, spans[k]!.endProgress - spans[k]!.startProgress);
+      const deltaK =
+        Math.abs(stageBaseZooms[k]! - stageBaseZooms[k - 1]!) > 1e-6
+          ? Math.min(STAGE_BASE_ZOOM_TRANSITION_MARGIN, 0.35 * lenPrev, 0.35 * lenCurr)
+          : 0;
+      boundaries.push({ bk, deltaK });
+    }
+
+    profile = { spans, stageBaseZooms, boundaries };
+    if (cache.stageBaseZoomCache.size >= MAX_STAGE_BASE_ZOOM_CACHE_ENTRIES) {
+      const oldestKey = cache.stageBaseZoomCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        cache.stageBaseZoomCache.delete(oldestKey);
+      }
+    }
+    cache.stageBaseZoomCache.set(profileKey, profile);
+  }
+
+  const n = profile.stageBaseZooms.length;
+  let baseZoom = profile.stageBaseZooms[0] ?? dampedZoom;
+  if (n > 1) {
+    const H = new Float64Array(n + 1);
+    H[0] = 1;
+    H[n] = 0;
+    for (let k = 1; k < n; k++) {
+      const { bk, deltaK } = profile.boundaries[k - 1]!;
+      H[k] =
+        deltaK > 1e-9
+          ? smoothstep01((progress - (bk - deltaK)) / (2 * deltaK))
+          : progress >= bk
+            ? 1
+            : 0;
+    }
+    let sum = 0;
+    for (let i = 0; i < n; i++) {
+      sum += Math.max(0, H[i]! - H[i + 1]!) * profile.stageBaseZooms[i]!;
+    }
+    baseZoom = sum;
+  }
+
+  const opticalDeltaZ = Math.min(MAX_OPTICAL_ZOOM_DELTA, Math.max(0, dampedZoom - baseZoom));
+  const opticalScale = Math.pow(2, opticalDeltaZ);
+  const effectiveZoom = baseZoom + opticalDeltaZ;
+
   const dtBeforeP = Math.min(0.08, 0.6 / effectiveZoomDurationS);
   const dtAfterP = Math.min(0.12, 1.0 / effectiveZoomDurationS);
   const edgeDist = Math.min(progress, 1 - progress);
@@ -1790,7 +1901,9 @@ export function computeAdaptiveFollowCamera(
 
   return {
     center,
-    zoom: dampedZoom,
+    zoom: effectiveZoom,
+    baseZoom,
+    opticalScale,
     velocityMps: currentVelocity,
     courseBearingDeg,
   };

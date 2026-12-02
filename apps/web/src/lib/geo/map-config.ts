@@ -442,9 +442,13 @@ function markedTrailLabelLayer(type: MarkedTrailType, styleId?: MapStylePreset) 
     filter: ["==", ["get", "type"], type],
     layout: {
       "symbol-placement": "line",
+      "symbol-spacing": 350,
       "text-field": ["coalesce", ["get", "ref"], ["get", "name"]],
       "text-font": MARKED_TRAILS_LABEL_FONT,
       "text-size": 11,
+      "text-max-angle": 65,
+      "text-padding": 1,
+      "symbol-avoid-edges": false,
     },
     paint: {
       "text-color": onDark ? "#f3f4f6" : "#1f2937",
@@ -452,6 +456,23 @@ function markedTrailLabelLayer(type: MarkedTrailType, styleId?: MapStylePreset) 
       "text-halo-width": 1.5,
     },
   };
+}
+
+function findMarkedTrailLabelInsertIndex(
+  layers: StyleSpecification["layers"],
+  startIndex: number,
+): number {
+  for (let i = startIndex; i < layers.length; i++) {
+    const layer = layers[i]!;
+    if (
+      layer.type === "symbol" &&
+      layer.id !== CONTOUR_LABEL_LAYER_ID &&
+      !layer.id.startsWith("trip-marked-trails")
+    ) {
+      return i;
+    }
+  }
+  return layers.length;
 }
 
 function injectMarkedTrailLayers(
@@ -463,12 +484,25 @@ function injectMarkedTrailLayers(
   if (!overlay.pmtilesUrl || enabled.length === 0) {
     return style;
   }
-  const lineLayers = enabled.map(markedTrailLineLayer);
-  const labelLayers = enabled.map((type) => markedTrailLabelLayer(type, styleId));
+  const existingIds = new Set(style.layers.map((layer) => layer.id));
+  const lineLayers = enabled
+    .map(markedTrailLineLayer)
+    .filter((layer) => !existingIds.has(layer.id));
+  const labelLayers = enabled
+    .map((type) => markedTrailLabelLayer(type, styleId))
+    .filter((layer) => !existingIds.has(layer.id));
   const layers = [...style.layers];
-  const insertIndex = findPostFeatureSymbolInsertIndex(layers);
-  layers.splice(insertIndex, 0, ...(lineLayers as unknown as StyleSpecification["layers"]));
-  layers.push(...(labelLayers as unknown as StyleSpecification["layers"]));
+  const lineInsertIndex = findPostFeatureSymbolInsertIndex(layers);
+  if (lineLayers.length > 0) {
+    layers.splice(lineInsertIndex, 0, ...(lineLayers as unknown as StyleSpecification["layers"]));
+  }
+  const labelInsertIndex = findMarkedTrailLabelInsertIndex(
+    layers,
+    lineInsertIndex + lineLayers.length,
+  );
+  if (labelLayers.length > 0) {
+    layers.splice(labelInsertIndex, 0, ...(labelLayers as unknown as StyleSpecification["layers"]));
+  }
   return {
     ...style,
     sources: {
@@ -737,6 +771,41 @@ function applyBasemapSanitizers(
   return baseStyle;
 }
 
+export interface MapPixelRatioOptions {
+  viewportWidth: number;
+  viewportHeight: number;
+  renderMode: "interactive" | "deterministic";
+  opticalZoomEnabled: boolean;
+  devicePixelRatio?: number;
+}
+
+export function computeMapPixelRatio(options: MapPixelRatioOptions): number {
+  const w = Math.max(1, Number.isFinite(options.viewportWidth) ? options.viewportWidth : 1);
+  const h = Math.max(1, Number.isFinite(options.viewportHeight) ? options.viewportHeight : 1);
+  const dpr =
+    typeof options.devicePixelRatio === "number" &&
+    Number.isFinite(options.devicePixelRatio) &&
+    options.devicePixelRatio > 0
+      ? options.devicePixelRatio
+      : typeof window !== "undefined" &&
+          Number.isFinite(window.devicePixelRatio) &&
+          window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+  const oversampleFactor = options.opticalZoomEnabled ? 1.5 : 1;
+  const desired =
+    options.renderMode === "deterministic"
+      ? oversampleFactor
+      : Math.min(2.5, Math.max(1, dpr) * oversampleFactor);
+  const maxDim = options.renderMode === "deterministic" ? 3840 : 3072;
+  const maxPixels = options.renderMode === "deterministic" ? 8_294_400 : 6_291_456;
+  const dimCap = Math.min(maxDim / w, maxDim / h);
+  const pixelCap = Math.sqrt(maxPixels / (w * h));
+  const bounded = Math.min(desired, dimCap, pixelCap);
+  const floorRatio = options.renderMode === "deterministic" ? 1 : Math.min(1, dpr);
+  return Math.max(floorRatio, Math.round(bounded * 100) / 100);
+}
+
 export function buildMapLibreInitOptions(
   container: HTMLElement,
   styleId: MapStylePreset,
@@ -745,6 +814,7 @@ export function buildMapLibreInitOptions(
     bearing?: number;
     interactive?: boolean;
     deferStyle?: boolean;
+    pixelRatio?: number;
   },
 ): MapOptions {
   const interactive = options?.interactive ?? true;
@@ -758,6 +828,11 @@ export function buildMapLibreInitOptions(
     interactive,
     attributionControl: false,
     fadeDuration: interactive ? 200 : 0,
+    ...(typeof options?.pixelRatio === "number" &&
+    Number.isFinite(options.pixelRatio) &&
+    options.pixelRatio > 0
+      ? { pixelRatio: options.pixelRatio }
+      : {}),
     canvasContextAttributes: {
       preserveDrawingBuffer: true,
       antialias: true,

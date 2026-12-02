@@ -4,6 +4,7 @@ import {
   CONTOUR_LABEL_LAYER_ID,
   MARKED_TRAILS_LABEL_LAYER_IDS,
   buildMapLibreInitOptions,
+  computeMapPixelRatio,
   sanitizeMapStyle,
 } from "../lib/geo/map-config";
 
@@ -22,6 +23,90 @@ describe("buildMapLibreInitOptions", () => {
     const defaultOptions = buildMapLibreInitOptions(container, "liberty");
     expect(defaultOptions.interactive).toBe(true);
     expect(defaultOptions.fadeDuration).toBe(200);
+  });
+
+  it("forwards positive finite pixelRatio and omits it when undefined or invalid", () => {
+    const container = document.createElement("div");
+
+    const withRatio = buildMapLibreInitOptions(container, "liberty", { pixelRatio: 1.5 });
+    expect(withRatio.pixelRatio).toBe(1.5);
+
+    const withoutRatio = buildMapLibreInitOptions(container, "liberty");
+    expect("pixelRatio" in withoutRatio).toBe(false);
+
+    const zeroRatio = buildMapLibreInitOptions(container, "liberty", { pixelRatio: 0 });
+    expect("pixelRatio" in zeroRatio).toBe(false);
+
+    const negativeRatio = buildMapLibreInitOptions(container, "liberty", { pixelRatio: -2 });
+    expect("pixelRatio" in negativeRatio).toBe(false);
+
+    const nanRatio = buildMapLibreInitOptions(container, "liberty", { pixelRatio: Number.NaN });
+    expect("pixelRatio" in nanRatio).toBe(false);
+  });
+});
+
+describe("computeMapPixelRatio", () => {
+  it("computes bounded pixel ratios across deterministic and interactive viewports", () => {
+    expect(
+      computeMapPixelRatio({
+        viewportWidth: 1920,
+        viewportHeight: 1080,
+        renderMode: "deterministic",
+        opticalZoomEnabled: true,
+        devicePixelRatio: 2,
+      }),
+    ).toBe(1.5);
+
+    expect(
+      computeMapPixelRatio({
+        viewportWidth: 1920,
+        viewportHeight: 1080,
+        renderMode: "deterministic",
+        opticalZoomEnabled: false,
+        devicePixelRatio: 2,
+      }),
+    ).toBe(1);
+
+    expect(
+      computeMapPixelRatio({
+        viewportWidth: 3840,
+        viewportHeight: 2160,
+        renderMode: "deterministic",
+        opticalZoomEnabled: true,
+        devicePixelRatio: 2,
+      }),
+    ).toBe(1);
+
+    expect(
+      computeMapPixelRatio({
+        viewportWidth: 960,
+        viewportHeight: 540,
+        renderMode: "interactive",
+        opticalZoomEnabled: true,
+        devicePixelRatio: 1,
+      }),
+    ).toBe(1.5);
+
+    expect(
+      computeMapPixelRatio({
+        viewportWidth: 960,
+        viewportHeight: 540,
+        renderMode: "interactive",
+        opticalZoomEnabled: true,
+        devicePixelRatio: 2,
+      }),
+    ).toBe(2.5);
+
+    const interactiveLarge = computeMapPixelRatio({
+      viewportWidth: 1600,
+      viewportHeight: 900,
+      renderMode: "interactive",
+      opticalZoomEnabled: true,
+      devicePixelRatio: 2,
+    });
+    expect(interactiveLarge).toBeLessThanOrEqual(1.92);
+    expect(1600 * interactiveLarge).toBeLessThanOrEqual(3072);
+    expect(1600 * 900 * interactiveLarge * interactiveLarge).toBeLessThanOrEqual(6_291_456);
   });
 });
 

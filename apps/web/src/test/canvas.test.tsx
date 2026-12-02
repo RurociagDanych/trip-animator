@@ -31,6 +31,8 @@ const mockState = vi.hoisted(() => ({
   jumpToCalls: [] as JumpToCall[],
   cameraForBoundsCalls: [] as { padding?: { top: number; bottom: number; left: number; right: number } }[],
   solveInputs: [] as unknown[],
+  setPixelRatioCalls: [] as number[],
+  mapInitOptions: [] as Record<string, unknown>[],
   cameraForBoundsZoom: 10.5,
   cameraForBoundsCenter: [0.55, 0.25] as [number, number],
   zoom: 10.5,
@@ -89,7 +91,10 @@ vi.mock("maplibre-gl", () => {
   class MockMap {
     private listeners = new Map<string, Set<(...args: unknown[]) => void>>();
 
-    constructor() {
+    constructor(options?: Record<string, unknown>) {
+      if (options) {
+        mockState.mapInitOptions.push(options);
+      }
       mockState.emit = (event: string) => {
         for (const cb of [...(this.listeners.get(event) ?? [])]) {
           cb();
@@ -233,6 +238,10 @@ vi.mock("maplibre-gl", () => {
       this.on(event, wrapped);
     }
     resize() {}
+    setPixelRatio(ratio: number) {
+      mockState.setPixelRatioCalls.push(ratio);
+      mockState.emit?.("move");
+    }
     remove() {
       this.listeners.clear();
     }
@@ -374,6 +383,8 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     mockState.jumpToCalls = [];
     mockState.cameraForBoundsCalls = [];
     mockState.solveInputs = [];
+    mockState.setPixelRatioCalls = [];
+    mockState.mapInitOptions = [];
     mockState.cameraForBoundsZoom = 10.5;
     mockState.cameraForBoundsCenter = [0.55, 0.25];
     mockState.zoom = 10.5;
@@ -2153,5 +2164,644 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
         });
       }
     }
+  });
+
+  describe("optical camera zoom, overlay isolation, and pixelRatio guard", () => {
+    function makeVariableSpeedStage(): TimelineStage {
+      const startLat = 46.0;
+      const startLon = 8.0;
+      const metersPerDegLon = 111_320 * Math.cos((startLat * Math.PI) / 180);
+      const points: TimelinePoint[] = [];
+      let lon = startLon;
+      let dist = 0;
+      let elapsed = 0;
+      points.push({
+        lat: startLat,
+        lon,
+        lonUnwrapped: lon,
+        elevM: 800,
+        cumDistM: 0,
+        globalDistM: 0,
+        speedMps: 1.5,
+        gradePct: 4,
+        elapsedS: 0,
+        globalElapsedS: 0,
+        tsUtcMs: 1_750_000_000_000,
+        segmentIdx: 0,
+      });
+      for (let i = 0; i < 40; i++) {
+        const stepDist = 1500 / 40;
+        const stepDur = 1000 / 40;
+        lon += stepDist / metersPerDegLon;
+        dist += stepDist;
+        elapsed += stepDur;
+        points.push({
+          lat: startLat,
+          lon,
+          lonUnwrapped: lon,
+          elevM: 800 + i * 5,
+          cumDistM: dist,
+          globalDistM: dist,
+          speedMps: stepDist / stepDur,
+          gradePct: 6,
+          elapsedS: elapsed,
+          globalElapsedS: elapsed,
+          tsUtcMs: 1_750_000_000_000 + elapsed * 1000,
+          segmentIdx: 0,
+        });
+      }
+      for (let i = 0; i < 40; i++) {
+        const stepDist = 30_000 / 40;
+        const stepDur = 1000 / 40;
+        lon += stepDist / metersPerDegLon;
+        dist += stepDist;
+        elapsed += stepDur;
+        points.push({
+          lat: startLat,
+          lon,
+          lonUnwrapped: lon,
+          elevM: 1000 - i * 4,
+          cumDistM: dist,
+          globalDistM: dist,
+          speedMps: stepDist / stepDur,
+          gradePct: -3,
+          elapsedS: elapsed,
+          globalElapsedS: elapsed,
+          tsUtcMs: 1_750_000_000_000 + elapsed * 1000,
+          segmentIdx: 0,
+        });
+      }
+      return {
+        id: "stage-var-speed",
+        name: "Variable Speed Stage",
+        dayIndex: 1,
+        stageOrder: 0,
+        activityType: "cycling",
+        color: "#38bdf8",
+        transition: "tent",
+        distanceM: dist,
+        elevationGainM: 200,
+        movingSeconds: elapsed,
+        elapsedSeconds: elapsed,
+        hasTimestamps: true,
+        points,
+      };
+    }
+
+    function ancestorScaleTransforms(el: HTMLElement, stopAt: HTMLElement): string[] {
+      const transforms: string[] = [];
+      let cur: HTMLElement | null = el;
+      while (cur && cur !== stopAt) {
+        if (cur.style.transform && cur.style.transform.includes("scale(")) {
+          transforms.push(cur.style.transform);
+        }
+        cur = cur.parentElement;
+      }
+      return transforms;
+    }
+
+    function parseTransformScale(transform: string): number | null {
+      const match = /scale\(([^)]+)\)/.exec(transform);
+      return match ? parseFloat(match[1]!) : null;
+    }
+
+    it("sends constant baseZoom to map.jumpTo while scaling map-canvas-stage optically and keeping all overlays 1:1", () => {
+      const stage = makeVariableSpeedStage();
+      const stageLast = stage.points[stage.points.length - 1]!;
+      const stageLonSpan = stageLast.lonUnwrapped - stage.points[0]!.lonUnwrapped;
+      const stage2: TimelineStage = {
+        ...makeVariableSpeedStage(),
+        id: "stage-var-speed-2",
+        stageOrder: 1,
+        dayIndex: 2,
+        transition: "none",
+        points: makeVariableSpeedStage().points.map((pt) => ({
+          ...pt,
+          lon: pt.lon + stageLonSpan,
+          lonUnwrapped: pt.lonUnwrapped + stageLonSpan,
+          globalDistM: stage.distanceM + pt.cumDistM,
+          globalElapsedS: stage.elapsedSeconds + pt.elapsedS,
+          tsUtcMs: (pt.tsUtcMs ?? 0) + stage.elapsedSeconds * 1000,
+        })),
+      };
+
+      const spec = createDefaultRenderSpecV2();
+      spec.camera_mode = "follow-marker";
+      spec.follow_zoom_mode = "adaptive";
+      spec.timeline_mode = "recorded-time";
+      spec.duration_seconds = 30;
+      spec.intro_hold_seconds = 0;
+      spec.outro_hold_seconds = 0;
+      spec.color_by = "grade";
+      spec.show_chapter_cards = true;
+      spec.show_overnight_stops = true;
+      spec.show_photos = true;
+      spec.photo_card_style = "polaroid";
+      spec.show_climb_callouts = true;
+      spec.climb_callout_duration_s = 0;
+      spec.is_preview = true;
+
+      const slowPt = stage.points[10]!;
+      const photo: MatchedPhoto = {
+        id: "opt-photo-1",
+        caption: "Optical Stop",
+        width: 400,
+        height: 300,
+        takenAtUtc: null,
+        takenAtMs: null,
+        lat: slowPt.lat,
+        lon: slowPt.lon,
+        matchedPosition: [slowPt.lon, slowPt.lat],
+        pinPosition: [slowPt.lon, slowPt.lat],
+        matchedProgress: 0.05,
+        matchMethod: "gps",
+        src: "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+      };
+      const activePhoto: ActivePhotoDisplay = {
+        photo,
+        opacity: 1,
+        scale: 1,
+        kenBurnsScale: 1,
+        elapsedInDisplayS: 1,
+        displayDurationS: 3,
+      };
+      const climb: ClimbHighlightOut = {
+        id: "opt-climb-1",
+        stage_id: stage.id,
+        name: "Optical Ridge",
+        summit_name: "Optical Ridge",
+        category: "Cat 2",
+        start_dist_m: 100,
+        end_dist_m: 800,
+        start_progress: 0.01,
+        end_progress: 0.05,
+        summit_progress: 0.05,
+        summit_lat: slowPt.lat,
+        summit_lon: slowPt.lon,
+        summit_elev_m: 950,
+        distance_m: 700,
+        elevation_gain_m: 80,
+        avg_grade_pct: 6,
+        max_grade_pct: 9,
+        fiets_score: 4,
+      };
+
+      const { rerender } = render(
+        <TripStageCanvas
+          stages={[stage, stage2]}
+          spec={spec}
+          progressRatio={0.08}
+          durationS={30}
+          travelDurationS={30}
+          isPreview={true}
+          matchedPhotos={[photo]}
+          activePhoto={activePhoto}
+          climbs={[climb]}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+
+      const frame = screen.getByTestId("deterministic-map-frame");
+      const mapStage = screen.getByTestId("map-canvas-stage");
+      const slowScale = parseFloat(frame.getAttribute("data-optical-scale") ?? "1");
+      const slowMapZoom = parseFloat(frame.getAttribute("data-map-zoom") ?? "0");
+      const slowFollowZoom = parseFloat(frame.getAttribute("data-follow-zoom") ?? "0");
+      const slowJumpZoom = mockState.jumpToCalls[mockState.jumpToCalls.length - 1]?.zoom;
+
+      expect(slowScale).toBeGreaterThan(1.2);
+      expect(slowScale).toBeLessThanOrEqual(1.5001);
+      expect(slowJumpZoom).toBeCloseTo(slowMapZoom, 3);
+      expect(slowFollowZoom).toBeCloseTo(slowMapZoom + Math.log2(slowScale), 2);
+      expect(parseTransformScale(mapStage.style.transform)).toBeCloseTo(slowScale, 4);
+      expect(mapStage.style.transformOrigin).toBe("50% 50%");
+
+      const opticalTransform = mapStage.style.transform;
+      for (const testId of [
+        "statistics-hud",
+        "color-by-legend",
+        "photo-stop-card",
+        "preview-watermark",
+        "map-attribution",
+        "climb-callout-opt-climb-1",
+        "photo-pin-opt-photo-1",
+      ]) {
+        const el = screen.getByTestId(testId);
+        expect(ancestorScaleTransforms(el, frame)).not.toContain(opticalTransform);
+      }
+
+      const chapterCard = screen.queryByTestId("chapter-card");
+      if (chapterCard) {
+        expect(ancestorScaleTransforms(chapterCard, frame)).not.toContain(opticalTransform);
+      }
+
+      rerender(
+        <TripStageCanvas
+          stages={[stage, stage2]}
+          spec={spec}
+          progressRatio={0.88}
+          durationS={30}
+          travelDurationS={30}
+          isPreview={true}
+          matchedPhotos={[photo]}
+          activePhoto={activePhoto}
+          climbs={[climb]}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+
+      const fastScale = parseFloat(frame.getAttribute("data-optical-scale") ?? "1");
+      const fastMapZoom = parseFloat(frame.getAttribute("data-map-zoom") ?? "0");
+      const fastJumpZoom = mockState.jumpToCalls[mockState.jumpToCalls.length - 1]?.zoom;
+
+      expect(fastMapZoom).toBeCloseTo(slowMapZoom, 3);
+      expect(fastJumpZoom).toBeCloseTo(slowJumpZoom!, 6);
+      expect(fastScale).toBeCloseTo(1.0, 3);
+      expect(mapStage.style.transform).toBe("");
+
+      rerender(
+        <TripStageCanvas
+          stages={[stage, stage2]}
+          spec={spec}
+          progressRatio={0.55}
+          durationS={30}
+          travelDurationS={30}
+          isPreview={true}
+          matchedPhotos={[photo]}
+          climbs={[climb]}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      const stopMarker = screen.getByTestId(`stop-marker-${stage.id}`);
+      expect(ancestorScaleTransforms(stopMarker, frame)).not.toContain(opticalTransform);
+    });
+
+    it("fades opticalScale to 1.0 under stageFocus override and caps effectiveFollowZoom at 18 with keyframeZoomOffset", () => {
+      const stage = makeVariableSpeedStage();
+      const baseSpec = createDefaultRenderSpecV2();
+      baseSpec.camera_mode = "follow-marker";
+      baseSpec.follow_zoom_mode = "adaptive";
+      baseSpec.timeline_mode = "recorded-time";
+      baseSpec.duration_seconds = 30;
+      baseSpec.intro_hold_seconds = 0;
+      baseSpec.outro_hold_seconds = 0;
+
+      const { rerender } = render(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={baseSpec}
+          progressRatio={0.15}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+
+      const frame = screen.getByTestId("deterministic-map-frame");
+      const baselineScale = parseFloat(frame.getAttribute("data-optical-scale") ?? "1");
+      const baselineMapZoom = parseFloat(frame.getAttribute("data-map-zoom") ?? "0");
+      expect(baselineScale).toBeGreaterThan(1.2);
+
+      const streetSpec = {
+        ...baseSpec,
+        stage_camera_overrides: {
+          [stage.id]: {
+            focus_mode: "street" as const,
+            target_zoom: null,
+            speed_multiplier: 1.0,
+            transition_margin: 0.02,
+          },
+        },
+      };
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={streetSpec}
+          progressRatio={0.5}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      const streetScale = parseFloat(frame.getAttribute("data-optical-scale") ?? "1");
+      const streetJumpZoom = mockState.jumpToCalls[mockState.jumpToCalls.length - 1]?.zoom ?? 0;
+      expect(streetScale).toBeCloseTo(1.0, 3);
+      expect(streetJumpZoom).toBeGreaterThan(baselineMapZoom);
+
+      const plusOffsetSpec = {
+        ...baseSpec,
+        camera_keyframes: [
+          {
+            progress: 0.15,
+            camera_mode: "follow-marker" as const,
+            camera_preset: "dynamic-3d" as const,
+            pitch_deg: 35,
+            bearing_offset_deg: 0,
+            zoom_offset: 2.0,
+            speed_multiplier: 1.0,
+            label: "Plus",
+          },
+        ],
+      };
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={plusOffsetSpec}
+          progressRatio={0.15}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      const plusMapZoom = parseFloat(frame.getAttribute("data-map-zoom") ?? "0");
+      const plusFollowZoom = parseFloat(frame.getAttribute("data-follow-zoom") ?? "0");
+      const plusJumpZoom = mockState.jumpToCalls[mockState.jumpToCalls.length - 1]?.zoom ?? 0;
+      expect(plusJumpZoom).toBeCloseTo(plusMapZoom, 3);
+      expect(plusMapZoom).toBeCloseTo(Math.min(18, baselineMapZoom + 2.0), 2);
+      expect(plusFollowZoom).toBeLessThanOrEqual(18);
+
+      const capSpec = {
+        ...baseSpec,
+        follow_zoom_offset: 3,
+        camera_keyframes: [
+          {
+            progress: 0.15,
+            camera_mode: "follow-marker" as const,
+            camera_preset: "dynamic-3d" as const,
+            pitch_deg: 35,
+            bearing_offset_deg: 0,
+            zoom_offset: 3.0,
+            speed_multiplier: 1.0,
+            label: "Cap",
+          },
+        ],
+      };
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={capSpec}
+          progressRatio={0.15}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      const cappedFollowZoom = parseFloat(frame.getAttribute("data-follow-zoom") ?? "0");
+      expect(cappedFollowZoom).toBeLessThanOrEqual(18);
+
+      const minusOffsetSpec = {
+        ...baseSpec,
+        camera_keyframes: [
+          {
+            progress: 0.15,
+            camera_mode: "follow-marker" as const,
+            camera_preset: "dynamic-3d" as const,
+            pitch_deg: 35,
+            bearing_offset_deg: 0,
+            zoom_offset: -1.0,
+            speed_multiplier: 1.0,
+            label: "Minus",
+          },
+        ],
+      };
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={minusOffsetSpec}
+          progressRatio={0.15}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      const minusMapZoom = parseFloat(frame.getAttribute("data-map-zoom") ?? "0");
+      expect(minusMapZoom).toBeCloseTo(Math.max(3, baselineMapZoom - 1.0), 2);
+    });
+
+    it("composes cinematicMapZoom outer wrapper with opticalScale inner map-canvas-stage cleanly", () => {
+      const stage = makeVariableSpeedStage();
+      const spec = createDefaultRenderSpecV2();
+      spec.camera_mode = "follow-marker";
+      spec.follow_zoom_mode = "adaptive";
+      spec.timeline_mode = "recorded-time";
+      spec.duration_seconds = 30;
+      spec.intro_hold_seconds = 0;
+      spec.outro_hold_seconds = 0;
+      spec.show_photos = true;
+      spec.photo_card_style = "cinematic_stop";
+
+      const slowPt = stage.points[10]!;
+      const photo: MatchedPhoto = {
+        id: "cin-photo-1",
+        caption: "Cinematic Optical Stop",
+        width: 400,
+        height: 300,
+        takenAtUtc: null,
+        takenAtMs: null,
+        lat: slowPt.lat,
+        lon: slowPt.lon,
+        matchedPosition: [slowPt.lon, slowPt.lat],
+        pinPosition: [slowPt.lon, slowPt.lat],
+        matchedProgress: 0.12,
+        matchMethod: "gps",
+        src: "data:image/gif;base64,R0lGODlhAQABAAAAACw=",
+      };
+      const activePhoto: ActivePhotoDisplay = {
+        photo,
+        opacity: 1,
+        scale: 1,
+        kenBurnsScale: 1.05,
+        elapsedInDisplayS: 1.5,
+        displayDurationS: 3,
+      };
+
+      render(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={spec}
+          progressRatio={0.12}
+          durationS={30}
+          travelDurationS={30}
+          matchedPhotos={[photo]}
+          activePhoto={activePhoto}
+          cinematicMapZoom={0.5}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+
+      const frame = screen.getByTestId("deterministic-map-frame");
+      const opticalViewport = screen.getByTestId("map-optical-viewport");
+      const mapStage = screen.getByTestId("map-canvas-stage");
+      const outerWrapper = opticalViewport.parentElement as HTMLElement;
+      const opticalScale = parseFloat(frame.getAttribute("data-optical-scale") ?? "1");
+
+      expect(opticalScale).toBeGreaterThan(1.2);
+      expect(outerWrapper.style.transform).toBe(`scale(${1 + 0.65 * 0.5})`);
+      expect(outerWrapper.style.transformOrigin).toMatch(/^\d+(\.\d+)?px \d+(\.\d+)?px$/);
+      expect(parseTransformScale(mapStage.style.transform)).toBeCloseTo(opticalScale, 4);
+      expect(mapStage.style.transformOrigin).toBe("50% 50%");
+    });
+
+    it("calls setPixelRatio only on mode or viewport size changes, never on progressRatio, and suppresses move from triggering manualCamera", () => {
+      const stage = makeVariableSpeedStage();
+      const spec = createDefaultRenderSpecV2();
+      spec.camera_mode = "follow-marker";
+      spec.follow_zoom_mode = "adaptive";
+      spec.timeline_mode = "recorded-time";
+      spec.duration_seconds = 30;
+      spec.intro_hold_seconds = 0;
+      spec.outro_hold_seconds = 0;
+
+      const { rerender } = render(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={spec}
+          progressRatio={0.1}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+
+      expect(mockState.mapInitOptions[0]?.pixelRatio).toBe(1.5);
+      expect(mockState.setPixelRatioCalls).toEqual([]);
+
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={spec}
+          progressRatio={0.35}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={spec}
+          progressRatio={0.75}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      expect(mockState.setPixelRatioCalls).toEqual([]);
+
+      const fixedSpec = { ...spec, follow_zoom_mode: "fixed" as const };
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={fixedSpec}
+          progressRatio={0.75}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      expect(mockState.setPixelRatioCalls).toEqual([1]);
+
+      const adaptiveAgainSpec = { ...spec, follow_zoom_mode: "adaptive" as const };
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={adaptiveAgainSpec}
+          progressRatio={0.75}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 1920, height: 1080 }}
+        />,
+      );
+      expect(mockState.setPixelRatioCalls).toEqual([1, 1.5]);
+
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={adaptiveAgainSpec}
+          progressRatio={0.75}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 3840, height: 2160 }}
+        />,
+      );
+      expect(mockState.setPixelRatioCalls).toEqual([1, 1.5, 1]);
+
+      const jumpCountBefore = mockState.jumpToCalls.length;
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={adaptiveAgainSpec}
+          progressRatio={0.2}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="deterministic"
+          exactSize={{ width: 3840, height: 2160 }}
+        />,
+      );
+      expect(mockState.jumpToCalls.length).toBeGreaterThan(jumpCountBefore);
+      expect(mockState.setPixelRatioCalls).toEqual([1, 1.5, 1]);
+    });
+
+    it("does not activate manualCamera in interactive mode when setPixelRatio emits a move event", () => {
+      const stage = makeVariableSpeedStage();
+      const spec = createDefaultRenderSpecV2();
+      spec.camera_mode = "follow-marker";
+      spec.follow_zoom_mode = "adaptive";
+      spec.timeline_mode = "recorded-time";
+      spec.duration_seconds = 30;
+      spec.intro_hold_seconds = 0;
+      spec.outro_hold_seconds = 0;
+
+      const { rerender } = render(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={spec}
+          progressRatio={0.15}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="interactive"
+          exactSize={{ width: 960, height: 540 }}
+        />,
+      );
+
+      mockState.zoom = 7.77;
+      mockState.center = [12.34, 48.56];
+      const solveCountBefore = mockState.solveInputs.length;
+
+      const fixedSpec = { ...spec, follow_zoom_mode: "fixed" as const };
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={fixedSpec}
+          progressRatio={0.15}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="interactive"
+          exactSize={{ width: 960, height: 540 }}
+        />,
+      );
+
+      expect(mockState.setPixelRatioCalls.length).toBeGreaterThanOrEqual(1);
+      const latestSolve = mockState.solveInputs[mockState.solveInputs.length - 1] as {
+        followCamera?: { zoom?: number; center?: [number, number] };
+      };
+      expect(mockState.solveInputs.length).toBeGreaterThan(solveCountBefore);
+      expect(latestSolve.followCamera?.zoom).not.toBeCloseTo(7.77, 2);
+      expect(latestSolve.followCamera?.center?.[0]).not.toBeCloseTo(12.34, 2);
+    });
   });
 });
