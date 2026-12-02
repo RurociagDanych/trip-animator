@@ -347,7 +347,8 @@ const HUD_VALUE_ADVANCE_EM = 0.576;
 const ACTIVITY_CHIP_LABEL_EM = 5.59;
 // Chip padding (2 x 10 px), border (2 x 1 px) and the gap between icon and label (6 px).
 const ACTIVITY_CHIP_FRAME_PX = 28;
-// Reserve on top of the measured widths, for other browsers and font versions.
+// Reserve on top of the measured widths for a panel with a chart, which is drawn at exactly its
+// rect and so cannot grow past it when another browser or font version draws wider text.
 const HUD_TEXT_SAFETY = 1.05;
 
 function hudLabelFontSize(valueFontSize: number): number {
@@ -486,12 +487,15 @@ export function estimateStatisticsHudSize(
       metrics.reduce((sum, metric) => sum + cellWidth(metric, config.text_size), 0) +
       gaps(metrics);
     // The older flat reserve stays a floor. A panel without a chart grows past its rect when the
-    // text is wider, so it leaves that reserve only when the measured text does not fit it.
+    // text is wider, so it takes the measured width without the safety reserve and only when the
+    // text does not fit the rect after it is rounded up to the 4 px step.
     const rowWidth = (metrics: readonly StatisticMetric[], withChip: boolean): number => {
       const flat = flatRowWidth(metrics, withChip);
+      if (chart) {
+        return Math.max(flat, textRowWidth(metrics, withChip, estimateMetricCellWidth, estimateActivityChipWidth));
+      }
       const measured = textRowWidth(metrics, withChip, metricCellDrawnWidth, activityChipDrawnWidth);
-      if (!chart && measured <= flat) return flat;
-      return Math.max(flat, textRowWidth(metrics, withChip, estimateMetricCellWidth, estimateActivityChipWidth));
+      return measured * baseScale <= roundToStep(flat * baseScale, 4) ? flat : Math.ceil(measured);
     };
     const maxUnscaledW = Math.max(220, (viewportW - EDGE_MARGIN * 2) / Math.max(0.4, baseScale));
     const chartW = chart ? chart.width + PANEL_BORDER_PX : 0;

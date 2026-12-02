@@ -31,7 +31,7 @@ const CREDITS = [undefined, SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
 
 // Digest of every layout the grid below solves. None of these projects has a chart, so moving
 // the chart into the Statistics Panel must not change them.
-const LEGACY_LAYOUT_SHA256 = "d0e3ca2e893b42c5631654979595d07aa3a5b8312b54075bc1217dc83b5953dc";
+const LEGACY_LAYOUT_SHA256 = "2725e9e982a6ac0e004400a3f2ec8cde5fe2a2a36b384d99c294cc3c1d5e3c5f";
 const LEGACY_SCENARIO_COUNT = 138_240;
 
 function panelFor(position: PanelPosition, metrics: StatisticMetric[], variant: PanelVariant): StatisticsPanelConfig {

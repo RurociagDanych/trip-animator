@@ -277,16 +277,30 @@ export function StatisticsHud({
           }px`,
         }
       : {};
+  // A centre slot reserves a rect wider than a shrink-wrapped panel, so the box is centred on it.
+  const slotCentre = layoutPlacement
+    ? layoutPlacement.slot === "top-center" || layoutPlacement.slot === "bottom-center"
+      ? ({ axis: "x", left: layoutPlacement.rect.x + layoutPlacement.rect.width / 2, top: layoutPlacement.rect.y } as const)
+      : layoutPlacement.slot === "left-center" || layoutPlacement.slot === "right-center"
+        ? ({ axis: "y", left: layoutPlacement.rect.x, top: layoutPlacement.rect.y + layoutPlacement.rect.height / 2 } as const)
+        : null
+    : null;
   const placementStyle: React.CSSProperties = layoutPlacement
     ? {
         ...weatherStyle,
         ...chartPlacementSize,
-        left: `${layoutPlacement.rect.x}px`,
-        top: `${layoutPlacement.rect.y}px`,
+        left: `${slotCentre?.left ?? layoutPlacement.rect.x}px`,
+        top: `${slotCentre?.top ?? layoutPlacement.rect.y}px`,
         backgroundColor: hexToRgbaCss(config.background_color, config.background_opacity),
         color: config.text_color,
-        transform: `scale(${baseScale})`,
-        transformOrigin: "top left",
+        transform:
+          slotCentre?.axis === "x"
+            ? `translateX(-50%) scale(${baseScale})`
+            : slotCentre?.axis === "y"
+              ? `translateY(-50%) scale(${baseScale})`
+              : `scale(${baseScale})`,
+        transformOrigin:
+          slotCentre?.axis === "x" ? "top center" : slotCentre?.axis === "y" ? "center left" : "top left",
       }
     : {
         ...weatherStyle,

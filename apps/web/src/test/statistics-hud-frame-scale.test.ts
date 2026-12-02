@@ -60,7 +60,7 @@ describe("frame-relative statistics panel size", () => {
   it("shrinks only after two rows no longer fit on a 720x1280 frame", () => {
     const five = estimateStatisticsHudSize(panel(FIVE), true, 720, 1280);
     expect(five.rows).toBe(2);
-    expect(five.scale).toBe(1.38);
+    expect(five.scale).toBe(1.44);
     const eight = estimateStatisticsHudSize(panel(EIGHT), true, 720, 1280);
     expect(eight.rows).toBe(2);
     expect(eight.scale).toBeLessThan(1.6);

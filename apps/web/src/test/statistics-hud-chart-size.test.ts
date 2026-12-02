@@ -39,7 +39,9 @@ describe("statistics panel size with an elevation chart", () => {
   it("adds the chart width and border to the panel width", () => {
     const without = estimateStatisticsHudSize(panel(), false, 1920, 1080);
     const withChart = estimateStatisticsHudSize(chartPanel(), false, 1920, 1080);
-    expect(Math.abs(withChart.width - (without.width + ELEVATION_CHART_WIDTH_PX + PANEL_BORDER_PX))).toBeLessThanOrEqual(4);
+    const reserve = Math.ceil(without.width * 0.05) + 4;
+    expect(withChart.width).toBeGreaterThanOrEqual(without.width + ELEVATION_CHART_WIDTH_PX + PANEL_BORDER_PX - 4);
+    expect(withChart.width).toBeLessThanOrEqual(without.width + ELEVATION_CHART_WIDTH_PX + PANEL_BORDER_PX + reserve);
     expect(withChart.rows).toBe(1);
     expect(withChart.scale).toBe(1);
   });
@@ -57,17 +59,17 @@ describe("statistics panel size with an elevation chart", () => {
 
   it("scales the chart by its own chart size", () => {
     const half = estimateStatisticsHudSize(chartPanel({ elevation_chart_scale: 0.5 }), false, 1920, 1080);
+    const one = estimateStatisticsHudSize(chartPanel({ elevation_chart_scale: 1 }), false, 1920, 1080);
     const double = estimateStatisticsHudSize(chartPanel({ elevation_chart_scale: 2 }), false, 1920, 1080);
-    const without = estimateStatisticsHudSize(panel(), false, 1920, 1080);
-    expect(Math.abs(half.width - (without.width + ELEVATION_CHART_WIDTH_PX * 0.5 + PANEL_BORDER_PX))).toBeLessThanOrEqual(4);
-    expect(Math.abs(double.width - (without.width + ELEVATION_CHART_WIDTH_PX * 2 + PANEL_BORDER_PX))).toBeLessThanOrEqual(4);
+    expect(Math.abs(one.width - half.width - ELEVATION_CHART_WIDTH_PX * 0.5)).toBeLessThanOrEqual(4);
+    expect(Math.abs(double.width - one.width - ELEVATION_CHART_WIDTH_PX)).toBeLessThanOrEqual(4);
     expect(double.height).toBe(172);
   });
 
   it("does not let the text size change the chart", () => {
     const widthAdded = (textSize: number): number =>
       estimateStatisticsHudSize(chartPanel({ text_size: textSize }), false, 1920, 1080).width -
-      estimateStatisticsHudSize(panel({ text_size: textSize }), false, 1920, 1080).width;
+      estimateStatisticsHudSize(chartPanel({ text_size: textSize, elevation_chart_scale: 0.5 }), false, 1920, 1080).width;
     expect(Math.abs(widthAdded(12) - widthAdded(40))).toBeLessThanOrEqual(4);
   });
 
@@ -241,8 +243,11 @@ function uncalibratedSize(
   };
 }
 
+// The estimator never undershoots a measured cell and overshoots it by at most this much.
+const MODEL_ERROR_PX_PER_CELL = 2.3;
+
 describe("size of a panel without an elevation chart against Chromium text widths", () => {
-  it("changes only where the drawn metrics were wider than the uncalibrated estimate", () => {
+  it("changes only where the drawn metrics did not fit the rounded uncalibrated rect, within the model error", () => {
     const changedWithRoom: string[] = [];
     for (const preset of RESOLUTION_PRESETS) {
       const { width, height } = frameOf(preset);
@@ -255,12 +260,63 @@ describe("size of a panel without an elevation chart against Chromium text width
               const size = estimateStatisticsHudSize(config, chip, width, height);
               if (JSON.stringify(size) === JSON.stringify(before.size)) continue;
               const needed = Math.max(...before.rows.map((row, index) => drawnRowWidth(row, textSize, chip && index === 0)));
-              if (needed <= before.unscaledWidth)
+              const modelError = MODEL_ERROR_PX_PER_CELL * (metrics.length + (chip ? 1 : 0));
+              if ((needed + modelError) * before.size.scale <= before.size.width)
                 changedWithRoom.push(
-                  `${preset} ${setName} scale ${panelScale} chip ${chip} text ${textSize}: drawn ${needed.toFixed(1)} <= ${before.unscaledWidth}`,
+                  `${preset} ${setName} scale ${panelScale} chip ${chip} text ${textSize}: drawn ${(needed * before.size.scale).toFixed(1)} <= ${before.size.width}`,
                 );
             }
     }
     expect({ count: changedWithRoom.length, first: changedWithRoom.slice(0, 5) }).toEqual({ count: 0, first: [] });
+  });
+
+  it("does not grow a speed and elevation panel whose drawn width fits the old rect", () => {
+    const grown: string[] = [];
+    for (const preset of RESOLUTION_PRESETS) {
+      const { width, height } = frameOf(preset);
+      for (const panelScale of [0.5, 1, 1.5, 2]) {
+        const config = panel({ metrics: ["speed", "elevation"], text_size: 16, scale: panelScale });
+        const before = uncalibratedSize(config, false, width, height).size;
+        const size = estimateStatisticsHudSize(config, false, width, height);
+        if (JSON.stringify(size) !== JSON.stringify(before))
+          grown.push(`${preset} scale ${panelScale}: ${before.width} -> ${size.width}`);
+      }
+    }
+    expect(grown).toEqual([]);
+  });
+
+  it("keeps the old rect when the measured width exceeds it by less than the 4 px rounding", () => {
+    for (const textSize of [15, 16]) {
+      const config = panel({ metrics: ["speed", "elevation"], text_size: textSize, scale: 1.5 });
+      const before = uncalibratedSize(config, true, 1920, 1080).size;
+      expect(estimateStatisticsHudSize(config, true, 1920, 1080)).toEqual(before);
+    }
+  });
+
+  it("reserves the drawn width without the safety margin that a chart panel keeps", () => {
+    const withMargin: string[] = [];
+    for (const preset of RESOLUTION_PRESETS) {
+      const { width, height } = frameOf(preset);
+      for (const [setName, metrics] of Object.entries(MEASURED_METRIC_SETS))
+        for (const panelScale of [0.5, 1, 2])
+          for (const chip of [false, true])
+            for (const textSize of drawnWidths.textSizes) {
+              const config = panel({ metrics, text_size: textSize, scale: panelScale });
+              const before = uncalibratedSize(config, chip, width, height);
+              const size = estimateStatisticsHudSize(config, chip, width, height);
+              if (size.scale !== before.size.scale || size.rows !== before.size.rows) continue;
+              const needed = Math.max(...before.rows.map((row, index) => drawnRowWidth(row, textSize, chip && index === 0)));
+              const modelError = MODEL_ERROR_PX_PER_CELL * (metrics.length + (chip ? 1 : 0));
+              const limit = Math.ceil((Math.max(before.unscaledWidth, needed + modelError) * size.scale) / 4) * 4;
+              if (size.width > limit) withMargin.push(`${preset} ${setName} scale ${panelScale} chip ${chip} text ${textSize}: ${size.width} > ${limit}`);
+            }
+    }
+    expect({ count: withMargin.length, first: withMargin.slice(0, 5) }).toEqual({ count: 0, first: [] });
+  });
+
+  it("sizes the default panel at 1920x1080 for its widest drawn values, not 740 px", () => {
+    const size = estimateStatisticsHudSize(panel(), true, 1920, 1080);
+    expect(size.width).toBeGreaterThanOrEqual(Math.ceil(drawnRowWidth(DEFAULT_METRICS, 24, true)));
+    expect(size.width).toBeLessThanOrEqual(712);
   });
 });

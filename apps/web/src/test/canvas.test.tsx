@@ -1479,7 +1479,8 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       const placed = solveStageLayout(
         mockState.solveInputs.at(-1) as Parameters<typeof solveStageLayout>[0],
       ).huds[0]!;
-      expect(hud.style.left).toBe(`${placed.rect.x}px`);
+      expect(placed.slot).toBe("bottom-center");
+      expect(hud.style.left).toBe(`${placed.rect.x + placed.rect.width / 2}px`);
       expect(hud.style.top).toBe(`${placed.rect.y}px`);
       expect(scaleOf(hud)).toBe(placed.scale);
       expect(parseFloat(hud.style.width) * placed.scale).toBeCloseTo(placed.rect.width, 2);

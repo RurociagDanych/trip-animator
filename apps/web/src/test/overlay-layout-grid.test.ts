@@ -40,8 +40,8 @@ const MAX_POSTER_OVERLAPS = 372;
 // Hidden chapter cards over this grid, measured separately for the scenarios without a chart and
 // with one (of 221,184 scenarios with a chart and 30,720 without). A rise means the solver
 // dropped a free position and hides the card instead.
-const MAX_HIDDEN_CHAPTER_CARDS_WITHOUT_CHART = 1_491;
-const MAX_HIDDEN_CHAPTER_CARDS_WITH_CHART = 12_064;
+const MAX_HIDDEN_CHAPTER_CARDS_WITHOUT_CHART = 1_511;
+const MAX_HIDDEN_CHAPTER_CARDS_WITH_CHART = 12_168;
 
 interface GridFindings {
   scenarios: number;

@@ -94,14 +94,14 @@ const PARITY: Record<
   string,
   { rect: { x: number; y: number; width: number; height: number }; slot: string; scale: number; fitPadding: unknown }
 > = {
-  "1920x1080-5-top-render": {"rect": {"x": 590, "y": 12, "width": 740, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
-  "1920x1080-5-bottom-render": {"rect": {"x": 590, "y": 1004, "width": 740, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
-  "1920x1080-8-top-render": {"rect": {"x": 434, "y": 12, "width": 1052, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
-  "1920x1080-8-bottom-render": {"rect": {"x": 434, "y": 1004, "width": 1052, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
-  "1280x720-5-top-render": {"rect": {"x": 270, "y": 12, "width": 740, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
-  "1280x720-5-bottom-render": {"rect": {"x": 270, "y": 644, "width": 740, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
-  "1280x720-8-top-render": {"rect": {"x": 114, "y": 12, "width": 1052, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
-  "1280x720-8-bottom-render": {"rect": {"x": 114, "y": 644, "width": 1052, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
+  "1920x1080-5-top-render": {"rect": {"x": 606, "y": 12, "width": 708, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
+  "1920x1080-5-bottom-render": {"rect": {"x": 606, "y": 1004, "width": 708, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
+  "1920x1080-8-top-render": {"rect": {"x": 456, "y": 12, "width": 1008, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
+  "1920x1080-8-bottom-render": {"rect": {"x": 456, "y": 1004, "width": 1008, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
+  "1280x720-5-top-render": {"rect": {"x": 286, "y": 12, "width": 708, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
+  "1280x720-5-bottom-render": {"rect": {"x": 286, "y": 644, "width": 708, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
+  "1280x720-8-top-render": {"rect": {"x": 136, "y": 12, "width": 1008, "height": 64}, "slot": "top-center", "scale": 1, "fitPadding": {"top": 96, "bottom": 48, "left": 48, "right": 48}},
+  "1280x720-8-bottom-render": {"rect": {"x": 136, "y": 644, "width": 1008, "height": 64}, "slot": "bottom-center", "scale": 1, "fitPadding": {"top": 48, "bottom": 96, "left": 48, "right": 48}},
 };
 
 describe("landscape panels at the default text size", () => {
@@ -120,30 +120,30 @@ const LARGE_TEXT_LANDSCAPE: Record<
   string,
   { rect: { x: number; y: number; width: number; height: number }; scale: number }
 > = {
-  "1280x720-5-top-48-1": { rect: { x: 212, y: 12, width: 856, height: 184 }, scale: 1 },
-  "1280x720-5-top-48-1.5": { rect: { x: 14, y: 12, width: 1252, height: 272 }, scale: 1.46 },
-  "1280x720-5-top-72-1.5": { rect: { x: 14, y: 12, width: 1252, height: 260 }, scale: 1.02 },
-  "1280x720-8-top-48-1": { rect: { x: 100, y: 12, width: 1080, height: 184 }, scale: 1 },
-  "1280x720-8-top-48-1.5": { rect: { x: 14, y: 12, width: 1252, height: 216 }, scale: 1.16 },
-  "1280x720-8-top-72-1.5": { rect: { x: 18, y: 12, width: 1244, height: 204 }, scale: 0.8 },
-  "1280x720-5-bottom-48-1": { rect: { x: 212, y: 524, width: 856, height: 184 }, scale: 1 },
-  "1280x720-5-bottom-48-1.5": { rect: { x: 14, y: 436, width: 1252, height: 272 }, scale: 1.46 },
-  "1280x720-5-bottom-72-1.5": { rect: { x: 14, y: 448, width: 1252, height: 260 }, scale: 1.02 },
-  "1280x720-8-bottom-48-1": { rect: { x: 100, y: 524, width: 1080, height: 184 }, scale: 1 },
-  "1280x720-8-bottom-48-1.5": { rect: { x: 14, y: 492, width: 1252, height: 216 }, scale: 1.16 },
-  "1280x720-8-bottom-72-1.5": { rect: { x: 18, y: 504, width: 1244, height: 204 }, scale: 0.8 },
-  "1920x1080-5-top-48-1": { rect: { x: 320, y: 12, width: 1280, height: 100 }, scale: 1 },
-  "1920x1080-5-top-48-1.5": { rect: { x: 318, y: 12, width: 1284, height: 276 }, scale: 1.5 },
-  "1920x1080-5-top-72-1.5": { rect: { x: 38, y: 12, width: 1844, height: 384 }, scale: 1.5 },
-  "1920x1080-8-top-48-1": { rect: { x: 44, y: 12, width: 1832, height: 100 }, scale: 1 },
-  "1920x1080-8-top-48-1.5": { rect: { x: 152, y: 12, width: 1616, height: 276 }, scale: 1.5 },
-  "1920x1080-8-top-72-1.5": { rect: { x: 12, y: 12, width: 1896, height: 312 }, scale: 1.22 },
-  "1920x1080-5-bottom-48-1": { rect: { x: 320, y: 968, width: 1280, height: 100 }, scale: 1 },
-  "1920x1080-5-bottom-48-1.5": { rect: { x: 318, y: 792, width: 1284, height: 276 }, scale: 1.5 },
-  "1920x1080-5-bottom-72-1.5": { rect: { x: 38, y: 684, width: 1844, height: 384 }, scale: 1.5 },
-  "1920x1080-8-bottom-48-1": { rect: { x: 44, y: 968, width: 1832, height: 100 }, scale: 1 },
-  "1920x1080-8-bottom-48-1.5": { rect: { x: 152, y: 792, width: 1616, height: 276 }, scale: 1.5 },
-  "1920x1080-8-bottom-72-1.5": { rect: { x: 12, y: 756, width: 1896, height: 312 }, scale: 1.22 },
+  "1280x720-5-top-48-1": { rect: { x: 30, y: 12, width: 1220, height: 100 }, scale: 1 },
+  "1280x720-5-top-48-1.5": { rect: { x: 26, y: 12, width: 1228, height: 276 }, scale: 1.5 },
+  "1280x720-5-top-72-1.5": { rect: { x: 12, y: 12, width: 1256, height: 272 }, scale: 1.07 },
+  "1280x720-8-top-48-1": { rect: { x: 124, y: 12, width: 1032, height: 184 }, scale: 1 },
+  "1280x720-8-top-48-1.5": { rect: { x: 16, y: 12, width: 1248, height: 224 }, scale: 1.21 },
+  "1280x720-8-top-72-1.5": { rect: { x: 16, y: 12, width: 1248, height: 216 }, scale: 0.84 },
+  "1280x720-5-bottom-48-1": { rect: { x: 30, y: 608, width: 1220, height: 100 }, scale: 1 },
+  "1280x720-5-bottom-48-1.5": { rect: { x: 26, y: 432, width: 1228, height: 276 }, scale: 1.5 },
+  "1280x720-5-bottom-72-1.5": { rect: { x: 12, y: 436, width: 1256, height: 272 }, scale: 1.07 },
+  "1280x720-8-bottom-48-1": { rect: { x: 124, y: 524, width: 1032, height: 184 }, scale: 1 },
+  "1280x720-8-bottom-48-1.5": { rect: { x: 16, y: 484, width: 1248, height: 224 }, scale: 1.21 },
+  "1280x720-8-bottom-72-1.5": { rect: { x: 16, y: 492, width: 1248, height: 216 }, scale: 0.84 },
+  "1920x1080-5-top-48-1": { rect: { x: 350, y: 12, width: 1220, height: 100 }, scale: 1 },
+  "1920x1080-5-top-48-1.5": { rect: { x: 44, y: 12, width: 1832, height: 152 }, scale: 1.5 },
+  "1920x1080-5-top-72-1.5": { rect: { x: 80, y: 12, width: 1760, height: 384 }, scale: 1.5 },
+  "1920x1080-8-top-48-1": { rect: { x: 84, y: 12, width: 1752, height: 100 }, scale: 1 },
+  "1920x1080-8-top-48-1.5": { rect: { x: 186, y: 12, width: 1548, height: 276 }, scale: 1.5 },
+  "1920x1080-8-top-72-1.5": { rect: { x: 18, y: 12, width: 1884, height: 324 }, scale: 1.27 },
+  "1920x1080-5-bottom-48-1": { rect: { x: 350, y: 968, width: 1220, height: 100 }, scale: 1 },
+  "1920x1080-5-bottom-48-1.5": { rect: { x: 44, y: 916, width: 1832, height: 152 }, scale: 1.5 },
+  "1920x1080-5-bottom-72-1.5": { rect: { x: 80, y: 684, width: 1760, height: 384 }, scale: 1.5 },
+  "1920x1080-8-bottom-48-1": { rect: { x: 84, y: 968, width: 1752, height: 100 }, scale: 1 },
+  "1920x1080-8-bottom-48-1.5": { rect: { x: 186, y: 792, width: 1548, height: 276 }, scale: 1.5 },
+  "1920x1080-8-bottom-72-1.5": { rect: { x: 18, y: 744, width: 1884, height: 324 }, scale: 1.27 },
 };
 
 describe("landscape panels at large text size and scale", () => {
@@ -173,7 +173,7 @@ describe("two-row horizontal statistics panel", () => {
     const size = estimateStatisticsHudSize(panel(EIGHT), true, 720, 405);
     expect(size.rows).toBe(2);
     expect(size.scale).toBe(1);
-    expect(size.width).toBe(628);
+    expect(size.width).toBe(600);
     expect(size.height).toBe(112);
   });
 
@@ -187,10 +187,10 @@ describe("two-row horizontal statistics panel", () => {
   it("shrinks only when two rows still do not fit", () => {
     const eight = estimateStatisticsHudSize(panel(EIGHT), true, 303, 540);
     expect(eight.rows).toBe(2);
-    expect(eight.scale).toBe(0.44);
+    expect(eight.scale).toBe(0.46);
     const five = estimateStatisticsHudSize(panel(createDefaultStatisticsPanelConfig().metrics), true, 303, 540);
     expect(five.rows).toBe(2);
-    expect(five.scale).toBe(0.55);
+    expect(five.scale).toBe(0.58);
   });
 
   it("never reports more than two rows and keeps a single metric in one row", () => {
