@@ -795,6 +795,8 @@ class RenderSpecV2(BaseModel):
     fps: Literal[15, 30, 60] = 30
     map_style: MapStylePreset = "liberty"
     marked_trail_types: list[MarkedTrailType] = Field(default_factory=list)
+    show_contour_lines: bool = False
+    show_hillshade: bool = False
     duration_seconds: float = Field(default=20.0, ge=3.0, le=180.0)
     timeline_mode: TimelineMode = "distance"
     camera_mode: CameraMode = "follow-marker"
@@ -860,6 +862,8 @@ class RenderSpecV2(BaseModel):
             legacy = upgraded.pop("statistics_panel")
             if upgraded.get("statistics_panels") is None:
                 upgraded["statistics_panels"] = [legacy]
+        if upgraded.get("map_style") == "topo-relief" and upgraded.get("show_hillshade") is None:
+            upgraded["show_hillshade"] = True
         return _move_floating_elevation_chart_into_panel(upgraded)
 
     @field_validator("statistics_panels")

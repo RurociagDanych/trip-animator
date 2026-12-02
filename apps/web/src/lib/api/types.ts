@@ -344,6 +344,8 @@ export interface RenderSpecV2 {
   fps: RenderFps;
   map_style: MapStylePreset;
   marked_trail_types: MarkedTrailType[];
+  show_contour_lines: boolean;
+  show_hillshade: boolean;
   duration_seconds: number;
   timeline_mode: TimelineMode;
   camera_mode: CameraMode;
@@ -1130,6 +1132,8 @@ export function createDefaultRenderSpecV2(): RenderSpecV2 {
     fps: 30,
     map_style: "liberty",
     marked_trail_types: [],
+    show_contour_lines: false,
+    show_hillshade: false,
     duration_seconds: 20.0,
     timeline_mode: "distance",
     camera_mode: "follow-marker",
@@ -1506,6 +1510,14 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
     fps,
     map_style: mapStyle,
     marked_trail_types: normalizeMarkedTrailTypes(raw.marked_trail_types),
+    show_contour_lines:
+      typeof raw.show_contour_lines === "boolean"
+        ? raw.show_contour_lines
+        : defaults.show_contour_lines,
+    show_hillshade:
+      typeof raw.show_hillshade === "boolean"
+        ? raw.show_hillshade
+        : mapStyle === "topo-relief",
     duration_seconds: durationSeconds,
     camera_preset: cameraPreset,
     camera_bearing_deg: cameraBearing,

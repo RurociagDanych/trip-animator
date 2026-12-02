@@ -12,6 +12,13 @@ export const ESRI_SATELLITE_TILE_URL =
   "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
 export const TERRAIN_SOURCE_ID = "trip-terrarium-dem";
 export const HILLSHADE_SOURCE_ID = "trip-terrarium-hillshade";
+export const HILLSHADE_LAYER_ID = "trip-topo-hillshade";
+export const CONTOUR_SOURCE_ID = "trip-terrain-contours";
+export const CONTOUR_LINE_MINOR_LAYER_ID = "trip-contour-lines-minor";
+export const CONTOUR_LINE_MAJOR_LAYER_ID = "trip-contour-lines-major";
+export const CONTOUR_LABEL_LAYER_ID = "trip-contour-labels";
+export const CONTOUR_MIN_ZOOM = 10;
+export const CONTOUR_LABEL_MIN_ZOOM = 12;
 export const MARKED_TRAILS_SOURCE_ID = "trip-marked-trails";
 export const MARKED_TRAILS_HIKING_LAYER_ID = "trip-marked-trails-hiking";
 export const MARKED_TRAILS_CYCLING_LAYER_ID = "trip-marked-trails-cycling";
@@ -119,10 +126,37 @@ export function resolveMarkedTrailsOverlay(
   };
 }
 
-/** Returns a key that changes exactly when the map style has to be rebuilt. */
-export function mapStyleKey(mapStyle: MapStylePreset, overlay: MarkedTrailsStyleOverlay): string {
+export interface TerrainReliefOverlay {
+  showHillshade: boolean;
+  showContourLines: boolean;
+  contourTileUrl?: string | null;
+}
+
+export function resolveTerrainReliefOverlay(
+  mapStyle: MapStylePreset,
+  showHillshade: boolean | undefined,
+  showContourLines: boolean | undefined,
+  contourTileUrl: string | null,
+): TerrainReliefOverlay {
+  const hillshade = typeof showHillshade === "boolean" ? showHillshade : mapStyle === "topo-relief";
+  const contours = Boolean(showContourLines);
+  return {
+    showHillshade: hillshade,
+    showContourLines: contours,
+    contourTileUrl: contours ? contourTileUrl : null,
+  };
+}
+
+export function mapStyleKey(
+  mapStyle: MapStylePreset,
+  overlay: MarkedTrailsStyleOverlay,
+  terrainRelief?: TerrainReliefOverlay,
+): string {
   const types = MARKED_TRAIL_TYPE_ORDER.filter((type) => overlay.markedTrailTypes.includes(type));
-  return `${mapStyle}|${overlay.pmtilesUrl ?? ""}|${types.join(",")}`;
+  const reliefKey = terrainRelief
+    ? `|${terrainRelief.showHillshade ? "h1" : "h0"}|${terrainRelief.showContourLines ? "c1" : "c0"}|${terrainRelief.contourTileUrl ?? ""}`
+    : "";
+  return `${mapStyle}|${overlay.pmtilesUrl ?? ""}|${types.join(",")}${reliefKey}`;
 }
 
 export interface TrackFeatureDatum {
@@ -190,26 +224,152 @@ function coerceNumericPaintExpr(expr: unknown, fallback: number): unknown {
   return expr;
 }
 
-/**
- * Applies the basemap fixes and, when `markedTrails` names a published build and a trail
- * type, the Marked Trail source and layers.
- *
- * The basemap fixes guard bare `["get", ...]` numeric expressions in OpenFreeMap styles so MapLibre v5
- * does not emit "Expected value to be of type number, but found null instead" warnings when
- * vector tile features omit optional attributes like `ref_length`, `rank`, or `render_height`,
- * and apply preset transforms for `topo-relief`, `satellite-hybrid`, and `editorial-mono`.
- * The trail lines go after the last non-symbol basemap layer whose source layer is not boundary
- * (roads, paths, railways, bridges, buildings), before the first symbol layer that follows it, so
- * basemap labels stay on top of them; the trail labels are added last. deck.gl draws the user's
- * route above the whole style, so every trail layer is below the route.
- */
 export function sanitizeMapStyle(
   style: StyleSpecification,
   styleId?: MapStylePreset,
   markedTrails?: MarkedTrailsStyleOverlay,
+  terrainRelief?: TerrainReliefOverlay,
 ): StyleSpecification {
   const basemap = applyBasemapSanitizers(style, styleId);
-  return markedTrails ? injectMarkedTrailLayers(basemap, markedTrails, styleId) : basemap;
+  const resolvedRelief: TerrainReliefOverlay = terrainRelief ?? {
+    showHillshade: styleId === "topo-relief",
+    showContourLines: false,
+    contourTileUrl: null,
+  };
+  const withRelief = injectTerrainReliefLayers(basemap, resolvedRelief, styleId);
+  return markedTrails ? injectMarkedTrailLayers(withRelief, markedTrails, styleId) : withRelief;
+}
+
+function findReliefInsertIndex(layers: StyleSpecification["layers"]): number {
+  const firstOverlayOrFeatureIdx = layers.findIndex(
+    (layer) =>
+      layer.type === "line" ||
+      layer.type === "fill-extrusion" ||
+      layer.type === "symbol",
+  );
+  if (firstOverlayOrFeatureIdx !== -1) {
+    return firstOverlayOrFeatureIdx;
+  }
+  return layers.length;
+}
+
+function injectTerrainReliefLayers(
+  style: StyleSpecification,
+  terrainRelief: TerrainReliefOverlay,
+  styleId?: MapStylePreset,
+): StyleSpecification {
+  if (!style || !Array.isArray(style.layers)) {
+    return style;
+  }
+  const wantHillshade = terrainRelief.showHillshade;
+  const wantContours = terrainRelief.showContourLines && Boolean(terrainRelief.contourTileUrl);
+  if (!wantHillshade && !wantContours) {
+    return style;
+  }
+  const onDark = styleId !== undefined && DARK_LABEL_PRESETS.has(styleId);
+  const nextSources: Record<string, unknown> = { ...(style.sources ?? {}) };
+  const layers = [...style.layers];
+  const insertIdx = findReliefInsertIndex(layers);
+  const reliefLayers: StyleSpecification["layers"] = [];
+
+  if (wantHillshade && !layers.some((l) => l.id === HILLSHADE_LAYER_ID)) {
+    nextSources[HILLSHADE_SOURCE_ID] = buildTerrariumDemSourceSpec();
+    reliefLayers.push({
+      id: HILLSHADE_LAYER_ID,
+      type: "hillshade",
+      source: HILLSHADE_SOURCE_ID,
+      paint: onDark
+        ? {
+            "hillshade-exaggeration": 0.32,
+            "hillshade-shadow-color": "#020617",
+            "hillshade-highlight-color": "#cbd5e1",
+            "hillshade-accent-color": "#334155",
+          }
+        : {
+            "hillshade-exaggeration": 0.48,
+            "hillshade-shadow-color": "#334155",
+            "hillshade-highlight-color": "#fef3c7",
+            "hillshade-accent-color": "#0f766e",
+          },
+    } as StyleSpecification["layers"][number]);
+  }
+
+  let contourLabelLayer: StyleSpecification["layers"][number] | null = null;
+  if (wantContours && terrainRelief.contourTileUrl) {
+    nextSources[CONTOUR_SOURCE_ID] = {
+      type: "vector",
+      tiles: [terrainRelief.contourTileUrl],
+      maxzoom: 15,
+    };
+    if (!layers.some((l) => l.id === CONTOUR_LINE_MINOR_LAYER_ID)) {
+      reliefLayers.push({
+        id: CONTOUR_LINE_MINOR_LAYER_ID,
+        type: "line",
+        source: CONTOUR_SOURCE_ID,
+        "source-layer": "contours",
+        minzoom: CONTOUR_MIN_ZOOM,
+        filter: ["==", ["get", "level"], 0],
+        paint: {
+          "line-color": onDark ? "rgba(226, 232, 240, 0.28)" : "rgba(120, 74, 34, 0.38)",
+          "line-width": 0.75,
+        },
+      } as StyleSpecification["layers"][number]);
+    }
+    if (!layers.some((l) => l.id === CONTOUR_LINE_MAJOR_LAYER_ID)) {
+      reliefLayers.push({
+        id: CONTOUR_LINE_MAJOR_LAYER_ID,
+        type: "line",
+        source: CONTOUR_SOURCE_ID,
+        "source-layer": "contours",
+        minzoom: CONTOUR_MIN_ZOOM,
+        filter: [">", ["get", "level"], 0],
+        paint: {
+          "line-color": onDark ? "rgba(241, 245, 249, 0.52)" : "rgba(104, 61, 24, 0.65)",
+          "line-width": 1.35,
+        },
+      } as StyleSpecification["layers"][number]);
+    }
+    if (!layers.some((l) => l.id === CONTOUR_LABEL_LAYER_ID)) {
+      contourLabelLayer = {
+        id: CONTOUR_LABEL_LAYER_ID,
+        type: "symbol",
+        source: CONTOUR_SOURCE_ID,
+        "source-layer": "contours",
+        minzoom: CONTOUR_LABEL_MIN_ZOOM,
+        filter: [">", ["get", "level"], 0],
+        layout: {
+          "symbol-placement": "line",
+          "symbol-spacing": 320,
+          "text-size": 10,
+          "text-font": MARKED_TRAILS_LABEL_FONT,
+          "text-field": ["concat", ["number-format", ["get", "ele"], {}], " m"],
+        },
+        paint: {
+          "text-color": onDark ? "#e2e8f0" : "#6b3e1a",
+          "text-halo-color": onDark ? "rgba(15,23,42,0.88)" : "rgba(255,255,255,0.88)",
+          "text-halo-width": 1.4,
+        },
+      } as StyleSpecification["layers"][number];
+    }
+  }
+
+  if (reliefLayers.length > 0) {
+    layers.splice(insertIdx, 0, ...reliefLayers);
+  }
+  if (contourLabelLayer) {
+    const firstSymbolIdx = layers.findIndex((layer) => layer.type === "symbol");
+    if (firstSymbolIdx !== -1) {
+      layers.splice(firstSymbolIdx, 0, contourLabelLayer);
+    } else {
+      layers.push(contourLabelLayer);
+    }
+  }
+
+  return {
+    ...style,
+    sources: nextSources as StyleSpecification["sources"],
+    layers,
+  };
 }
 
 function markedTrailLineLayer(type: MarkedTrailType) {
@@ -343,38 +503,6 @@ function applyBasemapSanitizers(
     ...style,
     layers: sanitizedLayers,
   };
-
-  if (styleId === "topo-relief") {
-    const nextSources = {
-      ...(baseStyle.sources ?? {}),
-      [HILLSHADE_SOURCE_ID]: buildTerrariumDemSourceSpec(),
-    } as StyleSpecification["sources"];
-    const hasHillshade = baseStyle.layers.some((l) => l.id === "trip-topo-hillshade");
-    const hillshadeLayer = {
-      id: "trip-topo-hillshade",
-      type: "hillshade",
-      source: HILLSHADE_SOURCE_ID,
-      paint: {
-        "hillshade-exaggeration": 0.48,
-        "hillshade-shadow-color": "#334155",
-        "hillshade-highlight-color": "#fef3c7",
-        "hillshade-accent-color": "#0f766e",
-      },
-    } as StyleSpecification["layers"][number];
-    const insertIdx = Math.min(2, baseStyle.layers.length);
-    const nextLayers = hasHillshade
-      ? baseStyle.layers
-      : [
-          ...baseStyle.layers.slice(0, insertIdx),
-          hillshadeLayer,
-          ...baseStyle.layers.slice(insertIdx),
-        ];
-    return {
-      ...baseStyle,
-      sources: nextSources,
-      layers: nextLayers,
-    };
-  }
 
   if (styleId === "satellite-hybrid") {
     const nextSources = {

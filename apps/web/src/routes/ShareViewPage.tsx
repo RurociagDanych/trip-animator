@@ -594,7 +594,12 @@ export function ShareViewPage() {
                   src={shareApi.videoUrl(slug)}
                   className="max-h-[72vh] w-full rounded-lg border border-border bg-black shadow-2xl"
                 />
-                <MapCreditCaption credits={buildMapAttributionCredits(spec.map_style)} />
+                <MapCreditCaption
+                  credits={buildMapAttributionCredits(spec.map_style, null, {
+                    showHillshade: spec.show_hillshade,
+                    showContourLines: spec.show_contour_lines,
+                  })}
+                />
               </div>
               <a
                 href={shareApi.videoUrl(slug)}

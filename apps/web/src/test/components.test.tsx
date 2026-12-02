@@ -1012,7 +1012,13 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       );
 
       fireEvent.change(screen.getByLabelText("Map style"), { target: { value: "topo-relief" } });
-      expect(onUpdateSpec).toHaveBeenCalledWith({ map_style: "topo-relief" });
+      expect(onUpdateSpec).toHaveBeenCalledWith({ map_style: "topo-relief", show_hillshade: true });
+
+      fireEvent.click(screen.getByLabelText("Contour Lines"));
+      expect(onUpdateSpec).toHaveBeenCalledWith({ show_contour_lines: true });
+
+      fireEvent.click(screen.getByLabelText("Hillshade"));
+      expect(onUpdateSpec).toHaveBeenCalledWith({ show_hillshade: true });
 
       fireEvent.change(screen.getByLabelText("Color route by"), { target: { value: "grade" } });
       expect(onUpdateSpec).toHaveBeenCalledWith({ color_by: "grade" });

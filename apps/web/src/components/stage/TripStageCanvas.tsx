@@ -70,15 +70,18 @@ import {
 import {
   TERRAIN_SOURCE_ID,
   type MarkedTrailsStyleOverlay,
+  type TerrainReliefOverlay,
   buildDeckOverlayProps,
   buildElevationCurtainData,
   buildMapLibreInitOptions,
   mapStyleKey,
   resolveMarkedTrailsOverlay,
+  resolveTerrainReliefOverlay,
   buildTerrariumDemSourceSpec,
   resolveMapStyleUrl,
   sanitizeMapStyle,
 } from "../../lib/geo/map-config";
+import { buildContourTileUrl, ensureTerrainContourProtocol } from "../../lib/geo/contour-protocol";
 import {
   MARKED_TRAILS_PMTILES_PROTOCOL,
   type MarkedTrailsBuild,
@@ -1193,12 +1196,25 @@ export function TripStageCanvas({
     [markedTrailTypesKey, markedTrailsPmtilesUrl],
   );
   const markedTrailsOverlayRef = useRef(markedTrailsOverlay);
-  // The build whose PMTiles file could not be read. The trails are not drawn then, so the
-  // credit line must not claim their data date.
   const [failedMarkedTrailsUrl, setFailedMarkedTrailsUrl] = useState<string | null>(null);
   useEffect(() => {
     markedTrailsOverlayRef.current = markedTrailsOverlay;
   }, [markedTrailsOverlay]);
+
+  const terrainReliefOverlay = useMemo<TerrainReliefOverlay>(
+    () =>
+      resolveTerrainReliefOverlay(
+        spec.map_style,
+        spec.show_hillshade,
+        spec.show_contour_lines,
+        spec.show_contour_lines ? buildContourTileUrl() : null,
+      ),
+    [spec.map_style, spec.show_hillshade, spec.show_contour_lines],
+  );
+  const terrainReliefOverlayRef = useRef(terrainReliefOverlay);
+  useEffect(() => {
+    terrainReliefOverlayRef.current = terrainReliefOverlay;
+  }, [terrainReliefOverlay]);
 
   const mapCredits = useMemo(
     () =>
@@ -1207,8 +1223,19 @@ export function TripStageCanvas({
         markedTrailsOverlay.pmtilesUrl && markedTrailsOverlay.pmtilesUrl !== failedMarkedTrailsUrl
           ? markedTrailsDataDate(markedTrailsBuild)
           : null,
+        {
+          showHillshade: terrainReliefOverlay.showHillshade,
+          showContourLines: terrainReliefOverlay.showContourLines,
+        },
       ),
-    [spec.map_style, markedTrailsOverlay.pmtilesUrl, failedMarkedTrailsUrl, markedTrailsBuild],
+    [
+      spec.map_style,
+      markedTrailsOverlay.pmtilesUrl,
+      failedMarkedTrailsUrl,
+      markedTrailsBuild,
+      terrainReliefOverlay.showHillshade,
+      terrainReliefOverlay.showContourLines,
+    ],
   );
 
   const chipPanelIndex = firstDrawnStatisticsPanelIndex(spec.statistics_panels);
@@ -1576,9 +1603,17 @@ export function TripStageCanvas({
     if (markedTrailsOverlayRef.current.pmtilesUrl) {
       ensureMarkedTrailsProtocol();
     }
+    if (terrainReliefOverlayRef.current.showContourLines) {
+      ensureTerrainContourProtocol(maplibregl);
+    }
     map.setStyle(resolveMapStyleUrl(spec.map_style), {
       transformStyle: (_prev, next) =>
-        sanitizeMapStyle(next, spec.map_style, markedTrailsOverlayRef.current),
+        sanitizeMapStyle(
+          next,
+          spec.map_style,
+          markedTrailsOverlayRef.current,
+          terrainReliefOverlayRef.current,
+        ),
     });
     const overlay = new MapboxOverlay({
       interleaved: true,
@@ -1587,7 +1622,11 @@ export function TripStageCanvas({
     map.addControl(overlay as unknown as maplibregl.IControl);
     mapRef.current = map;
     overlayRef.current = overlay;
-    loadedStyleRef.current = mapStyleKey(spec.map_style, markedTrailsOverlayRef.current);
+    loadedStyleRef.current = mapStyleKey(
+      spec.map_style,
+      markedTrailsOverlayRef.current,
+      terrainReliefOverlayRef.current,
+    );
     fitAppliedBoundsRef.current = null;
 
     const handleManualMove = () => {
@@ -1662,7 +1701,7 @@ export function TripStageCanvas({
 
   useEffect(() => {
     const map = mapRef.current;
-    const styleKey = mapStyleKey(spec.map_style, markedTrailsOverlay);
+    const styleKey = mapStyleKey(spec.map_style, markedTrailsOverlay, terrainReliefOverlay);
     if (!map || loadedStyleRef.current === styleKey) {
       return;
     }
@@ -1670,12 +1709,15 @@ export function TripStageCanvas({
     if (markedTrailsOverlay.pmtilesUrl) {
       ensureMarkedTrailsProtocol();
     }
+    if (terrainReliefOverlay.showContourLines) {
+      ensureTerrainContourProtocol(maplibregl);
+    }
     map.setStyle(resolveMapStyleUrl(spec.map_style), {
       diff: false,
       transformStyle: (_prev, next) =>
-        sanitizeMapStyle(next, spec.map_style, markedTrailsOverlay),
+        sanitizeMapStyle(next, spec.map_style, markedTrailsOverlay, terrainReliefOverlay),
     });
-  }, [spec.map_style, markedTrailsOverlay]);
+  }, [spec.map_style, markedTrailsOverlay, terrainReliefOverlay]);
 
   useEffect(() => {
     const map = mapRef.current;
