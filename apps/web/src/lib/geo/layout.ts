@@ -1109,8 +1109,8 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       };
 
       let best = scanSlots(Infinity);
-      // The chart panel is the largest panel and cannot move to a rail, so when every edge slot is
-      // taken it shrinks, chart included, until a slot is free.
+      // The chart panel cannot move to a rail, so when every top and bottom slot is taken it
+      // shrinks, chart included, until a slot is free.
       if (panelDrawsElevationChart(panel)) {
         for (const cap of hudShrinkCaps(best.dim.scale)) {
           if (best.score < 10_000) break;
