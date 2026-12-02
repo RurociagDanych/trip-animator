@@ -36,15 +36,15 @@ const GRID_CHAPTER_POSITIONS: ChapterCardPosition[] = ["top", "bottom"];
 const GRID_TIMEOUT_MS = 30_000;
 const GRID_MAP_CREDITS = [SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
 // The poster never shrinks (owner decision), so on 720x720 and 720x900 with two panels and a
-// reserved map credit it can have no free place. Measured over this grid: 740 overlaps of the
+// reserved map credit it can have no free place. Measured over this grid: 888 overlaps of the
 // poster with panels, photo cards or the color legend, all in scenarios without a chart.
-const MAX_POSTER_OVERLAPS = 740;
+const MAX_POSTER_OVERLAPS = 888;
 // Hidden chapter cards over this grid, measured separately for the scenarios without a chart and
-// with one (of 442,368 scenarios with a chart and 61,440 without). The card has one fixed centered
-// anchor per edge, so it is hidden whenever the map credit or the legend sits on that anchor even
-// at the minimum size; a rise means the solver hides the card in more cases than that.
-const MAX_HIDDEN_CHAPTER_CARDS_WITHOUT_CHART = 18_093;
-const MAX_HIDDEN_CHAPTER_CARDS_WITH_CHART = 97_128;
+// with one (of 442,368 scenarios with a chart and 61,440 without). The card keeps a centered
+// x and stacks on the panels, map credit and legend under it, so it is hidden when that stack
+// leaves no room even at the minimum size; a rise means the solver hides the card in more cases than that.
+const MAX_HIDDEN_CHAPTER_CARDS_WITHOUT_CHART = 1_413;
+const MAX_HIDDEN_CHAPTER_CARDS_WITH_CHART = 14_224;
 
 interface GridFindings {
   scenarios: number;

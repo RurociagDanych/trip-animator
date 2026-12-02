@@ -1269,11 +1269,12 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
       .map((hud) => hud.rect);
     const placeChapterCard = (chSize: { width: number; height: number }): Rect | null => {
       const x = Math.round((safeW - chSize.width) / 2);
-      // Corner obstacles (map credit, watermark) stack like panels, but only where they sit under the card.
+      // Corner obstacles (map credit, watermark) and the color legend stack like panels, but only where they sit under the card.
       const underCard = (rect: Rect): boolean => rect.x < x + chSize.width && x < rect.x + rect.width;
       const inChapterHalf = (rect: Rect): boolean =>
         chapterEdge === "top" ? rect.y + rect.height / 2 < safeH / 2 : rect.y + rect.height / 2 >= safeH / 2;
-      const anchors = [...edgePanelRects, ...cornerObstacles.filter((rect) => inChapterHalf(rect) && underCard(rect))];
+      const edgeObstacles = resolvedColorLegend ? [...cornerObstacles, resolvedColorLegend.rect] : cornerObstacles;
+      const anchors = [...edgePanelRects, ...edgeObstacles.filter((rect) => inChapterHalf(rect) && underCard(rect))];
       let y: number;
       if (chapterEdge === "top") {
         y = anchors.length > 0 ? Math.max(...anchors.map((rect) => rect.y + rect.height)) + 12 : EDGE_MARGIN;
@@ -1452,10 +1453,21 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   if (hasActivePhoto) {
     resolvedPhotoCard = placePhotoCard(resolvedChapterCard?.rect ?? null);
     // The chapter card has priority, but when the photo card finds no free place the chapter card
-    // is hidden rather than drawn under it.
-    if (resolvedChapterCard && rectsIntersect(resolvedPhotoCard.rect, resolvedChapterCard.rect)) {
-      resolvedChapterCard = null;
-      resolvedPhotoCard = placePhotoCard(null);
+    // is hidden rather than drawn under it, or rather than pushing the photo card onto a panel.
+    if (resolvedChapterCard) {
+      const photoRect = resolvedPhotoCard.rect;
+      const hitsFixed = (rect: Rect): boolean =>
+        [...placedHudRects, ...(resolvedColorLegend ? [resolvedColorLegend.rect] : []), ...cornerObstacles].some(
+          (obstacle) => rectsIntersect(rect, obstacle),
+        );
+      let hideChapter = rectsIntersect(photoRect, resolvedChapterCard.rect);
+      if (!hideChapter && hitsFixed(photoRect)) {
+        hideChapter = !hitsFixed(placePhotoCard(null).rect);
+      }
+      if (hideChapter) {
+        resolvedChapterCard = null;
+        resolvedPhotoCard = placePhotoCard(null);
+      }
     }
   }
 

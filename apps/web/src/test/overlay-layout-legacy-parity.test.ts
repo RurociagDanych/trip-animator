@@ -31,7 +31,7 @@ const CREDITS = [undefined, SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
 
 // Digest of every layout without a chart that the grid below solves, after the text-width
 // calibration. A change here moves panels in existing projects.
-const LEGACY_LAYOUT_SHA256 = "3b2f204df77d5099baa6bc7ee014a09ceb740c0176be84db903e162e5c1d6e6d";
+const LEGACY_LAYOUT_SHA256 = "a4f0905dc0d909c83a8dba47c28e9371ff88410f4a65d5a608cc376e2af74f32";
 const LEGACY_SCENARIO_COUNT = 138_240;
 
 function panelFor(position: PanelPosition, metrics: StatisticMetric[], variant: PanelVariant): StatisticsPanelConfig {

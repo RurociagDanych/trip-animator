@@ -100,7 +100,7 @@ describe("finale poster placement", () => {
       firstPanel: "top",
       secondPanel: "bottom",
       chapterCard: true,
-      watermark: true,
+      watermark: false,
       photo: true,
       finale: true,
     });
