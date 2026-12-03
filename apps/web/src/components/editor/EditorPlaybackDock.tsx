@@ -20,6 +20,7 @@ import type { TimelineStage } from "../../lib/geo/timeline";
 import { type PlaybackSpeed, useEditorStore } from "../../lib/state/editor-store";
 import { StoryTrackStrip } from "../charts/StoryTrackStrip";
 import { TelemetryChart } from "../charts/TelemetryChart";
+import { PhotoPreloadBar } from "../stage/PhotoPreloadBar";
 import { type CanvasGeometryStatus, TripStageCanvas } from "../stage/TripStageCanvas";
 
 const PLAYBACK_SPEEDS: readonly PlaybackSpeed[] = [0.5, 1, 2, 4];
@@ -88,8 +89,6 @@ export const EditorPlaybackDock = memo(function EditorPlaybackDock({
     let rafId = 0;
     let lastTs = performance.now();
     const durationMs = Math.max(1000, effectiveDurationS * 1000);
-    // The unsnapped ratio advances continuously; only the published ratio lands on the
-    // render frame grid, so slow frames do not stall at a snapped value.
     let ratio = useEditorStore.getState().currentTimeRatio;
     let published = ratio;
 
@@ -174,8 +173,6 @@ export const EditorPlaybackDock = memo(function EditorPlaybackDock({
       className="flex min-h-0 flex-col bg-canvas lg:col-span-6"
     >
       <div className="relative min-h-[340px] flex-1 overflow-hidden lg:min-h-0">
-        {/* Absolute so the preview's pixel size never feeds the row's min-content height;
-            a tall portrait fit would otherwise grow the row and then the next fit. */}
         <div className="absolute inset-3 flex items-center justify-center">
           <TripStageCanvas
             stages={timelineStages}
@@ -200,6 +197,8 @@ export const EditorPlaybackDock = memo(function EditorPlaybackDock({
           />
         </div>
       </div>
+
+      <PhotoPreloadBar photos={matchedPhotos} enabled={spec.show_photos} />
 
       <div className="shrink-0 space-y-2.5 border-t border-border bg-surface px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">

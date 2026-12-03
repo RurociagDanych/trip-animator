@@ -19,6 +19,7 @@ import { useEffect, useMemo, useState } from "react";
 import { TelemetryChart } from "../components/charts/TelemetryChart";
 import { ActivityIcon, getActivityIconMeta } from "../components/icons";
 import { MapCreditCaption } from "../components/stage/MapCreditCaption";
+import { PhotoPreloadBar } from "../components/stage/PhotoPreloadBar";
 import { TripStageCanvas } from "../components/stage/TripStageCanvas";
 import { buildMapAttributionCredits } from "../lib/geo/map-attribution";
 import { WeatherCredit } from "../components/weather/WeatherCredit";
@@ -344,6 +345,7 @@ export function ShareViewPage() {
         {weatherInUse ? (
           <WeatherCredit className="shrink-0 px-3 pb-1 text-[11px] text-ink-muted" />
         ) : null}
+        <PhotoPreloadBar photos={matchedPhotos} enabled={spec.show_photos} className="px-3" />
         <div className="flex shrink-0 items-center justify-between gap-3 border-t border-border bg-surface px-3 py-2">
           <div className="flex items-center gap-2">
             <button
@@ -638,6 +640,8 @@ export function ShareViewPage() {
               {weatherInUse ? (
                 <WeatherCredit className="px-4 pb-2 text-[11px] text-ink-muted" />
               ) : null}
+
+              <PhotoPreloadBar photos={matchedPhotos} enabled={spec.show_photos} />
 
               {matchedPhotos.length > 0 ? (
                 <div
