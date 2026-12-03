@@ -868,6 +868,7 @@ describe("Climb callout width and placement with summit names", () => {
           { id: "c", screenX: w * 0.7, screenY: h * 0.6 },
         ],
       });
+      expect(namedLayout.climbCallouts.length).toBeGreaterThan(0);
       expect(namedLayout.climbCallouts).toEqual(unnamedLayout.climbCallouts);
       for (let i = 0; i < namedLayout.climbCallouts.length; i++) {
         for (let j = i + 1; j < namedLayout.climbCallouts.length; j++) {
@@ -907,9 +908,11 @@ describe("Climb callout width and placement with summit names", () => {
         climbCalloutTargets: clusterTargets,
       });
       expect(layout.climbCallouts.length).toBe(6);
+      const expectedPillGap = Math.max(6, Math.round(8 * Math.min(1.5, scale)));
       for (const slot of layout.climbCallouts) {
         expect(slot.scale).toBeCloseTo(scale, 5);
         expect(slot.rect.height).toBe(Math.round(32 * scale));
+        expect(slot.rect.width).toBe(Math.round(136 * scale));
         expect(slot.rect.x).toBeGreaterThanOrEqual(12);
         expect(slot.rect.y).toBeGreaterThanOrEqual(12);
         expect(slot.rect.x + slot.rect.width).toBeLessThanOrEqual(1280 - 12);
@@ -918,9 +921,122 @@ describe("Climb callout width and placement with summit names", () => {
       for (let i = 0; i < layout.climbCallouts.length; i++) {
         for (let j = i + 1; j < layout.climbCallouts.length; j++) {
           expect(
-            rectsIntersect(layout.climbCallouts[i]!.rect, layout.climbCallouts[j]!.rect, 4),
+            rectsIntersect(
+              layout.climbCallouts[i]!.rect,
+              layout.climbCallouts[j]!.rect,
+              expectedPillGap,
+            ),
           ).toBe(false);
         }
+      }
+    }
+  });
+
+  it("keeps a single edge-near callout off its own anchor dot and stable when a distant summit enters", () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "fit-track";
+    spec.resolution = "1280x720";
+    spec.show_climb_callouts = true;
+    spec.climb_callout_scale = 1.0;
+    const evaluated = evaluateTimeline([stage], spec, 0.5);
+
+    const single = solveStageLayout({
+      stages: [stage],
+      spec,
+      evaluated,
+      viewportW: 1280,
+      viewportH: 720,
+      isPreview: false,
+      hasActivePhoto: false,
+      hasActiveChapterCard: false,
+      hasActiveFinalePoster: false,
+      climbCalloutTargets: [
+        { id: "edge-1", screenX: 640, screenY: 20, summitName: "Col du Galibier", elevLabel: "2,642 m" },
+      ],
+    });
+    expect(single.climbCallouts).toHaveLength(1);
+    const pill = single.climbCallouts[0]!.rect;
+    const coversOwnAnchor =
+      640 >= pill.x && 640 <= pill.x + pill.width && 20 >= pill.y && 20 <= pill.y + pill.height;
+    expect(coversOwnAnchor).toBe(false);
+
+    const withDistant = solveStageLayout({
+      stages: [stage],
+      spec,
+      evaluated,
+      viewportW: 1280,
+      viewportH: 720,
+      isPreview: false,
+      hasActivePhoto: false,
+      hasActiveChapterCard: false,
+      hasActiveFinalePoster: false,
+      climbCalloutTargets: [
+        { id: "edge-1", screenX: 640, screenY: 20, summitName: "Col du Galibier", elevLabel: "2,642 m" },
+        { id: "far-2", screenX: 1120, screenY: 600, summitName: "Stelvio", elevLabel: "2,758 m" },
+      ],
+    });
+    const firstAfter = withDistant.climbCallouts.find((c) => c.id === "edge-1");
+    expect(firstAfter?.rect).toEqual(pill);
+  });
+
+  it("handles portrait 9:16 saturation at 2x scale without obstacle overlap and prioritizes harder climbs", () => {
+    const spec = createDefaultRenderSpecV2();
+    spec.camera_mode = "fit-track";
+    spec.resolution = "720x1280";
+    spec.show_climb_callouts = true;
+    spec.climb_callout_scale = 2.0;
+    const evaluated = evaluateTimeline([stage], spec, 0.5);
+
+    const denseTargets = [
+      ...Array.from({ length: 12 }, (_, idx) => ({
+        id: `cat4-${idx}`,
+        screenX: 340 + (idx % 3) * 14,
+        screenY: 540 + Math.floor(idx / 3) * 14,
+        summitName: `Minor Hill ${idx + 1}`,
+        elevLabel: "900 m",
+        category: "Cat 4" as const,
+      })),
+      {
+        id: "hc-summit",
+        screenX: 350,
+        screenY: 550,
+        summitName: "Col du Tourmalet",
+        elevLabel: "2,115 m",
+        category: "HC" as const,
+      },
+    ];
+
+    const layout = solveStageLayout({
+      stages: [stage],
+      spec,
+      evaluated,
+      viewportW: 720,
+      viewportH: 1280,
+      isPreview: false,
+      hasActivePhoto: true,
+      hasActiveChapterCard: true,
+      hasActiveFinalePoster: false,
+      climbCalloutTargets: denseTargets,
+    });
+
+    expect(layout.climbCallouts.length).toBeGreaterThan(0);
+    expect(layout.climbCallouts.some((slot) => slot.id === "hc-summit")).toBe(true);
+    const staticObstacles = [
+      ...layout.huds.filter((h): h is NonNullable<typeof h> => h !== null).map((h) => h.rect),
+      ...(layout.photoCard ? [layout.photoCard.rect] : []),
+      ...(layout.chapterCard ? [layout.chapterCard.rect] : []),
+    ];
+    for (let i = 0; i < layout.climbCallouts.length; i++) {
+      const a = layout.climbCallouts[i]!;
+      expect(a.rect.x).toBeGreaterThanOrEqual(12);
+      expect(a.rect.y).toBeGreaterThanOrEqual(12);
+      expect(a.rect.x + a.rect.width).toBeLessThanOrEqual(720 - 12);
+      expect(a.rect.y + a.rect.height).toBeLessThanOrEqual(1280 - 12);
+      for (const obs of staticObstacles) {
+        expect(rectsIntersect(a.rect, obs, 6)).toBe(false);
+      }
+      for (let j = i + 1; j < layout.climbCallouts.length; j++) {
+        expect(rectsIntersect(a.rect, layout.climbCallouts[j]!.rect, 12)).toBe(false);
       }
     }
   });

@@ -16,7 +16,7 @@ export const CLIMB_PIN_LABEL_MAX_CHARS = 18;
 const CALLOUT_CHROME_PX = 36;
 const CALLOUT_CHAR_PX = 5.8;
 const CALLOUT_WIDTH_STEP_PX = 4;
-const CATEGORY_RANK: Record<ClimbCategory, number> = {
+export const CATEGORY_RANK: Record<ClimbCategory, number> = {
   HC: 0,
   "Cat 1": 1,
   "Cat 2": 2,

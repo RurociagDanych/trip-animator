@@ -138,10 +138,29 @@ describe("editor-store.ts", () => {
     useEditorStore.getState().updateStatisticsPanel(0, { text_size: 16 });
     expect(useEditorStore.getState().undoStack).toHaveLength(2);
 
-    // Advancing past COALESCE_WINDOW_MS starts a new snapshot
     vi.advanceTimersByTime(700);
     useEditorStore.getState().updateStatisticsPanel(0, { text_size: 18 });
     expect(useEditorStore.getState().undoStack).toHaveLength(3);
+  });
+
+  it("coalesces rapid climb_callout_scale drags and keeps explicit reset as a separate undo entry", () => {
+    useEditorStore.getState().hydrateProject(makeProject());
+
+    useEditorStore.getState().updateSpec({ climb_callout_scale: 1.25 });
+    vi.advanceTimersByTime(200);
+    useEditorStore.getState().updateSpec({ climb_callout_scale: 1.65 });
+    expect(useEditorStore.getState().undoStack).toHaveLength(1);
+    expect(useEditorStore.getState().spec.climb_callout_scale).toBe(1.65);
+
+    vi.advanceTimersByTime(100);
+    useEditorStore.getState().updateSpec({ climb_callout_scale: 1.0 }, null);
+    expect(useEditorStore.getState().undoStack).toHaveLength(2);
+    expect(useEditorStore.getState().spec.climb_callout_scale).toBe(1.0);
+
+    useEditorStore.getState().undo();
+    expect(useEditorStore.getState().spec.climb_callout_scale).toBe(1.65);
+    useEditorStore.getState().undo();
+    expect(useEditorStore.getState().spec.climb_callout_scale).toBe(1.0);
   });
 
   it("updates only the addressed statistics panel and ignores an unknown index", () => {

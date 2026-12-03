@@ -816,7 +816,7 @@ class RenderSpecV2(BaseModel):
     show_finale_poster: bool = False
     show_climb_callouts: bool = True
     climb_callout_duration_s: float = Field(default=4.0, ge=0.0, le=30.0)
-    climb_callout_scale: float = Field(default=1.0, ge=0.75, le=2.0)
+    climb_callout_scale: float = Field(default=1.0, ge=0.75, le=2.0, allow_inf_nan=False)
     photo_card_style: PhotoCardStyle = "corner"
     telemetry_smoothing: int = Field(default=5, ge=1, le=31)
 

@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -146,7 +147,7 @@ export interface InspectorPanelProps {
   currentProgress?: number;
   getCurrentProgress?: () => number;
   onSelectSection: (section: InspectorSection) => void;
-  onUpdateSpec: (patch: Partial<RenderSpecV2>) => void;
+  onUpdateSpec: (patch: Partial<RenderSpecV2>, coalesceKey?: string | null) => void;
   onUpdateHud: (index: number, patch: Partial<StatisticsPanelConfig>) => void;
   onApplyDirectorPreset?: (preset: DirectorPreset) => void;
   suggestedUniformStageZoom?: number;
@@ -512,6 +513,9 @@ export function InspectorPanel({
   invalidSpecValues = [],
   markedTrailsAvailability = "not-configured",
 }: InspectorPanelProps) {
+  const climbCalloutScaleInputRef = useRef<HTMLInputElement>(null);
+  const calloutScale = resolveClimbCalloutScale(spec.climb_callout_scale);
+  const isCustomCalloutScale = Math.abs(calloutScale - CLIMB_CALLOUT_SCALE_DEFAULT) >= 1e-6;
   const effectiveDays = Math.max(1, dayCount ?? stageCount);
   const firstWeatherPanel = spec.statistics_panels.findIndex(panelUsesWeatherMetric);
   const weatherUnavailable =
@@ -909,97 +913,107 @@ export function InspectorPanel({
                 />
               </label>
 
-              {spec.show_climb_callouts ? (() => {
-                const calloutScale = resolveClimbCalloutScale(spec.climb_callout_scale);
-                const isCustomScale = Math.abs(calloutScale - CLIMB_CALLOUT_SCALE_DEFAULT) >= 1e-6;
-                return (
-                  <div
-                    data-testid="climb-callout-duration-controls"
-                    className="space-y-2.5 rounded-md border border-border/70 bg-canvas/50 p-2.5"
-                  >
-                    <div className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2 text-ink-muted">
-                        <span>Tag display duration</span>
-                        <div className="flex items-center gap-1.5">
-                          <span className="tabular-telemetry text-ink">
-                            {spec.climb_callout_duration_s <= 0
-                              ? "Always"
-                              : `${spec.climb_callout_duration_s}s`}
-                          </span>
+              {spec.show_climb_callouts ? (
+                <div
+                  data-testid="climb-callout-duration-controls"
+                  className="space-y-2.5 rounded-md border border-border/70 bg-canvas/50 p-2.5"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-ink-muted">
+                      <span>Tag display duration</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="tabular-telemetry text-ink">
+                          {spec.climb_callout_duration_s <= 0
+                            ? "Always"
+                            : `${spec.climb_callout_duration_s}s`}
+                        </span>
+                        <button
+                          type="button"
+                          aria-pressed={spec.climb_callout_duration_s <= 0}
+                          onClick={() =>
+                            onUpdateSpec({
+                              climb_callout_duration_s:
+                                spec.climb_callout_duration_s <= 0 ? 4.0 : 0,
+                            })
+                          }
+                          className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
+                            spec.climb_callout_duration_s <= 0
+                              ? "border-sky-accent bg-sky-accent/15 text-sky-accent"
+                              : "border-border bg-elevated text-ink-muted hover:text-ink"
+                          }`}
+                        >
+                          Always
+                        </button>
+                      </div>
+                    </div>
+                    <input
+                      type="range"
+                      aria-label="Climb tag display duration"
+                      min={0}
+                      max={15}
+                      step={0.5}
+                      value={Math.min(15, Math.max(0, spec.climb_callout_duration_s))}
+                      onChange={(e) =>
+                        onUpdateSpec({ climb_callout_duration_s: Number(e.currentTarget.value) })
+                      }
+                      className="w-full accent-sky-accent"
+                    />
+                  </div>
+                  <div className="space-y-1.5 border-t border-border/50 pt-2">
+                    <div className="flex items-center justify-between gap-2 text-ink-muted">
+                      <span>Tag scale</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="tabular-telemetry text-ink">
+                          {calloutScale.toFixed(2)}×
+                        </span>
+                        {isCustomCalloutScale ? (
                           <button
                             type="button"
-                            aria-pressed={spec.climb_callout_duration_s <= 0}
-                            onClick={() =>
-                              onUpdateSpec({
-                                climb_callout_duration_s:
-                                  spec.climb_callout_duration_s <= 0 ? 4.0 : 0,
-                              })
-                            }
-                            className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold transition-colors ${
-                              spec.climb_callout_duration_s <= 0
-                                ? "border-sky-accent bg-sky-accent/15 text-sky-accent"
-                                : "border-border bg-elevated text-ink-muted hover:text-ink"
-                            }`}
+                            aria-label="Reset summit tag scale"
+                            title="Reset to 1.00×"
+                            onClick={() => {
+                              onUpdateSpec(
+                                { climb_callout_scale: CLIMB_CALLOUT_SCALE_DEFAULT },
+                                null,
+                              );
+                              climbCalloutScaleInputRef.current?.focus();
+                            }}
+                            className="rounded border border-border bg-elevated px-1.5 py-0.5 text-[10px] font-semibold text-ink-muted transition-colors hover:text-ink"
                           >
-                            Always
+                            Reset
                           </button>
-                        </div>
+                        ) : null}
                       </div>
-                      <input
-                        type="range"
-                        aria-label="Climb tag display duration"
-                        min={0}
-                        max={15}
-                        step={0.5}
-                        value={Math.min(15, Math.max(0, spec.climb_callout_duration_s))}
-                        onChange={(e) =>
-                          onUpdateSpec({ climb_callout_duration_s: Number(e.currentTarget.value) })
-                        }
-                        className="w-full accent-sky-accent"
-                      />
                     </div>
-                    <div className="space-y-1.5 border-t border-border/50 pt-2">
-                      <div className="flex items-center justify-between gap-2 text-ink-muted">
-                        <span>Tag scale</span>
-                        <div className="flex items-center gap-1.5">
-                          <span className="tabular-telemetry text-ink">
-                            {calloutScale.toFixed(2)}×
-                          </span>
-                          {isCustomScale ? (
-                            <button
-                              type="button"
-                              aria-label="Reset summit tag scale"
-                              title="Reset to 1.0×"
-                              onClick={() =>
-                                onUpdateSpec({
-                                  climb_callout_scale: CLIMB_CALLOUT_SCALE_DEFAULT,
-                                })
-                              }
-                              className="rounded border border-border bg-elevated px-1.5 py-0.5 text-[10px] font-semibold text-ink-muted transition-colors hover:text-ink"
-                            >
-                              Reset
-                            </button>
-                          ) : null}
-                        </div>
-                      </div>
-                      <input
-                        type="range"
-                        aria-label="Summit tag scale"
-                        min={CLIMB_CALLOUT_SCALE_MIN}
-                        max={CLIMB_CALLOUT_SCALE_MAX}
-                        step={CLIMB_CALLOUT_SCALE_STEP}
-                        value={calloutScale}
-                        onChange={(e) =>
-                          onUpdateSpec({
-                            climb_callout_scale: Math.round(Number(e.currentTarget.value) * 100) / 100,
-                          })
+                    <input
+                      ref={climbCalloutScaleInputRef}
+                      type="range"
+                      aria-label="Summit tag scale"
+                      aria-valuetext={`${calloutScale.toFixed(2)}×`}
+                      min={CLIMB_CALLOUT_SCALE_MIN}
+                      max={CLIMB_CALLOUT_SCALE_MAX}
+                      step={CLIMB_CALLOUT_SCALE_STEP}
+                      value={calloutScale}
+                      onChange={(e) => {
+                        const raw = e.currentTarget.value;
+                        if (raw.trim() === "") {
+                          return;
                         }
-                        className="w-full accent-sky-accent"
-                      />
-                    </div>
+                        const parsed = Number(raw);
+                        if (!Number.isFinite(parsed)) {
+                          return;
+                        }
+                        onUpdateSpec({
+                          climb_callout_scale: resolveClimbCalloutScale(
+                            Math.round(parsed * 100) / 100,
+                          ),
+                        });
+                      }}
+                      className="w-full accent-sky-accent"
+                    />
                   </div>
-                );
-              })() : null}
+                </div>
+              ) : null}
 
               <label className="flex items-center justify-between cursor-pointer">
                 <span className="text-ink">Show transfer arcs (&gt;2 km gaps)</span>

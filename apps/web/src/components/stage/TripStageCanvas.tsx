@@ -52,6 +52,7 @@ import { buildElevationProfile } from "../../lib/geo/elevation-profile";
 import {
   clampFitTrackPadding,
   firstDrawnStatisticsPanelIndex,
+  leaderEndpointForRect,
   panelDrawsElevationChart,
   projectLngLatToScreen,
   solveStageLayout,
@@ -1378,6 +1379,7 @@ export function TripStageCanvas({
           screenY: scr.y / overlayScale,
           summitName: climb.summitName,
           elevLabel: formatElevation(climb.summitElevM, spec.units),
+          category: climb.category,
         });
       }
     }
@@ -2554,17 +2556,15 @@ export function TripStageCanvas({
                   <FrameLayer frame={frameSize} scale={overlayScale} testId="climb-overlay-layer">
                     <svg
                       data-testid="climb-callout-leaders"
+                      viewBox={`0 0 ${frameSize.width} ${frameSize.height}`}
                       className="pointer-events-none absolute inset-0 h-full w-full"
                       aria-hidden="true"
                     >
                       {renderedSlots.map((slot) => {
-                        const edgeX = Math.min(
-                          slot.rect.x + slot.rect.width,
-                          Math.max(slot.rect.x, slot.anchorX),
-                        );
-                        const edgeY = Math.min(
-                          slot.rect.y + slot.rect.height,
-                          Math.max(slot.rect.y, slot.anchorY),
+                        const [edgeX, edgeY] = leaderEndpointForRect(
+                          slot.rect,
+                          slot.anchorX,
+                          slot.anchorY,
                         );
                         const opacity = Number((climbOpacityById.get(slot.id) ?? 1).toFixed(3));
                         const leaderStrokeWidth = Number(
@@ -2574,7 +2574,11 @@ export function TripStageCanvas({
                           Math.max(2.75, Math.min(5, 3.5 * Math.sqrt(slot.scale))).toFixed(2),
                         );
                         return (
-                          <g key={slot.id}>
+                          <g
+                            key={slot.id}
+                            data-testid={`climb-leader-group-${slot.id}`}
+                            style={{ opacity }}
+                          >
                             <line
                               x1={slot.anchorX}
                               y1={slot.anchorY}
@@ -2583,7 +2587,6 @@ export function TripStageCanvas({
                               stroke="rgba(13, 19, 25, 0.72)"
                               strokeWidth={leaderStrokeWidth + 1.5}
                               strokeLinecap="round"
-                              style={{ opacity }}
                             />
                             <line
                               data-testid={`climb-leader-${slot.id}`}
@@ -2594,7 +2597,6 @@ export function TripStageCanvas({
                               stroke="rgba(251, 146, 60, 0.92)"
                               strokeWidth={leaderStrokeWidth}
                               strokeLinecap="round"
-                              style={{ opacity }}
                             />
                             <circle
                               cx={slot.anchorX}
@@ -2603,7 +2605,6 @@ export function TripStageCanvas({
                               fill="none"
                               stroke="rgba(13, 19, 25, 0.72)"
                               strokeWidth={1.25}
-                              style={{ opacity }}
                             />
                             <circle
                               data-testid={`climb-anchor-${slot.id}`}
@@ -2613,7 +2614,6 @@ export function TripStageCanvas({
                               fill="#f97316"
                               stroke="#ffffff"
                               strokeWidth={1.5}
-                              style={{ opacity }}
                             />
                           </g>
                         );

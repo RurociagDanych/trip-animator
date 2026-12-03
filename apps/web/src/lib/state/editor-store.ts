@@ -105,7 +105,7 @@ export interface EditorState {
   hydrateProject: (project: ProjectDetailOut) => void;
   setShareState: (share: ProjectShareOut) => void;
   setTitle: (title: string) => void;
-  updateSpec: (patch: Partial<RenderSpecV2>, coalesceKey?: string) => void;
+  updateSpec: (patch: Partial<RenderSpecV2>, coalesceKey?: string | null) => void;
   updateStatisticsPanel: (
     index: number,
     patch: Partial<StatisticsPanelConfig>,
@@ -264,7 +264,10 @@ export const useEditorStore = create<EditorState>((set) => ({
 
   updateSpec: (patch, coalesceKey) =>
     set((state) => ({
-      ...pushUndoHistory(state, coalesceKey ?? inferSpecCoalesceKey(patch)),
+      ...pushUndoHistory(
+        state,
+        coalesceKey === undefined ? inferSpecCoalesceKey(patch) : coalesceKey,
+      ),
       invalidSpecValues: state.invalidSpecValues.filter((v) => !(v.field in patch)),
       spec: {
         ...state.spec,

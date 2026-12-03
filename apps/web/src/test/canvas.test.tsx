@@ -1707,11 +1707,11 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       />,
     );
     const fadeInCallout = screen.getByTestId("climb-callout-climb-early");
-    const fadeInLeader = screen.getByTestId("climb-leader-climb-early");
+    const fadeInLeaderGroup = screen.getByTestId("climb-leader-group-climb-early");
     const fadeInOpacity = parseFloat(fadeInCallout.style.opacity);
     expect(fadeInOpacity).toBeGreaterThan(0.25);
     expect(fadeInOpacity).toBeLessThan(1.0);
-    expect(parseFloat(fadeInLeader.style.opacity)).toBeCloseTo(fadeInOpacity, 2);
+    expect(parseFloat(fadeInLeaderGroup.style.opacity)).toBeCloseTo(fadeInOpacity, 2);
 
     rerender(
       <TripStageCanvas
@@ -1742,6 +1742,9 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     const fadeOutOpacity = parseFloat(screen.getByTestId("climb-callout-climb-early").style.opacity);
     expect(fadeOutOpacity).toBeGreaterThan(0.01);
     expect(fadeOutOpacity).toBeLessThan(0.8);
+    expect(
+      parseFloat(screen.getByTestId("climb-leader-group-climb-early").style.opacity),
+    ).toBeCloseTo(fadeOutOpacity, 2);
 
     rerender(
       <TripStageCanvas
@@ -1793,8 +1796,23 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     expect(parseFloat(scaledCallout.style.height)).toBe(Math.round(32 * 1.75));
     const anchorDot = screen.getByTestId("climb-anchor-climb-early");
     const leaderLine = screen.getByTestId("climb-leader-climb-early");
+    const leaderSvg = screen.getByTestId("climb-callout-leaders");
+    expect(leaderSvg.getAttribute("viewBox")).toBe("0 0 1280 720");
     expect(anchorDot.getAttribute("cx")).toBe(leaderLine.getAttribute("x1"));
     expect(anchorDot.getAttribute("cy")).toBe(leaderLine.getAttribute("y1"));
+    const x2 = Number(leaderLine.getAttribute("x2"));
+    const y2 = Number(leaderLine.getAttribute("y2"));
+    const pillLeft = parseFloat(scaledCallout.style.left);
+    const pillTop = parseFloat(scaledCallout.style.top);
+    const pillW = parseFloat(scaledCallout.style.width);
+    const pillH = parseFloat(scaledCallout.style.height);
+    expect(x2).toBeGreaterThanOrEqual(pillLeft);
+    expect(x2).toBeLessThanOrEqual(pillLeft + pillW);
+    expect(y2).toBeGreaterThanOrEqual(pillTop);
+    expect(y2).toBeLessThanOrEqual(pillTop + pillH);
+    expect(
+      x2 === pillLeft || x2 === pillLeft + pillW || y2 === pillTop || y2 === pillTop + pillH,
+    ).toBe(true);
     expect(screen.getByTestId("climb-leader-climb-early")).toBeInTheDocument();
     expect(parseFloat(screen.getByTestId("climb-callout-climb-early").style.opacity)).toBeCloseTo(1, 2);
   });
