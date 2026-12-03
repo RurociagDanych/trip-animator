@@ -48,3 +48,23 @@ def test_chapter_card_position_accepts_edges(value: str) -> None:
 def test_chapter_card_position_rejects_other_values(value: object) -> None:
     with pytest.raises(ValidationError):
         RenderSpecV2.model_validate({"chapter_card_position": value})
+
+
+def test_climb_callout_scale_defaults_and_backward_compat() -> None:
+    assert RenderSpecV2().climb_callout_scale == pytest.approx(1.0)
+    assert RenderSpecV2.model_validate({}).climb_callout_scale == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("value", [0.75, 1.0, 1.35, 2.0])
+def test_climb_callout_scale_accepts_values_inside_bounds(value: float) -> None:
+    spec = RenderSpecV2.model_validate({"climb_callout_scale": value})
+    assert spec.climb_callout_scale == pytest.approx(value)
+    assert RenderSpecV2.model_validate(
+        spec.model_dump(mode="json")
+    ).climb_callout_scale == pytest.approx(value)
+
+
+@pytest.mark.parametrize("value", [0.74, 2.01, 0.0, -1.0, math.nan, math.inf, -math.inf])
+def test_climb_callout_scale_rejects_values_outside_bounds(value: float) -> None:
+    with pytest.raises(ValidationError):
+        RenderSpecV2.model_validate({"climb_callout_scale": value})

@@ -1773,6 +1773,28 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       />,
     );
     expect(screen.getByTestId("climb-callout-climb-early")).toBeInTheDocument();
+    expect(screen.getByTestId("climb-anchor-climb-early")).toBeInTheDocument();
+
+    const scaledSpec = { ...alwaysSpec, climb_callout_scale: 1.75 };
+    rerender(
+      <TripStageCanvas
+        stages={[stage]}
+        spec={scaledSpec}
+        progressRatio={0.55}
+        durationS={20}
+        travelDurationS={20}
+        climbs={[earlyClimb]}
+        renderMode="deterministic"
+        exactSize={{ width: 1280, height: 720 }}
+      />,
+    );
+    const scaledCallout = screen.getByTestId("climb-callout-climb-early");
+    expect(scaledCallout.getAttribute("data-callout-scale")).toBe("1.75");
+    expect(parseFloat(scaledCallout.style.height)).toBe(Math.round(32 * 1.75));
+    const anchorDot = screen.getByTestId("climb-anchor-climb-early");
+    const leaderLine = screen.getByTestId("climb-leader-climb-early");
+    expect(anchorDot.getAttribute("cx")).toBe(leaderLine.getAttribute("x1"));
+    expect(anchorDot.getAttribute("cy")).toBe(leaderLine.getAttribute("y1"));
     expect(screen.getByTestId("climb-leader-climb-early")).toBeInTheDocument();
     expect(parseFloat(screen.getByTestId("climb-callout-climb-early").style.opacity)).toBeCloseTo(1, 2);
   });

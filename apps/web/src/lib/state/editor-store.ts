@@ -164,7 +164,8 @@ function inferSpecCoalesceKey(patch: Partial<RenderSpecV2>): string | null {
       key === "marker_color" ||
       key === "terrain_exaggeration" ||
       key === "telemetry_smoothing" ||
-      key === "climb_callout_duration_s"
+      key === "climb_callout_duration_s" ||
+      key === "climb_callout_scale"
     ) {
       return `spec:${key}`;
     }

@@ -825,17 +825,7 @@ describe("Climb callout width and placement with summit names", () => {
     expect(Math.max(...widths)).toBeLessThanOrEqual(200);
   });
 
-  it("places callouts with short summit names exactly where unnamed-width callouts were placed before", () => {
-    const previousRects: Record<string, [string, number, number, number, number][]> = {
-      "1280x720": [["a", 316, 172, 136, 32], ["c", 910, 416, 136, 32]],
-      "1920x1080": [["a", 508, 280, 136, 32], ["b", 667, 340, 136, 32], ["c", 1276, 604, 136, 32]],
-      "1080x1080": [["a", 256, 280, 136, 32], ["b", 381, 340, 136, 32]],
-      "1080x1350": [["a", 256, 361, 136, 32], ["b", 299, 402, 136, 32], ["c", 688, 824, 136, 32]],
-      "1080x1920": [["a", 256, 532, 136, 32], ["b", 299, 590, 136, 32], ["c", 688, 1108, 136, 32]],
-      "720x1280": [["a", 148, 340, 136, 32], ["b", 177, 378, 136, 32], ["c", 436, 782, 136, 32]],
-      "720x900": [["a", 230, 254, 136, 32]],
-      "720x720": [],
-    };
+  it("places callouts with short summit names identically to unnamed-width callouts without overlap", () => {
     for (const preset of RESOLUTION_PRESETS) {
       const { width: w, height: h } = parseResolutionPreset(preset);
       const spec = createDefaultRenderSpecV2();
@@ -846,7 +836,7 @@ describe("Climb callout width and placement with summit names", () => {
       spec.show_finale_poster = true;
       spec.show_climb_callouts = true;
       const evaluated = evaluateTimeline([stage], spec, 0.5);
-      const layout = solveStageLayout({
+      const namedLayout = solveStageLayout({
         stages: [stage],
         spec,
         evaluated,
@@ -862,9 +852,76 @@ describe("Climb callout width and placement with summit names", () => {
           { id: "c", screenX: w * 0.7, screenY: h * 0.6, summitName: "Mortirolo", elevLabel: "1,852 m" },
         ],
       });
-      expect(
-        layout.climbCallouts.map((c) => [c.id, c.rect.x, c.rect.y, c.rect.width, c.rect.height]),
-      ).toEqual(previousRects[preset]);
+      const unnamedLayout = solveStageLayout({
+        stages: [stage],
+        spec,
+        evaluated,
+        viewportW: w,
+        viewportH: h,
+        isPreview: false,
+        hasActivePhoto: true,
+        hasActiveChapterCard: true,
+        hasActiveFinalePoster: true,
+        climbCalloutTargets: [
+          { id: "a", screenX: w * 0.3, screenY: h * 0.3 },
+          { id: "b", screenX: w * 0.34, screenY: h * 0.33 },
+          { id: "c", screenX: w * 0.7, screenY: h * 0.6 },
+        ],
+      });
+      expect(namedLayout.climbCallouts).toEqual(unnamedLayout.climbCallouts);
+      for (let i = 0; i < namedLayout.climbCallouts.length; i++) {
+        for (let j = i + 1; j < namedLayout.climbCallouts.length; j++) {
+          expect(
+            rectsIntersect(namedLayout.climbCallouts[i]!.rect, namedLayout.climbCallouts[j]!.rect),
+          ).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("scales summit callouts proportionally and prevents inter-pill overlaps across clustered anchors", () => {
+    const clusterTargets = Array.from({ length: 6 }, (_, idx) => ({
+      id: `s-${idx + 1}`,
+      screenX: 600 + (idx % 3) * 22,
+      screenY: 340 + Math.floor(idx / 3) * 18,
+      summitName: `Peak ${idx + 1}`,
+      elevLabel: `${2100 + idx * 90} m`,
+    }));
+    for (const scale of [0.75, 1.0, 2.0]) {
+      const spec = createDefaultRenderSpecV2();
+      spec.camera_mode = "fit-track";
+      spec.resolution = "1280x720";
+      spec.show_climb_callouts = true;
+      spec.climb_callout_scale = scale;
+      const evaluated = evaluateTimeline([stage], spec, 0.5);
+      const layout = solveStageLayout({
+        stages: [stage],
+        spec,
+        evaluated,
+        viewportW: 1280,
+        viewportH: 720,
+        isPreview: false,
+        hasActivePhoto: false,
+        hasActiveChapterCard: false,
+        hasActiveFinalePoster: false,
+        climbCalloutTargets: clusterTargets,
+      });
+      expect(layout.climbCallouts.length).toBe(6);
+      for (const slot of layout.climbCallouts) {
+        expect(slot.scale).toBeCloseTo(scale, 5);
+        expect(slot.rect.height).toBe(Math.round(32 * scale));
+        expect(slot.rect.x).toBeGreaterThanOrEqual(12);
+        expect(slot.rect.y).toBeGreaterThanOrEqual(12);
+        expect(slot.rect.x + slot.rect.width).toBeLessThanOrEqual(1280 - 12);
+        expect(slot.rect.y + slot.rect.height).toBeLessThanOrEqual(720 - 12);
+      }
+      for (let i = 0; i < layout.climbCallouts.length; i++) {
+        for (let j = i + 1; j < layout.climbCallouts.length; j++) {
+          expect(
+            rectsIntersect(layout.climbCallouts[i]!.rect, layout.climbCallouts[j]!.rect, 4),
+          ).toBe(false);
+        }
+      }
     }
   });
 

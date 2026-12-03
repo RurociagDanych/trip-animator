@@ -2566,29 +2566,74 @@ export function TripStageCanvas({
                           slot.rect.y + slot.rect.height,
                           Math.max(slot.rect.y, slot.anchorY),
                         );
-                        const opacity = climbOpacityById.get(slot.id) ?? 1;
+                        const opacity = Number((climbOpacityById.get(slot.id) ?? 1).toFixed(3));
+                        const leaderStrokeWidth = Number(
+                          Math.max(1.25, Math.min(2.5, 1.5 * Math.sqrt(slot.scale))).toFixed(2),
+                        );
+                        const anchorRadius = Number(
+                          Math.max(2.75, Math.min(5, 3.5 * Math.sqrt(slot.scale))).toFixed(2),
+                        );
                         return (
-                          <line
-                            key={slot.id}
-                            data-testid={`climb-leader-${slot.id}`}
-                            x1={slot.anchorX}
-                            y1={slot.anchorY}
-                            x2={edgeX}
-                            y2={edgeY}
-                            stroke="rgba(251, 146, 60, 0.85)"
-                            strokeWidth="1.5"
-                            style={{ opacity: Number(opacity.toFixed(3)) }}
-                          />
+                          <g key={slot.id}>
+                            <line
+                              x1={slot.anchorX}
+                              y1={slot.anchorY}
+                              x2={edgeX}
+                              y2={edgeY}
+                              stroke="rgba(13, 19, 25, 0.72)"
+                              strokeWidth={leaderStrokeWidth + 1.5}
+                              strokeLinecap="round"
+                              style={{ opacity }}
+                            />
+                            <line
+                              data-testid={`climb-leader-${slot.id}`}
+                              x1={slot.anchorX}
+                              y1={slot.anchorY}
+                              x2={edgeX}
+                              y2={edgeY}
+                              stroke="rgba(251, 146, 60, 0.92)"
+                              strokeWidth={leaderStrokeWidth}
+                              strokeLinecap="round"
+                              style={{ opacity }}
+                            />
+                            <circle
+                              cx={slot.anchorX}
+                              cy={slot.anchorY}
+                              r={anchorRadius + 1.25}
+                              fill="none"
+                              stroke="rgba(13, 19, 25, 0.72)"
+                              strokeWidth={1.25}
+                              style={{ opacity }}
+                            />
+                            <circle
+                              data-testid={`climb-anchor-${slot.id}`}
+                              cx={slot.anchorX}
+                              cy={slot.anchorY}
+                              r={anchorRadius}
+                              fill="#f97316"
+                              stroke="#ffffff"
+                              strokeWidth={1.5}
+                              style={{ opacity }}
+                            />
+                          </g>
                         );
                       })}
                     </svg>
                     {renderedSlots.map((slot) => {
                       const climb = climbById.get(slot.id)!;
                       const opacity = climbOpacityById.get(slot.id) ?? 1;
+                      const s = slot.scale;
+                      const fontSizePx = Math.max(7, Math.round(9 * s * 10) / 10);
+                      const iconSizePx = Math.max(8, Math.round(10 * s));
+                      const gapPx = Math.max(2, Math.round(4 * s));
+                      const padXPx = Math.max(4, Math.round(6 * s));
+                      const padYPx = Math.max(2, Math.round(2 * s));
+                      const radiusPx = Math.max(3, Math.round(4 * s));
                       return (
                         <div
                           key={slot.id}
                           data-testid={`climb-callout-${slot.id}`}
+                          data-callout-scale={s.toFixed(2)}
                           className="absolute flex items-center"
                           style={{
                             left: `${slot.rect.x}px`,
@@ -2598,9 +2643,20 @@ export function TripStageCanvas({
                             opacity: Number(opacity.toFixed(3)),
                           }}
                         >
-                          <div className="inline-flex w-full items-center gap-1 rounded border border-orange-400/60 bg-canvas/92 px-1.5 py-0.5 text-[9px] font-semibold text-ink shadow-md backdrop-blur-sm">
+                          <div
+                            className="inline-flex h-full w-full items-center overflow-hidden border border-orange-400/60 bg-canvas/92 font-semibold text-ink shadow-md backdrop-blur-sm"
+                            style={{
+                              fontSize: `${fontSizePx}px`,
+                              lineHeight: 1.2,
+                              gap: `${gapPx}px`,
+                              paddingInline: `${padXPx}px`,
+                              paddingBlock: `${padYPx}px`,
+                              borderRadius: `${radiusPx}px`,
+                            }}
+                          >
                             <Mountain
-                              className="h-2.5 w-2.5 shrink-0 text-orange-400"
+                              className="shrink-0 text-orange-400"
+                              style={{ width: `${iconSizePx}px`, height: `${iconSizePx}px` }}
                               aria-hidden="true"
                             />
                             <span className="min-w-0 flex-1 truncate">{climb.summitName}</span>

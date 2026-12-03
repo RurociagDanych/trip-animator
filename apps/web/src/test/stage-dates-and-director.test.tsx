@@ -596,8 +596,17 @@ describe("Per-stage camera focus UI, InspectorPanel climb tag duration, and edit
     );
 
     const controls = screen.getByTestId("climb-callout-duration-controls");
+    expect(screen.getByLabelText("Show summit callouts")).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Show climb & summit callouts/i)).not.toBeInTheDocument();
     expect(controls).toHaveTextContent("Tag display duration");
     expect(controls).toHaveTextContent("4s");
+    expect(controls).toHaveTextContent("Tag scale");
+    expect(controls).toHaveTextContent("1.00×");
+    expect(screen.queryByRole("button", { name: "Reset summit tag scale" })).not.toBeInTheDocument();
+
+    const scaleSlider = screen.getByLabelText("Summit tag scale");
+    fireEvent.change(scaleSlider, { target: { value: "1.65" } });
+    expect(onUpdateSpec).toHaveBeenCalledWith({ climb_callout_scale: 1.65 });
 
     const slider = screen.getByLabelText("Climb tag display duration");
     fireEvent.change(slider, { target: { value: "7.5" } });
@@ -613,7 +622,7 @@ describe("Per-stage camera focus UI, InspectorPanel climb tag duration, and edit
         <InspectorPanel
           projectId="proj-1"
           section="route"
-          spec={{ ...spec, climb_callout_duration_s: 0 }}
+          spec={{ ...spec, climb_callout_duration_s: 0, climb_callout_scale: 1.65 }}
           stageCount={1}
           onSelectSection={vi.fn()}
           onUpdateSpec={onUpdateSpec}
@@ -625,6 +634,9 @@ describe("Per-stage camera focus UI, InspectorPanel climb tag duration, and edit
     expect(screen.getByRole("button", { name: "Always" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Always" }));
     expect(onUpdateSpec).toHaveBeenCalledWith({ climb_callout_duration_s: 4.0 });
+    const resetScaleBtn = screen.getByRole("button", { name: "Reset summit tag scale" });
+    fireEvent.click(resetScaleBtn);
+    expect(onUpdateSpec).toHaveBeenCalledWith({ climb_callout_scale: 1.0 });
 
     rerender(
       <QueryClientProvider client={qc}>

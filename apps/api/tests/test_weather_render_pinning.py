@@ -27,7 +27,7 @@ _WEATHER_SPEC: dict[str, Any] = {
     "statistics_panels": [{"metrics": ["speed", "weather-temperature"]}]
 }
 _PLAIN_SPEC: dict[str, Any] = {"statistics_panels": [{"metrics": ["speed", "elevation"]}]}
-_GOLDEN_PLAIN_HASH = "ee7e9bae9feb64e3f54326d549ce63f3fe6e0d76577e9ea04876218f7c0d7034"
+_GOLDEN_PLAIN_HASH = "a21c694b6707a24d4abf12a1f0b26cb811a6f24f6d52f36e32065a6b27c7cd27"
 
 
 @pytest.fixture(params=["sqlite", pytest.param("postgres", marks=pytest.mark.postgres)])
