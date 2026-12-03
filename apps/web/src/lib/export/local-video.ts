@@ -1,16 +1,23 @@
-/** Probes browser support and encodes local MP4 exports. */
-import { BufferTarget, canEncodeVideo, CanvasSource, Mp4OutputFormat, Output, QUALITY_HIGH } from "mediabunny";
+import { BufferTarget, canEncodeVideo, CanvasSource, Mp4OutputFormat, Output, Quality } from "mediabunny";
 
 type Encoding = "hardware-preferred" | "browser-default";
 
+export const LOCAL_VIDEO_KEYFRAME_INTERVAL_S = 2;
+
 const SOFTWARE_RENDERER = /swiftshader|llvmpipe|softpipe|software rasterizer|microsoft basic render/i;
 
+export function computeLocalVideoBitrate(width: number, height: number, fps: number): number {
+  if (![width, height, fps].every((value) => Number.isFinite(value) && value > 0)) return 2_000_000;
+  const areaScale = (width * height) / (1080 * 1350);
+  const fpsScale = Math.pow(fps / 30, 0.75);
+  const rounded = Math.round((16_000_000 * areaScale * fpsScale) / 100_000) * 100_000;
+  return Math.min(40_000_000, Math.max(2_000_000, rounded));
+}
 
 function hardwareAcceleration(encoding: Encoding) {
   return encoding === "hardware-preferred" ? "prefer-hardware" : "no-preference";
 }
 
-/** Checks accelerated WebGL and H.264 encoding support without asserting hardware certainty. */
 export async function probeLocalVideo(size: {
   width: number;
   height: number;
@@ -59,7 +66,8 @@ export async function probeLocalVideo(size: {
         width: size.width,
         height: size.height,
         frameRate: size.fps,
-        quality: QUALITY_HIGH,
+        quality: new Quality({ bitrate: computeLocalVideoBitrate(size.width, size.height, size.fps), bitrateMode: "variable" }),
+        latencyMode: "quality",
         hardwareAcceleration: hardwareAcceleration(encoding),
       })) return { supported: true, encoding };
     }
@@ -69,7 +77,6 @@ export async function probeLocalVideo(size: {
   return { supported: false, reason: "H.264 video encoding is unavailable at this resolution and frame rate." };
 }
 
-/** Encodes rendered canvas frames to an in-memory H.264 MP4, honoring cancellation. */
 export async function encodeLocalVideo(options: {
   canvas: HTMLCanvasElement;
   fps: number;
@@ -95,7 +102,9 @@ export async function encodeLocalVideo(options: {
   });
   const source = new CanvasSource(canvas, {
     codec: "avc",
-    bitrate: QUALITY_HIGH,
+    quality: new Quality({ bitrate: computeLocalVideoBitrate(canvas.width, canvas.height, fps), bitrateMode: "variable" }),
+    latencyMode: "quality",
+    keyFrameInterval: LOCAL_VIDEO_KEYFRAME_INTERVAL_S,
     hardwareAcceleration: hardwareAcceleration(encoding),
   });
   output.addVideoTrack(source, { frameRate: fps });
@@ -113,7 +122,7 @@ export async function encodeLocalVideo(options: {
       checkAborted();
       await Promise.race([renderFrame(index), canceled]);
       checkAborted();
-      await Promise.race([source.add(index / fps, 1 / fps, { keyFrame: index === 0 }), canceled]);
+      await Promise.race([source.add(index / fps, 1 / fps), canceled]);
       onProgress(index + 1);
     }
     checkAborted();

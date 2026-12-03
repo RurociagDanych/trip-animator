@@ -12,7 +12,6 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("mediabunny", () => ({
   canEncodeVideo: mocks.canEncodeVideo,
-  QUALITY_HIGH: Symbol("high"),
   BufferTarget: class {
     buffer = new Uint8Array([0, 0, 0, 24, 102, 116, 121, 112]).buffer;
   },
@@ -37,11 +36,14 @@ vi.mock("mediabunny", () => ({
     cancel = mocks.cancel;
   },
   Quality: class {
-    constructor() {}
+    options: unknown;
+    constructor(options: unknown) {
+      this.options = options;
+    }
   },
 }));
 
-import { encodeLocalVideo, probeLocalVideo } from "../lib/export/local-video";
+import { computeLocalVideoBitrate, encodeLocalVideo, probeLocalVideo } from "../lib/export/local-video";
 
 const renderer = "Accelerated Test GPU";
 const loseContext = vi.fn();
@@ -95,6 +97,8 @@ describe("probeLocalVideo", () => {
       width: 1280,
       height: 720,
       frameRate: 30,
+      quality: { options: { bitrate: computeLocalVideoBitrate(1280, 720, 30), bitrateMode: "variable" } },
+      latencyMode: "quality",
       hardwareAcceleration: "prefer-hardware",
     }));
     expect(loseContext).toHaveBeenCalledOnce();
@@ -133,6 +137,31 @@ describe("probeLocalVideo", () => {
   });
 });
 
+describe("computeLocalVideoBitrate", () => {
+  it("returns 16 Mbps at the 1080x1350 30 fps baseline", () => {
+    expect(computeLocalVideoBitrate(1080, 1350, 30)).toBe(16_000_000);
+  });
+
+  it("scales linearly with pixel area", () => {
+    expect(computeLocalVideoBitrate(1920, 1080, 30)).toBe(22_800_000);
+  });
+
+  it("scales sublinearly with frame rate", () => {
+    expect(computeLocalVideoBitrate(1080, 1350, 60)).toBe(26_900_000);
+  });
+
+  it("returns the minimum for non-finite or non-positive inputs", () => {
+    expect(computeLocalVideoBitrate(Number.NaN, 1350, 30)).toBe(2_000_000);
+    expect(computeLocalVideoBitrate(1080, 0, 30)).toBe(2_000_000);
+    expect(computeLocalVideoBitrate(1080, 1350, -30)).toBe(2_000_000);
+  });
+
+  it("clamps to the minimum and maximum", () => {
+    expect(computeLocalVideoBitrate(64, 64, 30)).toBe(2_000_000);
+    expect(computeLocalVideoBitrate(3840, 2160, 60)).toBe(40_000_000);
+  });
+});
+
 describe("encodeLocalVideo", () => {
   const canvas = document.createElement("canvas");
   canvas.width = 640;
@@ -153,12 +182,18 @@ describe("encodeLocalVideo", () => {
 
     expect(rendered).toEqual([0, 1, 2]);
     expect(mocks.sourceAdds).toEqual([
-      [0, 0.5, { keyFrame: true }],
-      [0.5, 0.5, { keyFrame: false }],
-      [1, 0.5, { keyFrame: false }],
+      [0, 0.5, undefined],
+      [0.5, 0.5, undefined],
+      [1, 0.5, undefined],
     ]);
     expect(progress).toEqual([1, 2, 3]);
-    expect(mocks.sourceOptions[0]).toMatchObject({ codec: "avc", hardwareAcceleration: "prefer-hardware" });
+    expect(mocks.sourceOptions[0]).toMatchObject({
+      codec: "avc",
+      quality: { options: { bitrate: computeLocalVideoBitrate(640, 360, 2), bitrateMode: "variable" } },
+      latencyMode: "quality",
+      keyFrameInterval: 2,
+      hardwareAcceleration: "prefer-hardware",
+    });
     expect(blob.type).toBe("video/mp4");
     expect(blob.size).toBeGreaterThan(0);
     expect(mocks.finalize).toHaveBeenCalledOnce();
