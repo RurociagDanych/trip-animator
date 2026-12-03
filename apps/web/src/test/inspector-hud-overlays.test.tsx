@@ -50,7 +50,7 @@ describe("Inspector overlay controls", () => {
     for (const name of OVERLAY_TOGGLES) {
       expect(screen.queryByRole("checkbox", { name })).not.toBeInTheDocument();
     }
-    expect(screen.getByLabelText(/Show climb & summit callouts/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Show summit callouts/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Show transfer arcs/i)).toBeInTheDocument();
   });
 

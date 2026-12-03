@@ -1,4 +1,5 @@
 import {
+  type ClimbCategory,
   type ColorByMode,
   type PanelPosition,
   type PhotoCardStyle,
@@ -6,6 +7,7 @@ import {
   type StatisticMetric,
   type StatisticsPanelConfig,
   panelUsesWeatherMetric,
+  resolveClimbCalloutScale,
 } from "../api/types";
 import type {
   ClimbProgressMarker,
@@ -13,7 +15,7 @@ import type {
   EvaluatedTimelineState,
   TimelineStage,
 } from "./timeline";
-import { CLIMB_CALLOUT_MIN_W, estimateClimbCalloutWidth } from "./climb-names";
+import { CATEGORY_RANK, CLIMB_CALLOUT_MIN_W, estimateClimbCalloutWidth } from "./climb-names";
 import { formatElevation } from "./format";
 import { formatMapAttributionCredits } from "./map-attribution";
 import { MAX_WEATHER_LABEL_CHARS } from "./weather";
@@ -24,6 +26,7 @@ export interface ClimbCalloutTarget {
   screenY: number;
   summitName?: string | null;
   elevLabel?: string;
+  category?: ClimbCategory;
 }
 
 export interface Rect {
@@ -61,6 +64,7 @@ export interface ClimbCalloutSlot {
   rect: Rect;
   anchorX: number;
   anchorY: number;
+  scale: number;
 }
 
 export interface HudPlacement {
@@ -129,6 +133,35 @@ export function rectIntersectionArea(a: Rect, b: Rect): number {
   const xOverlap = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
   const yOverlap = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
   return xOverlap * yOverlap;
+}
+
+export function leaderEndpointForRect(
+  rect: Rect,
+  anchorX: number,
+  anchorY: number,
+): [number, number] {
+  const edgeX = Math.min(rect.x + rect.width, Math.max(rect.x, anchorX));
+  const edgeY = Math.min(rect.y + rect.height, Math.max(rect.y, anchorY));
+  return [edgeX, edgeY];
+}
+
+function segmentsProperlyIntersect(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const orient = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+  return ((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0));
 }
 
 export function clampRectToViewport(
@@ -1499,6 +1532,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
             screenY: scr.y,
             summitName: c.summitName,
             elevLabel: formatElevation(c.summitElevM, spec.units),
+            category: c.category,
           });
         }
       }
@@ -1506,7 +1540,13 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   }
 
   if (calloutTargets.length > 0) {
-    const pillH = 32;
+    const BASE_CALLOUT_HEIGHT = 32;
+    const ANCHOR_KEEPOUT_PENALTY = 240;
+    const LEADER_CROSSING_PENALTY = 420;
+    const calloutScale = resolveClimbCalloutScale(spec.climb_callout_scale);
+    const pillH = Math.round(BASE_CALLOUT_HEIGHT * calloutScale);
+    const staticGap = 6;
+    const pillGap = Math.max(6, Math.round(8 * Math.min(1.5, calloutScale)));
     const staticObstacles: Rect[] = [];
     staticObstacles.push(...placedHudRects);
     if (resolvedColorLegend) staticObstacles.push(resolvedColorLegend.rect);
@@ -1515,25 +1555,124 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     if (resolvedFinalePoster) staticObstacles.push(resolvedFinalePoster.rect);
     staticObstacles.push(...cornerObstacles);
 
-    for (const target of calloutTargets) {
-      const pillW = target.summitName
+    const anchorKeepoutRadius = Math.max(8, Math.round(9 * Math.min(1.4, calloutScale)));
+    const cardinalDirs: readonly [number, number][] = [
+      [0, -1],
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+    ];
+    const radialDirs: readonly [number, number][] = [
+      [0, -1],
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [Math.SQRT1_2, -Math.SQRT1_2],
+      [-Math.SQRT1_2, -Math.SQRT1_2],
+      [Math.SQRT1_2, Math.SQRT1_2],
+      [-Math.SQRT1_2, Math.SQRT1_2],
+    ];
+    const ringMultipliers = [1, 2, 3, 4];
+    const maxGridLeaderLen = Math.max(240, Math.round(Math.min(safeW, safeH) * 0.65));
+
+    const orderedTargets = calloutTargets
+      .map((target, index) => ({
+        target,
+        index,
+        rank: target.category ? CATEGORY_RANK[target.category] : 5,
+      }))
+      .sort((a, b) => a.rank - b.rank || a.index - b.index)
+      .map((entry) => entry.target);
+
+    const placedLeaders: { ax: number; ay: number; ex: number; ey: number }[] = [];
+
+    const isValidCandidate = (cand: Rect): boolean => {
+      for (const obs of staticObstacles) {
+        if (rectsIntersect(cand, obs, staticGap)) {
+          return false;
+        }
+      }
+      for (const placed of resolvedClimbCallouts) {
+        if (rectsIntersect(cand, placed.rect, pillGap)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const scoreCandidate = (
+      cand: Rect,
+      anchorX: number,
+      anchorY: number,
+      dirPenalty: number,
+    ): { score: number; hasPenalty: boolean; edgeX: number; edgeY: number; leaderLen: number } => {
+      const [edgeX, edgeY] = leaderEndpointForRect(cand, anchorX, anchorY);
+      const leaderLen = Math.hypot(edgeX - anchorX, edgeY - anchorY);
+      const centerDist = Math.hypot(
+        cand.x + cand.width / 2 - anchorX,
+        cand.y + cand.height / 2 - anchorY,
+      );
+      let score = leaderLen * 2.2 + centerDist * 0.45 + dirPenalty;
+      let hasPenalty = false;
+      for (const other of calloutTargets) {
+        if (
+          other.screenX >= cand.x - anchorKeepoutRadius &&
+          other.screenX <= cand.x + cand.width + anchorKeepoutRadius &&
+          other.screenY >= cand.y - anchorKeepoutRadius &&
+          other.screenY <= cand.y + cand.height + anchorKeepoutRadius
+        ) {
+          score += ANCHOR_KEEPOUT_PENALTY;
+          hasPenalty = true;
+        }
+      }
+      for (const placed of placedLeaders) {
+        if (
+          segmentsProperlyIntersect(
+            anchorX,
+            anchorY,
+            edgeX,
+            edgeY,
+            placed.ax,
+            placed.ay,
+            placed.ex,
+            placed.ey,
+          )
+        ) {
+          score += LEADER_CROSSING_PENALTY;
+          hasPenalty = true;
+        }
+      }
+      return { score, hasPenalty, edgeX, edgeY, leaderLen };
+    };
+
+    for (const target of orderedTargets) {
+      const basePillW = target.summitName
         ? estimateClimbCalloutWidth(target.summitName, target.elevLabel ?? "")
         : CLIMB_CALLOUT_MIN_W;
-      const offsets: [number, number][] = [
-        [-pillW / 2, -pillH - 12],
-        [14, -pillH / 2],
-        [-pillW - 14, -pillH / 2],
-        [-pillW / 2, 14],
-      ];
-      let chosenRect: Rect | null = null;
-      let bestScore = Infinity;
+      const pillW = Math.round(basePillW * calloutScale);
+      if (pillW > safeW - EDGE_MARGIN * 2 || pillH > safeH - EDGE_MARGIN * 2) {
+        continue;
+      }
 
-      for (let i = 0; i < offsets.length; i++) {
-        const [ox, oy] = offsets[i]!;
+      const baseGap = Math.max(12, Math.round(12 * Math.min(1.5, calloutScale)));
+      const ringStep = Math.max(pillH + pillGap, Math.round(28 * calloutScale));
+      let chosenRect: Rect | null = null;
+      let chosenEdgeX = target.screenX;
+      let chosenEdgeY = target.screenY;
+      let bestScore = Infinity;
+      let bestHasPenalty = true;
+
+      for (let dIdx = 0; dIdx < cardinalDirs.length; dIdx++) {
+        const [dx, dy] = cardinalDirs[dIdx]!;
+        const gap = dx !== 0 ? Math.round(14 * Math.min(1.5, calloutScale)) : baseGap;
+        const rawX =
+          target.screenX + dx * (gap + (dx !== 0 ? pillW / 2 : 0)) - pillW / 2;
+        const rawY =
+          target.screenY + dy * (gap + (dy !== 0 ? pillH / 2 : 0)) - pillH / 2;
         const cand = clampRectToViewport(
           {
-            x: target.screenX + ox,
-            y: target.screenY + oy,
+            x: rawX,
+            y: rawY,
             width: pillW,
             height: pillH,
           },
@@ -1541,29 +1680,124 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
           safeH,
           EDGE_MARGIN,
         );
-        let score = i * 4;
-        for (const obs of staticObstacles) {
-          if (rectsIntersect(cand, obs, 6)) {
-            score += 2000 + rectIntersectionArea(cand, obs);
-          }
+        if (!isValidCandidate(cand)) {
+          continue;
         }
-        for (const placed of resolvedClimbCallouts) {
-          if (rectsIntersect(cand, placed.rect, 6)) {
-            score += 1500 + rectIntersectionArea(cand, placed.rect);
-          }
-        }
-        if (score < bestScore) {
-          bestScore = score;
+        const evaluated = scoreCandidate(cand, target.screenX, target.screenY, dIdx * 3);
+        if (evaluated.score < bestScore) {
+          bestScore = evaluated.score;
+          bestHasPenalty = evaluated.hasPenalty;
           chosenRect = cand;
+          chosenEdgeX = evaluated.edgeX;
+          chosenEdgeY = evaluated.edgeY;
         }
       }
 
-      if (chosenRect && bestScore < 1500) {
+      if (!chosenRect || bestHasPenalty) {
+        for (let rIdx = 0; rIdx < ringMultipliers.length; rIdx++) {
+          const ringRadius = baseGap + ringMultipliers[rIdx]! * ringStep;
+          let foundCleanInRing = false;
+          for (let dIdx = 0; dIdx < radialDirs.length; dIdx++) {
+            const [dx, dy] = radialDirs[dIdx]!;
+            const rawX =
+              target.screenX +
+              dx * (ringRadius + (Math.abs(dx) > 1e-4 ? pillW / 2 : 0)) -
+              pillW / 2;
+            const rawY =
+              target.screenY +
+              dy * (ringRadius + (Math.abs(dy) > 1e-4 ? pillH / 2 : 0)) -
+              pillH / 2;
+            const cand = clampRectToViewport(
+              {
+                x: rawX,
+                y: rawY,
+                width: pillW,
+                height: pillH,
+              },
+              safeW,
+              safeH,
+              EDGE_MARGIN,
+            );
+            if (!isValidCandidate(cand)) {
+              continue;
+            }
+            const evaluated = scoreCandidate(
+              cand,
+              target.screenX,
+              target.screenY,
+              dIdx * 3 + (rIdx + 1) * 6,
+            );
+            if (!evaluated.hasPenalty) {
+              foundCleanInRing = true;
+            }
+            if (evaluated.score < bestScore) {
+              bestScore = evaluated.score;
+              chosenRect = cand;
+              chosenEdgeX = evaluated.edgeX;
+              chosenEdgeY = evaluated.edgeY;
+            }
+          }
+          if (foundCleanInRing) {
+            break;
+          }
+        }
+      }
+
+      if (!chosenRect) {
+        const usableW = safeW - EDGE_MARGIN * 2 - pillW;
+        const usableH = safeH - EDGE_MARGIN * 2 - pillH;
+        const gridCols =
+          usableW <= 0
+            ? 1
+            : Math.min(4, Math.max(usableW >= 32 ? 3 : 2, Math.floor(usableW / Math.max(60, pillW)) + 1));
+        const gridRows =
+          usableH <= 0
+            ? 1
+            : Math.min(
+                5,
+                Math.max(usableH >= 32 ? 3 : 2, Math.floor(usableH / Math.max(44, pillH + pillGap)) + 1),
+              );
+        for (let gy = 0; gy < gridRows; gy++) {
+          const y =
+            gridRows === 1
+              ? EDGE_MARGIN
+              : Math.round(EDGE_MARGIN + (usableH * gy) / (gridRows - 1));
+          for (let gx = 0; gx < gridCols; gx++) {
+            const x =
+              gridCols === 1
+                ? EDGE_MARGIN
+                : Math.round(EDGE_MARGIN + (usableW * gx) / (gridCols - 1));
+            const cand: Rect = { x, y, width: pillW, height: pillH };
+            if (!isValidCandidate(cand)) {
+              continue;
+            }
+            const evaluated = scoreCandidate(cand, target.screenX, target.screenY, 80);
+            if (evaluated.leaderLen > maxGridLeaderLen) {
+              continue;
+            }
+            if (evaluated.score < bestScore) {
+              bestScore = evaluated.score;
+              chosenRect = cand;
+              chosenEdgeX = evaluated.edgeX;
+              chosenEdgeY = evaluated.edgeY;
+            }
+          }
+        }
+      }
+
+      if (chosenRect) {
         resolvedClimbCallouts.push({
           id: target.id,
           rect: chosenRect,
           anchorX: target.screenX,
           anchorY: target.screenY,
+          scale: calloutScale,
+        });
+        placedLeaders.push({
+          ax: target.screenX,
+          ay: target.screenY,
+          ex: chosenEdgeX,
+          ey: chosenEdgeY,
         });
       }
     }

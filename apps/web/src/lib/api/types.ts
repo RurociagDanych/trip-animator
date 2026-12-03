@@ -385,6 +385,7 @@ export interface RenderSpecV2 {
   show_finale_poster: boolean;
   show_climb_callouts: boolean;
   climb_callout_duration_s: number;
+  climb_callout_scale: number;
   photo_card_style: PhotoCardStyle;
   telemetry_smoothing: number;
 }
@@ -1170,6 +1171,7 @@ export function createDefaultRenderSpecV2(): RenderSpecV2 {
     show_finale_poster: false,
     show_climb_callouts: true,
     climb_callout_duration_s: 4.0,
+    climb_callout_scale: CLIMB_CALLOUT_SCALE_DEFAULT,
     photo_card_style: "corner",
     telemetry_smoothing: 5,
   };
@@ -1203,6 +1205,20 @@ const VALID_STAGE_FOCUS_MODE_SET = new Set<StageFocusMode>(["auto", "close", "st
 export const OVERLAY_SCALE_MIN = 0.5;
 export const OVERLAY_SCALE_MAX = 2.0;
 export const OVERLAY_SCALE_STEP = 0.1;
+
+export const CLIMB_CALLOUT_SCALE_MIN = 0.75;
+export const CLIMB_CALLOUT_SCALE_MAX = 2.0;
+export const CLIMB_CALLOUT_SCALE_DEFAULT = 1.0;
+export const CLIMB_CALLOUT_SCALE_STEP = 0.05;
+
+export function resolveClimbCalloutScale(value: unknown): number {
+  return clampFinite(
+    value,
+    CLIMB_CALLOUT_SCALE_MIN,
+    CLIMB_CALLOUT_SCALE_MAX,
+    CLIMB_CALLOUT_SCALE_DEFAULT,
+  );
+}
 
 function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
   if (typeof value !== "number" || !Number.isFinite(value)) {
@@ -1470,6 +1486,7 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
     30,
     defaults.climb_callout_duration_s,
   );
+  const climbCalloutScale = resolveClimbCalloutScale(raw.climb_callout_scale);
   const stageCameraOverrides: Record<string, StageCameraOverride> = {};
   if (raw.stage_camera_overrides && typeof raw.stage_camera_overrides === "object") {
     for (const [stageId, rawOverride] of Object.entries(raw.stage_camera_overrides)) {
@@ -1552,6 +1569,7 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
         ? raw.show_climb_callouts
         : defaults.show_climb_callouts,
     climb_callout_duration_s: climbCalloutDurationS,
+    climb_callout_scale: climbCalloutScale,
     photo_card_style: photoCardStyle,
     telemetry_smoothing: telemetrySmoothing,
     stage_colors: raw.stage_colors ? { ...raw.stage_colors } : {},

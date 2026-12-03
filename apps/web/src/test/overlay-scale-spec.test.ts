@@ -45,3 +45,22 @@ describe("chapter_card_position normalization", () => {
     }
   });
 });
+
+describe("climb_callout_scale normalization", () => {
+  it("defaults to 1 on a new spec and on a stored spec without the field", () => {
+    expect(createDefaultRenderSpecV2().climb_callout_scale).toBe(1);
+    expect(normalizeRenderSpecV2({ show_climb_callouts: true }).climb_callout_scale).toBe(1);
+  });
+
+  it("keeps values inside 0.75 to 2.0 and clamps out-of-range values", () => {
+    expect(normalizeRenderSpecV2({ climb_callout_scale: 1.45 }).climb_callout_scale).toBe(1.45);
+    expect(normalizeRenderSpecV2({ climb_callout_scale: 0.2 }).climb_callout_scale).toBe(0.75);
+    expect(normalizeRenderSpecV2({ climb_callout_scale: 5.0 }).climb_callout_scale).toBe(2.0);
+  });
+
+  it("falls back to 1 for non-numeric and non-finite values", () => {
+    for (const bad of ["big", null, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(normalizeRenderSpecV2({ climb_callout_scale: bad } as never).climb_callout_scale).toBe(1);
+    }
+  });
+});
