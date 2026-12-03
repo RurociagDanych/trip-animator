@@ -30,6 +30,8 @@ services:
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
       GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      POSTGRES_DB: ${POSTGRES_DB:-trip_animator}
+      GRAFANA_PG_COSTS_PASSWORD: ${GRAFANA_PG_COSTS_PASSWORD:-}
     ports:
       - "127.0.0.1:${GRAFANA_LOCAL_PORT:-3001}:3000"
     volumes:
@@ -39,6 +41,7 @@ services:
     secrets:
       - grafana_admin_password
     networks:
+      - backend
       - observability
       - grafana_access
 

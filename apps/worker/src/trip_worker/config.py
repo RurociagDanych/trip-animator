@@ -64,6 +64,7 @@ class WorkerSettings(BaseSettings):
     max_total_manifest_points: int = Field(default=36_000, ge=500, le=1_000_000)
     chromium_no_sandbox: bool = False
     worker_local_spa_dir: str | None = None
+    cost_local_render_hour_usd: float = Field(default=0.0, ge=0.0, le=1000.0)
 
     @property
     def resolved_tile_cache_dir(self) -> Path | None:

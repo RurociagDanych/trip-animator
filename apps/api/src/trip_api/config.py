@@ -126,6 +126,13 @@ class Settings(BaseSettings):
     rate_limit_retention_hours: int = Field(default=24, ge=1, le=8760)
     metrics_token: str = ""
 
+    cost_aws_lambda_gb_second_usd: float = Field(default=0.0000166667, ge=0.0, le=1.0)
+    cost_aws_lambda_request_usd: float = Field(default=0.0000002, ge=0.0, le=1.0)
+    cost_aws_sfn_transition_usd: float = Field(default=0.000025, ge=0.0, le=1.0)
+    cost_aws_lambda_default_memory_mb: int = Field(default=10240, ge=128, le=65536)
+    cost_local_render_hour_usd: float = Field(default=0.0, ge=0.0, le=1000.0)
+    cost_weather_record_usd: float = Field(default=0.0001, ge=0.0, le=1.0)
+
     rate_limit_login_max: int = 10
     rate_limit_login_account_max: int = 10
     rate_limit_login_window_s: int = 60

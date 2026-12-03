@@ -26,9 +26,27 @@ case "$flag" in
       exit 1
     fi
     export GRAFANA_ADMIN_PASSWORD
+    pg_costs_pw_file=$(dirname -- "$env_file")/secrets/grafana_pg_costs_password
+    if [[ ! -s "$pg_costs_pw_file" ]]; then
+      mkdir -p "$(dirname -- "$pg_costs_pw_file")"
+      umask 077
+      openssl rand -hex 24 > "$pg_costs_pw_file"
+    fi
+    GRAFANA_PG_COSTS_PASSWORD=$(<"$pg_costs_pw_file")
+    export GRAFANA_PG_COSTS_PASSWORD
     if [[ -z "${COMPOSE_PROJECT_NAME:-}" ]]; then
       COMPOSE_PROJECT_NAME=$("${base[@]}" config | awk '/^name:/ {print $2; exit}')
       export COMPOSE_PROJECT_NAME
+    fi
+    pg_user=$("${base[@]}" config --environment | awk '/^POSTGRES_USER=/ {sub(/^[^=]*=/, ""); print}')
+    pg_db=$("${base[@]}" config --environment | awk '/^POSTGRES_DB=/ {sub(/^[^=]*=/, ""); print}')
+    pg_user=${pg_user:-trip_app}
+    pg_db=${pg_db:-trip_animator}
+    if "${base[@]}" ps --status running --services | grep -qx postgres; then
+      {
+        printf "SET trip.grafana_cost_password = '%s';\n" "$GRAFANA_PG_COSTS_PASSWORD"
+        cat "$root/infra/observability/provision-grafana-pg-role.sql"
+      } | "${base[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U "$pg_user" -d "$pg_db" -f - >/dev/null || true
     fi
     "${stack[@]}" up -d --no-deps "${services[@]}"
     editor_config=$(dirname -- "$env_file")/secrets/editor_probe.json

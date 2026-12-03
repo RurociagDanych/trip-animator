@@ -1,0 +1,17 @@
+apiVersion: 1
+
+datasources:
+  - name: Trip Costs Postgres
+    uid: trip-postgres-costs
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: postgres:5432
+    user: grafana_cost_ro
+    editable: false
+    jsonData:
+      database: ${POSTGRES_DB}
+      sslmode: disable
+      postgresVersion: 1700
+      timescaledb: false
+    secureJsonData:
+      password: ${GRAFANA_PG_COSTS_PASSWORD}

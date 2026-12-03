@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -26,7 +27,11 @@ from trip_telemetry import (
     normalize_activity_type,
     summit_names_loader,
 )
-from trip_telemetry.operational_events import record_render_outcome, start_service_heartbeat
+from trip_telemetry.operational_events import (
+    record_cost_event,
+    record_render_outcome,
+    start_service_heartbeat,
+)
 
 from trip_worker.config import WorkerSettings
 from trip_worker.encoder import (
@@ -2031,6 +2036,138 @@ def _process_claimed_chunk(
             return lease.run(_handle_chunk_error)
 
 
+def _record_local_render_cost_on_conn(
+    conn: DbConnection,
+    *,
+    job_id: uuid.UUID,
+    project_id: uuid.UUID,
+    status: str,
+    duration_ms: int,
+    settings: WorkerSettings,
+) -> None:
+    if status not in {"succeeded", "failed", "cancelled"}:
+        return
+    clamped_ms = max(0, int(duration_ms))
+    rate = Decimal(str(settings.cost_local_render_hour_usd))
+    raw_cost = (Decimal(clamped_ms) / Decimal(3_600_000)) * rate
+    cost_usd = (
+        Decimal("0.000000")
+        if raw_cost <= 0
+        else raw_cost.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+    )
+    usage_json = json.dumps({"wall_duration_ms": clamped_ms})
+    rate_card_json = json.dumps({"local_render_hour_usd": str(rate)})
+    idem_key = f"render_compute:{job_id}"
+    credits_charged = 0
+    try:
+        cur = conn.execute(
+            "SELECT credits_charged FROM render_jobs WHERE id = %(job_id)s",
+            {"job_id": job_id},
+        )
+        row = cur.fetchone()
+        if row is not None and row[0] is not None and status == "succeeded":
+            credits_charged = max(0, int(row[0]))
+        insert_cur = conn.execute(
+            """
+            INSERT INTO usage_cost_events (
+                id,
+                occurred_at,
+                cost_category,
+                project_id,
+                source_job_id,
+                idempotency_key,
+                backend_or_provider,
+                terminal_status,
+                is_cache_hit,
+                credits_charged,
+                duration_ms,
+                cost_usd,
+                usage_json,
+                rate_card_json
+            )
+            VALUES (
+                %(id)s,
+                %(occurred_at)s,
+                'render_compute',
+                %(project_id)s,
+                %(source_job_id)s,
+                %(idempotency_key)s,
+                'local',
+                %(terminal_status)s,
+                FALSE,
+                %(credits_charged)s,
+                %(duration_ms)s,
+                %(cost_usd)s,
+                %(usage_json)s::jsonb,
+                %(rate_card_json)s::jsonb
+            )
+            ON CONFLICT (idempotency_key) DO NOTHING
+            """,
+            {
+                "id": uuid.uuid4(),
+                "occurred_at": datetime.now(UTC),
+                "project_id": project_id,
+                "source_job_id": job_id,
+                "idempotency_key": idem_key,
+                "terminal_status": status,
+                "credits_charged": credits_charged,
+                "duration_ms": clamped_ms,
+                "cost_usd": cost_usd,
+                "usage_json": usage_json,
+                "rate_card_json": rate_card_json,
+            },
+        )
+        inserted = insert_cur.rowcount > 0
+        conn.commit()
+        if inserted:
+            record_cost_event(
+                service="worker",
+                category="render_compute",
+                project_id=project_id,
+                source_job_id=job_id,
+                backend_or_provider="local",
+                status=status,
+                cost_usd=str(cost_usd),
+                credits_charged=credits_charged,
+                is_cache_hit=False,
+            )
+    except Exception:
+        logger.debug(
+            "Best-effort local render cost recording skipped for %s",
+            job_id,
+            exc_info=True,
+        )
+
+
+def _record_local_render_cost_best_effort(
+    conn_factory: Callable[[], AbstractContextManager[DbConnection]],
+    *,
+    job_id: uuid.UUID,
+    project_id: uuid.UUID,
+    status: str,
+    duration_ms: int,
+    settings: WorkerSettings,
+) -> None:
+    if status not in {"succeeded", "failed", "cancelled"}:
+        return
+    try:
+        with conn_factory() as conn:
+            _record_local_render_cost_on_conn(
+                conn,
+                job_id=job_id,
+                project_id=project_id,
+                status=status,
+                duration_ms=duration_ms,
+                settings=settings,
+            )
+    except Exception:
+        logger.debug(
+            "Best-effort local render cost recording skipped for %s",
+            job_id,
+            exc_info=True,
+        )
+
+
 def process_claimed_job(
     conn_factory: Callable[[], AbstractContextManager[DbConnection]],
     job: ClaimedJob,
@@ -2057,6 +2194,7 @@ def process_claimed_job(
         )
         return status
     finally:
+        total_ms = elapsed_ms(started)
         if status != "chunked_in_progress":
             record_render_outcome(job.id, status)
         logger.info(
@@ -2066,7 +2204,7 @@ def process_claimed_job(
                 **job_extra,
                 "event": "job_finish",
                 "status": status,
-                "duration_ms": elapsed_ms(started),
+                "duration_ms": total_ms,
                 "rss_mb": current_rss_mb(),
             },
         )
@@ -2083,6 +2221,7 @@ def _process_claimed_job(
     frame_count_fn: FrameCountCallable,
 ) -> str:
     started_at = datetime.now(UTC)
+    started_mono = time.monotonic()
     heartbeat_interval_s = min(
         settings.lease_heartbeat_interval_seconds,
         max(0.05, settings.lease_seconds / 3.0),
@@ -2094,6 +2233,45 @@ def _process_claimed_job(
         lease_seconds=settings.lease_seconds,
         heartbeat_interval_s=heartbeat_interval_s,
     ) as lease:
+        result_status = _run_claimed_job_in_lease(
+            lease,
+            conn_factory=conn_factory,
+            job=job,
+            settings=settings,
+            store=store,
+            started_at=started_at,
+            render_fn=render_fn,
+            browser_host=browser_host,
+            frame_count_fn=frame_count_fn,
+        )
+        if result_status in {"succeeded", "failed", "cancelled"}:
+            duration_ms = int(round(elapsed_ms(started_mono)))
+            lease.run(
+                lambda conn: _record_local_render_cost_on_conn(
+                    conn,
+                    job_id=job.id,
+                    project_id=job.project_id,
+                    status=result_status,
+                    duration_ms=duration_ms,
+                    settings=settings,
+                )
+            )
+        return result_status
+
+
+def _run_claimed_job_in_lease(
+    lease: _JobLeaseSession,
+    *,
+    conn_factory: Callable[[], AbstractContextManager[DbConnection]],
+    job: ClaimedJob,
+    settings: WorkerSettings,
+    store: ObjectStore,
+    started_at: datetime,
+    render_fn: RenderCallable,
+    browser_host: WarmPlaywrightHost | None,
+    frame_count_fn: FrameCountCallable,
+) -> str:
+    if True:
         try:
             total_frames_spec = _compute_spec_total_frames(job.spec_json)
             cinematic_stops = job.spec_json.get("photo_card_style") == "cinematic_stop"
@@ -2480,8 +2658,17 @@ def run_once(
         return True
 
     if finalize_job is not None:
+        finalize_started = time.monotonic()
         final_status = _finalize_chunked_job(cf, finalize_job, cfg, obj_store)
         record_render_outcome(finalize_job.id, final_status)
+        _record_local_render_cost_best_effort(
+            cf,
+            job_id=finalize_job.id,
+            project_id=finalize_job.project_id,
+            status=final_status,
+            duration_ms=int(round(elapsed_ms(finalize_started))),
+            settings=cfg,
+        )
         return True
 
     if job is None:

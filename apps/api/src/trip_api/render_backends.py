@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import uuid
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -17,6 +19,7 @@ from trip_telemetry import (
 )
 
 from trip_api.config import Settings
+from trip_api.costs import RemoteExecutionUsage
 
 logger = logging.getLogger(__name__)
 
@@ -91,6 +94,7 @@ class RenderBackend(Protocol):
 
     def submit(self, request: RemoteSubmitRequest) -> RemoteExecutionRef: ...
     def get_status(self, execution_ref: str) -> RemoteExecutionStatus: ...
+    def get_execution_usage(self, execution_ref: str) -> RemoteExecutionUsage | None: ...
     def cancel(self, execution_ref: str) -> None: ...
     def download_output(self, execution_ref: str, key: str, dest: Path) -> None: ...
     def cleanup_staging(self, job_id: uuid.UUID) -> None: ...
@@ -105,6 +109,10 @@ class LocalRenderBackend:
 
     def get_status(self, execution_ref: str) -> RemoteExecutionStatus:
         raise RuntimeError(f"LocalRenderBackend does not support get_status ({execution_ref})")
+
+    def get_execution_usage(self, execution_ref: str) -> RemoteExecutionUsage | None:
+        _ = execution_ref
+        return None
 
     def cancel(self, execution_ref: str) -> None:
         _ = execution_ref
@@ -128,6 +136,7 @@ class AwsSfnLambdaBackend:
         state_machine_arn: str,
         staging_bucket: str,
         region: str,
+        default_lambda_memory_mb: int = 10240,
         access_key_id: str | None = None,
         secret_access_key: str | None = None,
         endpoint_url: str | None = None,
@@ -137,6 +146,7 @@ class AwsSfnLambdaBackend:
         self.state_machine_arn = state_machine_arn.strip()
         self.staging_bucket = staging_bucket.strip()
         self.region = region.strip()
+        self.default_lambda_memory_mb = max(128, int(default_lambda_memory_mb))
         client_kwargs: dict[str, Any] = {
             "region_name": _normalize_optional_str(region),
             "aws_access_key_id": _normalize_optional_str(access_key_id),
@@ -227,6 +237,47 @@ class AwsSfnLambdaBackend:
             ),
         )
 
+    def get_execution_usage(self, execution_ref: str) -> RemoteExecutionUsage | None:
+        events: list[dict[str, Any]] = []
+        next_token: str | None = None
+        try:
+            while True:
+                kwargs: dict[str, Any] = {
+                    "executionArn": execution_ref,
+                    "maxResults": 1000,
+                    "includeExecutionData": False,
+                }
+                if next_token:
+                    kwargs["nextToken"] = next_token
+                resp = self._sfn.get_execution_history(**kwargs)
+                batch = resp.get("events") or []
+                if isinstance(batch, list):
+                    events.extend(item for item in batch if isinstance(item, dict))
+                token = resp.get("nextToken")
+                if not token:
+                    break
+                next_token = str(token)
+        except ClientError as exc:
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            logger.warning(
+                "Could not read Step Functions execution history for %s (%s)",
+                execution_ref,
+                code or type(exc).__name__,
+            )
+            return None
+        except Exception as exc:
+            logger.warning(
+                "Could not read Step Functions execution history for %s: %s",
+                execution_ref,
+                type(exc).__name__,
+            )
+            return None
+
+        return parse_sfn_execution_history(
+            events,
+            default_lambda_memory_mb=self.default_lambda_memory_mb,
+        )
+
     def cancel(self, execution_ref: str) -> None:
         try:
             self._sfn.stop_execution(executionArn=execution_ref, cause="Cancelled by user")
@@ -256,12 +307,85 @@ class AwsSfnLambdaBackend:
             logger.warning("Best-effort staging cleanup failed for job %s: %s", job_id, exc)
 
 
+def parse_sfn_execution_history(
+    events: list[dict[str, Any]],
+    *,
+    default_lambda_memory_mb: int = 10240,
+) -> RemoteExecutionUsage:
+    transitions = 0
+    started_by_id: dict[int, datetime] = {}
+    scheduled_by_id: dict[int, datetime] = {}
+    started_to_scheduled: dict[int, int] = {}
+    completed_start_ids: set[int] = set()
+    invocations = 0
+    retries = 0
+    billed_ms = 0
+    latest_ts: datetime | None = None
+
+    for event in events:
+        event_id = event.get("id")
+        prev_id = event.get("previousEventId")
+        event_type = str(event.get("type") or "")
+        ts = event.get("timestamp")
+        if isinstance(ts, datetime) and (latest_ts is None or ts > latest_ts):
+            latest_ts = ts
+
+        if event_type.endswith("StateEntered"):
+            transitions += 1
+
+        if event_type in {"LambdaFunctionScheduled", "TaskScheduled"}:
+            if isinstance(event_id, int) and isinstance(ts, datetime):
+                scheduled_by_id[event_id] = ts
+        elif event_type in {"LambdaFunctionStarted", "TaskStarted"}:
+            invocations += 1
+            if isinstance(event_id, int) and isinstance(ts, datetime):
+                started_by_id[event_id] = ts
+                if isinstance(prev_id, int):
+                    started_to_scheduled[event_id] = prev_id
+        elif event_type in {
+            "LambdaFunctionSucceeded",
+            "LambdaFunctionFailed",
+            "LambdaFunctionTimedOut",
+            "TaskSucceeded",
+            "TaskFailed",
+            "TaskTimedOut",
+        }:
+            if event_type in {
+                "LambdaFunctionFailed",
+                "LambdaFunctionTimedOut",
+                "TaskFailed",
+                "TaskTimedOut",
+            }:
+                retries += 1
+            if isinstance(prev_id, int) and prev_id in started_by_id and isinstance(ts, datetime):
+                start_ts = started_by_id[prev_id]
+                completed_start_ids.add(prev_id)
+                delta_ms = max(1, math.ceil((ts - start_ts).total_seconds() * 1000.0))
+                billed_ms += delta_ms
+
+    if latest_ts is not None:
+        for start_id, start_ts in started_by_id.items():
+            if start_id not in completed_start_ids:
+                delta_ms = max(1, math.ceil((latest_ts - start_ts).total_seconds() * 1000.0))
+                billed_ms += delta_ms
+
+    return RemoteExecutionUsage(
+        lambda_invocations=invocations,
+        lambda_billed_ms=billed_ms,
+        lambda_memory_mb=max(128, int(default_lambda_memory_mb)),
+        sfn_state_transitions=transitions,
+        retries=retries,
+        telemetry_source="sfn_history",
+    )
+
+
 def build_render_backend(settings: Settings) -> RenderBackend:
     if settings.render_backend == "aws_sfn_lambda":
         return AwsSfnLambdaBackend(
             state_machine_arn=settings.render_aws_state_machine_arn,
             staging_bucket=settings.render_aws_staging_bucket,
             region=settings.aws_region,
+            default_lambda_memory_mb=settings.cost_aws_lambda_default_memory_mb,
             access_key_id=settings.aws_access_key_id,
             secret_access_key=settings.aws_secret_access_key,
             endpoint_url=settings.render_aws_endpoint_url,

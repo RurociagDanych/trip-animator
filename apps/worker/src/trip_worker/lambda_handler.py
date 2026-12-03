@@ -533,6 +533,18 @@ def handle_event(
 
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    _ = context
     configure_logging()
-    return handle_event(event)
+    started = time.monotonic()
+    result = handle_event(event)
+    duration_ms = max(1, int(round((time.monotonic() - started) * 1000.0)))
+    raw_mem = getattr(context, "memory_limit_in_mb", None)
+    try:
+        memory_mb = int(raw_mem) if raw_mem is not None else None
+    except (TypeError, ValueError):
+        memory_mb = None
+    if isinstance(result, dict):
+        result["execution_metrics"] = {
+            "duration_ms": duration_ms,
+            "memory_mb": memory_mb,
+        }
+    return result

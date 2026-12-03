@@ -22,6 +22,7 @@ from trip_object_store import ObjectStore
 from trip_telemetry.operational_events import record_api_failure, start_service_heartbeat
 
 from trip_api.config import Settings, get_settings
+from trip_api.costs import build_cost_metrics_lines
 from trip_api.db import (
     IngestJob,
     OAuthConnection,
@@ -298,6 +299,7 @@ def create_app(
         sessions_active = 0
         oauth_connections_total = 0
         ingest_lines: list[str] = []
+        cost_lines: list[str] = []
 
         try:
             with db_session_factory() as db:
@@ -348,6 +350,7 @@ def create_app(
                     "# TYPE trip_ingest_queue_oldest_age_seconds gauge",
                     f"trip_ingest_queue_oldest_age_seconds {ingest_age:g}",
                 ]
+                cost_lines = build_cost_metrics_lines(db)
         except SQLAlchemyError as exc:
             logger.warning("Metrics DB query failed: %s", type(exc).__name__)
             db_up = 0
@@ -378,6 +381,7 @@ def create_app(
             "# TYPE trip_oauth_connections_total gauge",
             f"trip_oauth_connections_total {oauth_connections_total}",
             *(ingest_lines if db_up else []),
+            *(cost_lines if db_up else []),
         ]
         if db_up:
             lines.extend(
