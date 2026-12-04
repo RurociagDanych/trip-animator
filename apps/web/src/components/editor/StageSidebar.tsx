@@ -53,6 +53,7 @@ import {
 } from "../../lib/geo/photos";
 import type { TimelineStage } from "../../lib/geo/timeline";
 import { useEditorStore, type SidebarTab } from "../../lib/state/editor-store";
+import { PhotoDisplaySettings } from "./PhotoDisplaySettings";
 import { PhotoStopsSection } from "./PhotoStopsSection";
 import {
   ACTIVITY_ICON_LIST,
@@ -150,6 +151,7 @@ export interface StageSidebarProps {
   onApplyUniformStageZoom?: () => void;
   onResetStageCameraOverrides?: () => void;
   onStageSettlementLabelModeChange?: (stageId: string, mode: SettlementLabelMode | null) => void;
+  onUpdateSpec?: (patch: Partial<RenderSpecV2>, coalesceKey?: string | null) => void;
   onOpenStravaModal: () => void;
 }
 
@@ -193,6 +195,7 @@ export function StageSidebar({
   onApplyUniformStageZoom,
   onResetStageCameraOverrides,
   onStageSettlementLabelModeChange,
+  onUpdateSpec,
   onOpenStravaModal,
 }: StageSidebarProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1179,6 +1182,9 @@ export function StageSidebar({
         </div>
       ) : (
         <div className="flex-1 space-y-3 overflow-y-auto p-3">
+          {onUpdateSpec ? (
+            <PhotoDisplaySettings spec={spec} onUpdateSpec={onUpdateSpec} />
+          ) : null}
           <PhotoStopsSection
             projectId={projectId}
             photos={photos}
