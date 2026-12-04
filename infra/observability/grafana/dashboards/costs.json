@@ -81,7 +81,7 @@
           "refId": "A",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT date_trunc('day', occurred_at) AS time, cost_category AS metric, SUM(cost_usd)::double precision AS value FROM usage_cost_events WHERE $__timeFilter(occurred_at) GROUP BY 1, 2 ORDER BY 1"
+          "rawSql": "SELECT date_trunc('day', occurred_at, 'UTC') AS time, cost_category AS metric, SUM(cost_usd)::double precision AS value FROM usage_cost_events WHERE $__timeFilter(occurred_at) GROUP BY 1, 2 ORDER BY 1"
         }
       ]
     },
@@ -109,7 +109,7 @@
           "refId": "A",
           "format": "time_series",
           "rawQuery": true,
-          "rawSql": "SELECT date_trunc('day', occurred_at) AS time, 'records_billed' AS metric, COALESCE(SUM((usage_json->>'records_billed')::bigint), 0)::double precision AS value FROM usage_cost_events WHERE cost_category = 'weather_sync' AND $__timeFilter(occurred_at) GROUP BY 1 ORDER BY 1"
+          "rawSql": "SELECT date_trunc('day', occurred_at, 'UTC') AS time, 'records_billed' AS metric, COALESCE(SUM((usage_json->>'records_billed')::bigint), 0)::double precision AS value FROM usage_cost_events WHERE cost_category = 'weather_sync' AND $__timeFilter(occurred_at) GROUP BY 1 ORDER BY 1"
         }
       ]
     },
@@ -131,7 +131,7 @@
     {
       "id": 8,
       "type": "table",
-      "title": "Total cost per project (render compute + weather)",
+      "title": "Total cost per project — render compute + weather (All Time)",
       "gridPos": {"h": 10, "w": 24, "x": 0, "y": 22},
       "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
       "targets": [

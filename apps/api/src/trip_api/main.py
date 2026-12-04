@@ -350,7 +350,11 @@ def create_app(
                     "# TYPE trip_ingest_queue_oldest_age_seconds gauge",
                     f"trip_ingest_queue_oldest_age_seconds {ingest_age:g}",
                 ]
-                cost_lines = build_cost_metrics_lines(db)
+                try:
+                    cost_lines = build_cost_metrics_lines(db)
+                except Exception as exc:
+                    logger.warning("Metrics cost query failed: %s", type(exc).__name__)
+                    cost_lines = []
         except SQLAlchemyError as exc:
             logger.warning("Metrics DB query failed: %s", type(exc).__name__)
             db_up = 0

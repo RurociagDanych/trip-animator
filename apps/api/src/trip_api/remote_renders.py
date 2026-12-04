@@ -519,6 +519,10 @@ def _reap_exhausted_remote_dispatches(
         if settings.database_url.startswith("postgresql"):
             stmt = stmt.with_for_update(skip_locked=True)
         stranded = list(db.scalars(stmt).all())
+        cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
+            None,
+            CostRateCard.from_settings(settings),
+        )
         for job in stranded:
             job.status = "failed"
             job.lease_expires_at = None
@@ -537,6 +541,21 @@ def _reap_exhausted_remote_dispatches(
                 status="failed",
                 progress_pct=job.progress_pct,
                 database_url=settings.database_url,
+            )
+            record_usage_cost_event(
+                db,
+                cost_category="render_compute",
+                project_id=job.project_id,
+                source_job_id=job.id,
+                backend_or_provider=job.render_backend,
+                terminal_status="failed",
+                cost_usd=cost_usd,
+                usage_json=usage_json,
+                rate_card_json=rate_card_json,
+                credits_charged=0,
+                duration_ms=0,
+                is_cache_hit=False,
+                occurred_at=now,
             )
             reaped += 1
         if reaped:
@@ -738,6 +757,25 @@ def process_remote_renders_once(
                             db,
                             job=job,
                             note="Refund for failed remote render dispatch",
+                        )
+                        cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
+                            None,
+                            CostRateCard.from_settings(settings),
+                        )
+                        record_usage_cost_event(
+                            db,
+                            cost_category="render_compute",
+                            project_id=job.project_id,
+                            source_job_id=job.id,
+                            backend_or_provider=job.render_backend,
+                            terminal_status="failed",
+                            cost_usd=cost_usd,
+                            usage_json=usage_json,
+                            rate_card_json=rate_card_json,
+                            credits_charged=0,
+                            duration_ms=0,
+                            is_cache_hit=False,
+                            occurred_at=now,
                         )
                     _notify_job_event(
                         db,

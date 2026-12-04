@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import logging
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Literal, cast
+from typing import Literal, TypedDict, cast
 
-from sqlalchemy import Table, func, select
+from sqlalchemy import BigInteger, Table, and_, case, event, func, select
+from sqlalchemy import cast as sa_cast
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.orm import Session
 from trip_telemetry.operational_events import record_cost_event
@@ -14,13 +16,51 @@ from trip_telemetry.operational_events import record_cost_event
 from trip_api.config import Settings
 from trip_api.db import UsageCostEvent
 
+logger = logging.getLogger(__name__)
+
 CostCategory = Literal["render_compute", "weather_sync"]
 CostTerminalStatus = Literal["succeeded", "failed", "cancelled"]
 
 _QUANT = Decimal("0.000001")
 _ZERO = Decimal("0.000000")
+_MAX_COST_USD = Decimal("999999.999999")
 _RECORDS_PER_WEATHER_DAY = 24
 _COST_TABLE = cast(Table, UsageCostEvent.__table__)
+_PENDING_COST_EVENTS_KEY = "_pending_cost_events"
+
+
+class _PendingCostEvent(TypedDict):
+    service: str
+    category: str
+    project_id: uuid.UUID
+    source_job_id: uuid.UUID
+    backend_or_provider: str
+    status: str
+    cost_usd: str
+    credits_charged: int
+    is_cache_hit: bool
+
+
+def _flush_pending_cost_events(session: Session) -> None:
+    pending = cast(
+        list[_PendingCostEvent] | None,
+        session.info.pop(_PENDING_COST_EVENTS_KEY, None),
+    )
+    if not pending:
+        return
+    for payload in pending:
+        try:
+            record_cost_event(**payload)
+        except Exception:
+            logger.warning("usage cost operational event emission failed", exc_info=True)
+
+
+def _clear_pending_cost_events(session: Session) -> None:
+    session.info.pop(_PENDING_COST_EVENTS_KEY, None)
+
+
+event.listen(Session, "after_commit", _flush_pending_cost_events)
+event.listen(Session, "after_rollback", _clear_pending_cost_events)
 
 
 @dataclass(frozen=True, slots=True)
@@ -55,9 +95,12 @@ class RemoteExecutionUsage:
 
 
 def _quantize(value: Decimal) -> Decimal:
-    if value <= 0:
+    if not value.is_finite() or value <= 0:
         return _ZERO
-    return value.quantize(_QUANT, rounding=ROUND_HALF_UP)
+    if value >= _MAX_COST_USD:
+        return _MAX_COST_USD
+    quantized = value.quantize(_QUANT, rounding=ROUND_HALF_UP)
+    return _MAX_COST_USD if quantized > _MAX_COST_USD else quantized
 
 
 def compute_aws_sfn_lambda_cost(
@@ -85,7 +128,10 @@ def compute_aws_sfn_lambda_cost(
             rate_card,
         )
 
-    memory_mb = max(128, usage.lambda_memory_mb or rates.aws_lambda_default_memory_mb)
+    raw_mem = (
+        usage.lambda_memory_mb if usage.lambda_memory_mb > 0 else rates.aws_lambda_default_memory_mb
+    )
+    memory_mb = max(128, raw_mem)
     billed_ms = max(0, usage.lambda_billed_ms)
     invocations = max(0, usage.lambda_invocations)
     transitions = max(0, usage.sfn_state_transitions)
@@ -173,52 +219,70 @@ def record_usage_cost_event(
     occurred_at: datetime | None = None,
     operational_service: str = "api",
 ) -> bool:
-    event_id = uuid.uuid4()
-    idem_key = f"{cost_category}:{source_job_id}"
-    ts = occurred_at if occurred_at is not None else datetime.now(UTC)
-    quantized_cost = _quantize(cost_usd)
-    values: dict[str, object] = {
-        "id": event_id,
-        "occurred_at": ts,
-        "cost_category": cost_category,
-        "project_id": project_id,
-        "source_job_id": source_job_id,
-        "idempotency_key": idem_key,
-        "backend_or_provider": backend_or_provider,
-        "terminal_status": terminal_status,
-        "is_cache_hit": is_cache_hit,
-        "credits_charged": max(0, int(credits_charged)),
-        "duration_ms": int(duration_ms) if duration_ms is not None else None,
-        "cost_usd": quantized_cost,
-        "usage_json": usage_json,
-        "rate_card_json": rate_card_json,
-    }
-    bind = db.get_bind()
-    if bind.dialect.name == "postgresql":
-        result = db.execute(
-            postgresql.insert(_COST_TABLE)
-            .values(values)
-            .on_conflict_do_nothing(index_elements=["idempotency_key"])
-        )
-    else:
-        result = db.execute(
-            sqlite.insert(_COST_TABLE)
-            .values(values)
-            .on_conflict_do_nothing(index_elements=["idempotency_key"])
-        )
-    inserted = bool(getattr(result, "rowcount", 0))
+    try:
+        event_id = uuid.uuid4()
+        idem_key = f"{cost_category}:{source_job_id}"
+        ts = occurred_at if occurred_at is not None else datetime.now(UTC)
+        quantized_cost = _quantize(cost_usd)
+        credits = max(0, int(credits_charged))
+        values: dict[str, object] = {
+            "id": event_id,
+            "occurred_at": ts,
+            "cost_category": cost_category,
+            "project_id": project_id,
+            "source_job_id": source_job_id,
+            "idempotency_key": idem_key,
+            "backend_or_provider": backend_or_provider,
+            "terminal_status": terminal_status,
+            "is_cache_hit": is_cache_hit,
+            "credits_charged": credits,
+            "duration_ms": int(duration_ms) if duration_ms is not None else None,
+            "cost_usd": quantized_cost,
+            "usage_json": usage_json,
+            "rate_card_json": rate_card_json,
+        }
+        bind = db.get_bind()
+        with db.begin_nested():
+            if bind.dialect.name == "postgresql":
+                result = db.execute(
+                    postgresql.insert(_COST_TABLE)
+                    .values(values)
+                    .on_conflict_do_nothing(index_elements=["idempotency_key"])
+                )
+            else:
+                result = db.execute(
+                    sqlite.insert(_COST_TABLE)
+                    .values(values)
+                    .on_conflict_do_nothing(index_elements=["idempotency_key"])
+                )
+    except Exception:
+        logger.warning("usage cost recording failed", exc_info=True)
+        return False
+
+    inserted = int(getattr(result, "rowcount", 0) or 0) > 0
     if inserted:
-        record_cost_event(
-            service=operational_service,
-            category=cost_category,
-            project_id=project_id,
-            source_job_id=source_job_id,
-            backend_or_provider=backend_or_provider,
-            status=terminal_status,
-            cost_usd=str(quantized_cost),
-            credits_charged=max(0, int(credits_charged)),
-            is_cache_hit=is_cache_hit,
-        )
+        payload: _PendingCostEvent = {
+            "service": operational_service,
+            "category": cost_category,
+            "project_id": project_id,
+            "source_job_id": source_job_id,
+            "backend_or_provider": backend_or_provider,
+            "status": terminal_status,
+            "cost_usd": str(quantized_cost),
+            "credits_charged": credits,
+            "is_cache_hit": is_cache_hit,
+        }
+        if db.in_transaction():
+            pending = cast(
+                list[_PendingCostEvent],
+                db.info.setdefault(_PENDING_COST_EVENTS_KEY, []),
+            )
+            pending.append(payload)
+        else:
+            try:
+                record_cost_event(**payload)
+            except Exception:
+                logger.warning("usage cost operational event emission failed", exc_info=True)
     return inserted
 
 
@@ -242,19 +306,49 @@ def build_cost_metrics_lines(db: Session) -> list[str]:
         )
     ).all()
 
-    weather_rows = db.scalars(
-        select(UsageCostEvent.usage_json).where(UsageCostEvent.cost_category == "weather_sync")
-    ).all()
-    weather_records_billed = 0
-    weather_cache_hits = 0
-    for payload in weather_rows:
-        if isinstance(payload, dict):
-            raw_billed = payload.get("records_billed")
-            raw_hits = payload.get("cache_hits")
-            if isinstance(raw_billed, int):
-                weather_records_billed += max(0, raw_billed)
-            if isinstance(raw_hits, int):
-                weather_cache_hits += max(0, raw_hits)
+    if db.get_bind().dialect.name == "postgresql":
+        pg_billed = UsageCostEvent.usage_json.op("->>")("records_billed")
+        pg_hits = UsageCostEvent.usage_json.op("->>")("cache_hits")
+        billed_expr = case(
+            (pg_billed.op("~")(r"^[0-9]+$"), sa_cast(pg_billed, BigInteger)),
+            else_=0,
+        )
+        hits_expr = case(
+            (pg_hits.op("~")(r"^[0-9]+$"), sa_cast(pg_hits, BigInteger)),
+            else_=0,
+        )
+    else:
+        sqlite_billed = func.json_extract(UsageCostEvent.usage_json, "$.records_billed")
+        sqlite_hits = func.json_extract(UsageCostEvent.usage_json, "$.cache_hits")
+        billed_expr = case(
+            (
+                and_(
+                    func.json_type(UsageCostEvent.usage_json, "$.records_billed") == "integer",
+                    sa_cast(sqlite_billed, BigInteger) > 0,
+                ),
+                sa_cast(sqlite_billed, BigInteger),
+            ),
+            else_=0,
+        )
+        hits_expr = case(
+            (
+                and_(
+                    func.json_type(UsageCostEvent.usage_json, "$.cache_hits") == "integer",
+                    sa_cast(sqlite_hits, BigInteger) > 0,
+                ),
+                sa_cast(sqlite_hits, BigInteger),
+            ),
+            else_=0,
+        )
+
+    billed_sum, hits_sum = db.execute(
+        select(
+            func.coalesce(func.sum(billed_expr), 0),
+            func.coalesce(func.sum(hits_expr), 0),
+        ).where(UsageCostEvent.cost_category == "weather_sync")
+    ).one()
+    weather_records_billed = int(billed_sum or 0)
+    weather_cache_hits = int(hits_sum or 0)
 
     lines = [
         "# HELP trip_usage_cost_usd_total Cumulative recorded variable cost in USD.",

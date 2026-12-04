@@ -13,5 +13,7 @@ datasources:
       sslmode: disable
       postgresVersion: 1700
       timescaledb: false
+      maxOpenConns: 5
+      maxIdleConns: 2
     secureJsonData:
-      password: ${GRAFANA_PG_COSTS_PASSWORD}
+      password: $__file{/run/secrets/grafana_pg_costs_password}

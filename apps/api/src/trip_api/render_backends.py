@@ -6,7 +6,7 @@ import math
 import re
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
@@ -240,8 +240,10 @@ class AwsSfnLambdaBackend:
     def get_execution_usage(self, execution_ref: str) -> RemoteExecutionUsage | None:
         events: list[dict[str, Any]] = []
         next_token: str | None = None
+        seen_tokens: set[str] = set()
+        max_pages = 50
         try:
-            while True:
+            for _ in range(max_pages):
                 kwargs: dict[str, Any] = {
                     "executionArn": execution_ref,
                     "maxResults": 1000,
@@ -256,7 +258,11 @@ class AwsSfnLambdaBackend:
                 token = resp.get("nextToken")
                 if not token:
                     break
-                next_token = str(token)
+                token_str = str(token)
+                if token_str in seen_tokens:
+                    break
+                seen_tokens.add(token_str)
+                next_token = token_str
         except ClientError as exc:
             code = str(exc.response.get("Error", {}).get("Code", ""))
             logger.warning(
@@ -276,6 +282,7 @@ class AwsSfnLambdaBackend:
         return parse_sfn_execution_history(
             events,
             default_lambda_memory_mb=self.default_lambda_memory_mb,
+            observed_at=datetime.now(UTC),
         )
 
     def cancel(self, execution_ref: str) -> None:
@@ -307,20 +314,27 @@ class AwsSfnLambdaBackend:
             logger.warning("Best-effort staging cleanup failed for job %s: %s", job_id, exc)
 
 
+_TERMINAL_EXECUTION_EVENTS = frozenset(
+    {"ExecutionSucceeded", "ExecutionFailed", "ExecutionAborted", "ExecutionTimedOut"}
+)
+
+
 def parse_sfn_execution_history(
     events: list[dict[str, Any]],
     *,
     default_lambda_memory_mb: int = 10240,
-) -> RemoteExecutionUsage:
+    observed_at: datetime | None = None,
+) -> RemoteExecutionUsage | None:
+    if not events:
+        return None
     transitions = 0
     started_by_id: dict[int, datetime] = {}
-    scheduled_by_id: dict[int, datetime] = {}
-    started_to_scheduled: dict[int, int] = {}
     completed_start_ids: set[int] = set()
     invocations = 0
     retries = 0
     billed_ms = 0
     latest_ts: datetime | None = None
+    saw_terminal = False
 
     for event in events:
         event_id = event.get("id")
@@ -330,18 +344,16 @@ def parse_sfn_execution_history(
         if isinstance(ts, datetime) and (latest_ts is None or ts > latest_ts):
             latest_ts = ts
 
+        if event_type in _TERMINAL_EXECUTION_EVENTS:
+            saw_terminal = True
+
         if event_type.endswith("StateEntered"):
             transitions += 1
 
-        if event_type in {"LambdaFunctionScheduled", "TaskScheduled"}:
-            if isinstance(event_id, int) and isinstance(ts, datetime):
-                scheduled_by_id[event_id] = ts
-        elif event_type in {"LambdaFunctionStarted", "TaskStarted"}:
+        if event_type in {"LambdaFunctionStarted", "TaskStarted"}:
             invocations += 1
             if isinstance(event_id, int) and isinstance(ts, datetime):
                 started_by_id[event_id] = ts
-                if isinstance(prev_id, int):
-                    started_to_scheduled[event_id] = prev_id
         elif event_type in {
             "LambdaFunctionSucceeded",
             "LambdaFunctionFailed",
@@ -364,9 +376,10 @@ def parse_sfn_execution_history(
                 billed_ms += delta_ms
 
     if latest_ts is not None:
+        end_ts = latest_ts if saw_terminal else max(latest_ts, observed_at or datetime.now(UTC))
         for start_id, start_ts in started_by_id.items():
             if start_id not in completed_start_ids:
-                delta_ms = max(1, math.ceil((latest_ts - start_ts).total_seconds() * 1000.0))
+                delta_ms = max(1, math.ceil((end_ts - start_ts).total_seconds() * 1000.0))
                 billed_ms += delta_ms
 
     return RemoteExecutionUsage(

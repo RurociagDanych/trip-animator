@@ -749,7 +749,9 @@ def cancel_render_job(
         except Exception as exc:
             logger.debug("pg_notify on cancel skipped: %s", exc)
     net_credits = 0 if refunded else job.credits_charged
-    if not external_exec_id:
+    job_project_id = job.project_id
+    job_uuid = job.id
+    if not external_exec_id and (job_backend_name == "aws_sfn_lambda" or was_queued):
         rates = CostRateCard.from_settings(settings)
         if job_backend_name == "aws_sfn_lambda":
             cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(None, rates)
@@ -758,8 +760,8 @@ def cancel_render_job(
         record_usage_cost_event(
             db,
             cost_category="render_compute",
-            project_id=job.project_id,
-            source_job_id=job.id,
+            project_id=job_project_id,
+            source_job_id=job_uuid,
             backend_or_provider=job_backend_name,
             terminal_status="cancelled",
             cost_usd=cost_usd,
@@ -770,7 +772,7 @@ def cancel_render_job(
             is_cache_hit=False,
         )
     db.commit()
-    db.refresh(job)
+    result = render_job_to_out(job)
     if external_exec_id:
         backend = cast(
             RenderBackend,
@@ -783,7 +785,7 @@ def cancel_render_job(
             except Exception as exc:
                 logger.warning(
                     "Best-effort remote cancel failed for job %s (%s): %s",
-                    job.id,
+                    job_uuid,
                     external_exec_id,
                     exc,
                 )
@@ -796,29 +798,37 @@ def cancel_render_job(
                 except Exception as exc:
                     logger.warning(
                         "Best-effort remote usage lookup after cancel failed for job %s: %s",
-                        job.id,
+                        job_uuid,
                         type(exc).__name__,
                     )
-        cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
-            remote_usage,
-            CostRateCard.from_settings(settings),
-        )
-        record_usage_cost_event(
-            db,
-            cost_category="render_compute",
-            project_id=job.project_id,
-            source_job_id=job.id,
-            backend_or_provider=job_backend_name,
-            terminal_status="cancelled",
-            cost_usd=cost_usd,
-            usage_json=usage_json,
-            rate_card_json=rate_card_json,
-            credits_charged=net_credits,
-            duration_ms=remote_usage.lambda_billed_ms if remote_usage is not None else None,
-            is_cache_hit=False,
-        )
-        db.commit()
-    return render_job_to_out(job)
+        try:
+            cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
+                remote_usage,
+                CostRateCard.from_settings(settings),
+            )
+            record_usage_cost_event(
+                db,
+                cost_category="render_compute",
+                project_id=job_project_id,
+                source_job_id=job_uuid,
+                backend_or_provider=job_backend_name,
+                terminal_status="cancelled",
+                cost_usd=cost_usd,
+                usage_json=usage_json,
+                rate_card_json=rate_card_json,
+                credits_charged=net_credits,
+                duration_ms=remote_usage.lambda_billed_ms if remote_usage is not None else None,
+                is_cache_hit=False,
+            )
+            db.commit()
+        except Exception as exc:
+            db.rollback()
+            logger.warning(
+                "Best-effort remote cost recording after cancel failed for job %s: %s",
+                job_uuid,
+                type(exc).__name__,
+            )
+    return result
 
 
 @router.post("/api/v1/internal/render-callbacks")

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal, cast
 
-from sqlalchemy import Table, and_, delete, or_, select
+from sqlalchemy import Table, and_, delete, or_, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -339,7 +339,7 @@ def _run_job(
         job = _load_job(db, claim)
         if job is None:
             db.rollback()
-            _store_unowned_day(db, lat_cell, lon_cell, day, rows)
+            _store_unowned_day(db, lat_cell, lon_cell, day, rows, job_id=claim.job_id)
             return "lost"
         job.days_fetched += 1
         job.stages_done = done_count()
@@ -533,9 +533,28 @@ def _store_unowned_day(
     lon_cell: float,
     day: date,
     rows: dict[datetime, dict[str, object]],
+    *,
+    job_id: uuid.UUID | None = None,
 ) -> None:
     """Keep the billed day that a worker fetched just before it lost its job."""
     _store_day(db, lat_cell, lon_cell, day, rows)
+    if job_id is not None:
+        try:
+            with db.begin_nested():
+                db.execute(
+                    update(WeatherSyncJob)
+                    .where(
+                        WeatherSyncJob.id == job_id,
+                        WeatherSyncJob.status.in_(ACTIVE_STATUSES),
+                    )
+                    .values(days_fetched=WeatherSyncJob.days_fetched + 1)
+                )
+        except Exception:
+            logger.warning(
+                "Best-effort days_fetched increment failed for unowned weather job %s",
+                job_id,
+                exc_info=True,
+            )
     db.commit()
 
 
