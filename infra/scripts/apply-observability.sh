@@ -38,7 +38,7 @@ case "$flag" in
     fi
     export GRAFANA_PG_COSTS_PASSWORD
     if [[ -z "${COMPOSE_PROJECT_NAME:-}" ]]; then
-      COMPOSE_PROJECT_NAME=$("${base[@]}" config | awk '/^name:/ {print $2; exit}')
+      COMPOSE_PROJECT_NAME=$("${base[@]}" config | awk '/^name:/ && !found {print $2; found=1}')
       export COMPOSE_PROJECT_NAME
     fi
     pg_user=$("${base[@]}" config --environment | awk '/^POSTGRES_USER=/ {sub(/^[^=]*=/, ""); print}')
