@@ -1022,8 +1022,8 @@ describe("Component tests: InspectorPanel, StageSidebar, ExportPanel, Statistics
       fireEvent.change(screen.getByLabelText("Color route by"), { target: { value: "grade" } });
       expect(onUpdateSpec).toHaveBeenCalledWith({ color_by: "grade" });
 
-      fireEvent.change(screen.getByLabelText("Photo card style"), { target: { value: "polaroid" } });
-      expect(onUpdateSpec).toHaveBeenCalledWith({ photo_card_style: "polaroid" });
+      expect(screen.queryByLabelText("Show photo stops")).not.toBeInTheDocument();
+      expect(screen.queryByLabelText("Photo card style")).not.toBeInTheDocument();
 
       rerender(
         <QueryClientProvider client={qc}>

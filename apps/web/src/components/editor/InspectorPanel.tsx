@@ -23,7 +23,6 @@ import type {
   MapStylePreset,
   MarkedTrailType,
   PanelPosition,
-  PhotoCardStyle,
   RenderFps,
   RenderSpecV2,
   ResolutionPreset,
@@ -1026,81 +1025,6 @@ export function InspectorPanel({
                   className="accent-sky-accent"
                 />
               </label>
-
-              <label className="flex items-center justify-between cursor-pointer">
-                <span className="text-ink">Show photo stops</span>
-                <input
-                  type="checkbox"
-                  checked={spec.show_photos}
-                  onChange={(e) => onUpdateSpec({ show_photos: e.currentTarget.checked })}
-                  className="accent-sky-accent"
-                />
-              </label>
-
-              {spec.show_photos ? (
-                <div className="space-y-2.5 rounded-md border border-border/70 bg-canvas/50 p-2.5">
-                  <label className="block space-y-1">
-                    <span className="block font-medium text-ink-muted">Photo card style</span>
-                    <select
-                      aria-label="Photo card style"
-                      value={spec.photo_card_style}
-                      onChange={(e) =>
-                        onUpdateSpec({ photo_card_style: e.currentTarget.value as PhotoCardStyle })
-                      }
-                      className="w-full rounded-md border border-border bg-elevated px-2 py-1.5 text-xs text-ink focus:border-sky-accent focus:outline-none"
-                    >
-                      <option value="corner">Corner card</option>
-                      <option value="polaroid">Polaroid + pin leader</option>
-                      <option value="cinematic">Cinematic Ken Burns</option>
-                      <option value="cinematic_stop">Cinematic Photo Stop</option>
-                    </select>
-                  </label>
-
-                  <label className="block space-y-1">
-                    <div className="flex justify-between text-ink-muted">
-                      <span>Photo display duration</span>
-                      <span className="tabular-telemetry text-ink">{spec.photo_display_seconds}s</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.5}
-                      max={10}
-                      step={0.5}
-                      value={spec.photo_display_seconds}
-                      onChange={(e) =>
-                        onUpdateSpec({ photo_display_seconds: Number(e.currentTarget.value) })
-                      }
-                      className="w-full accent-sky-accent"
-                    />
-                  </label>
-
-                  {spec.photo_card_style === "cinematic_stop" ? (
-                    <label className="flex items-center justify-between gap-2">
-                      <span className="text-ink">Group photos within (seconds)</span>
-                      <input
-                        type="number"
-                        min={0}
-                        max={180}
-                        step="any"
-                        value={spec.photo_group_gap_seconds}
-                        onChange={(e) => {
-                          const gap = e.currentTarget.valueAsNumber;
-                          if (Number.isFinite(gap)) onUpdateSpec({ photo_group_gap_seconds: Math.min(180, Math.max(0, gap)) });
-                        }}
-                        className="w-20 rounded-md border border-border bg-elevated px-2 py-1 text-ink"
-                      />
-                    </label>
-                  ) : <label className="flex items-center justify-between cursor-pointer">
-                    <span className="text-ink">Pause timeline on photos</span>
-                    <input
-                      type="checkbox"
-                      checked={spec.pause_on_photo}
-                      onChange={(e) => onUpdateSpec({ pause_on_photo: e.currentTarget.checked })}
-                      className="accent-sky-accent"
-                    />
-                  </label>}
-                </div>
-              ) : null}
             </div>
           </div>
         ) : null}

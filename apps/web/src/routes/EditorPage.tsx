@@ -88,8 +88,6 @@ export function EditorPage() {
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const autosaveTimerRef = useRef<number | null>(null);
 
-  // Prevent browsers (notably Firefox) from attempting native file:/// navigation
-  // when a user drags and drops a local image/track outside a dedicated dropzone.
   useEffect(() => {
     const preventFileNavigation = (event: DragEvent) => {
       if (event.dataTransfer?.types && Array.from(event.dataTransfer.types).includes("Files")) {
@@ -611,7 +609,6 @@ export function EditorPage() {
         });
         await refreshProjectAndTelemetry();
       } catch {
-        // Ignore transient trim error; stage properties form remains available
       }
     },
     [timelineStages, selectedStageId, projectId, refreshProjectAndTelemetry],
@@ -895,6 +892,7 @@ export function EditorPage() {
             else stageModes[stageId] = mode;
             updateSpec({ stage_settlement_label_modes: stageModes });
           }}
+          onUpdateSpec={updateSpec}
           onOpenStravaModal={() => {
             void sessionQuery.refetch();
             setStravaModalOpen(true);
