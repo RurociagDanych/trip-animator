@@ -124,6 +124,37 @@ def record_ingest_error(error_type: str) -> None:
     )
 
 
+def record_cost_event(
+    *,
+    service: str = "api",
+    category: str,
+    project_id: UUID,
+    source_job_id: UUID,
+    backend_or_provider: str,
+    status: str,
+    cost_usd: str,
+    credits_charged: int = 0,
+    is_cache_hit: bool = False,
+) -> None:
+    sender = _SENDERS.get(service)
+    if sender is None:
+        return
+    sender.emit(
+        {
+            "level": "info",
+            "event": "usage_cost_recorded",
+            "category": category,
+            "project_id": str(project_id),
+            "source_job_id": str(source_job_id),
+            "backend": backend_or_provider,
+            "status": status,
+            "cost_usd": cost_usd,
+            "credits_charged": credits_charged,
+            "cache_hit": 1 if is_cache_hit else 0,
+        }
+    )
+
+
 def record_service_started(service: str) -> None:
     sender = _SENDERS.get(service)
     if sender is not None:

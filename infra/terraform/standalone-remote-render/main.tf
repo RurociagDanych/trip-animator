@@ -452,6 +452,7 @@ data "aws_iam_policy_document" "dispatcher" {
     effect = "Allow"
     actions = [
       "states:DescribeExecution",
+      "states:GetExecutionHistory",
       "states:StopExecution",
     ]
     resources = [

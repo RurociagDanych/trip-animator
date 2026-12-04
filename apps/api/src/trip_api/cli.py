@@ -34,6 +34,7 @@ from trip_telemetry.operational_events import (
 )
 
 from trip_api.config import Settings, get_settings
+from trip_api.costs import CostRateCard
 from trip_api.credits import (
     create_voucher_record,
     grant_user_credits,
@@ -440,6 +441,7 @@ def run_ingest_worker_loop(
                             weather,
                             should_stop=shutdown_event.is_set,
                             budget_s=cfg.weather_sync_budget_s,
+                            cost_rates=CostRateCard.from_settings(cfg),
                         )
                 except Exception as exc:
                     logger.warning("Weather sync processing failed: %s", type(exc).__name__)

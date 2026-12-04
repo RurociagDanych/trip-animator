@@ -23,6 +23,12 @@ from trip_telemetry import (
 )
 
 from trip_api.config import Settings
+from trip_api.costs import (
+    CostRateCard,
+    RemoteExecutionUsage,
+    compute_aws_sfn_lambda_cost,
+    record_usage_cost_event,
+)
 from trip_api.credits import refund_render_credits_idempotent
 from trip_api.db import Project, RenderJob
 from trip_api.render_backends import (
@@ -38,6 +44,29 @@ logger = logging.getLogger(__name__)
 
 _TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
 _DISPATCH_LEASE_SECONDS = 120
+
+
+def _fetch_remote_usage_best_effort(
+    backend: RenderBackend,
+    execution_ref: str | None,
+) -> RemoteExecutionUsage | None:
+    if not execution_ref:
+        return None
+    getter = getattr(backend, "get_execution_usage", None)
+    if not callable(getter):
+        return None
+    try:
+        usage = getter(execution_ref)
+    except Exception as exc:
+        logger.warning(
+            "Best-effort remote usage lookup failed for %s: %s",
+            execution_ref,
+            type(exc).__name__,
+        )
+        return None
+    return usage if isinstance(usage, RemoteExecutionUsage) else None
+
+
 _REMOTE_DISPATCH_ADVISORY_LOCK_KEY = 71042913
 
 
@@ -179,6 +208,12 @@ def _ingest_remote_outputs(
                 except FileNotFoundError:
                     primary_thumb_key = None
 
+    remote_usage = _fetch_remote_usage_best_effort(backend, execution_ref)
+    cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
+        remote_usage,
+        CostRateCard.from_settings(settings),
+    )
+
     now = datetime.now(UTC)
     expires_at = now + timedelta(days=settings.render_retention_days)
 
@@ -228,6 +263,21 @@ def _ingest_remote_outputs(
             progress_pct=100,
             database_url=settings.database_url,
         )
+        record_usage_cost_event(
+            db,
+            cost_category="render_compute",
+            project_id=job.project_id,
+            source_job_id=job.id,
+            backend_or_provider=job.render_backend,
+            terminal_status="succeeded",
+            cost_usd=cost_usd,
+            usage_json=usage_json,
+            rate_card_json=rate_card_json,
+            credits_charged=job.credits_charged,
+            duration_ms=remote_usage.lambda_billed_ms if remote_usage is not None else None,
+            is_cache_hit=False,
+            occurred_at=now,
+        )
         db.commit()
 
     backend.cleanup_staging(job_id)
@@ -244,6 +294,15 @@ def _mark_remote_failed(
 ) -> str:
     now = datetime.now(UTC)
     sanitized = sanitize_remote_error(error_message)
+    with session_factory() as db:
+        existing_exec = db.scalar(
+            select(RenderJob.external_execution_id).where(RenderJob.id == job_id)
+        )
+    remote_usage = _fetch_remote_usage_best_effort(backend, existing_exec)
+    cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
+        remote_usage,
+        CostRateCard.from_settings(settings),
+    )
     with session_factory() as db:
         job = _select_job_for_update(db, job_id, settings.database_url)
         if job is None:
@@ -277,6 +336,21 @@ def _mark_remote_failed(
             progress_pct=job.progress_pct,
             database_url=settings.database_url,
         )
+        record_usage_cost_event(
+            db,
+            cost_category="render_compute",
+            project_id=job.project_id,
+            source_job_id=job.id,
+            backend_or_provider=job.render_backend,
+            terminal_status="failed",
+            cost_usd=cost_usd,
+            usage_json=usage_json,
+            rate_card_json=rate_card_json,
+            credits_charged=0,
+            duration_ms=remote_usage.lambda_billed_ms if remote_usage is not None else None,
+            is_cache_hit=False,
+            occurred_at=now,
+        )
         db.commit()
     backend.cleanup_staging(job_id)
     return "failed"
@@ -290,6 +364,15 @@ def _mark_remote_cancelled(
     job_id: uuid.UUID,
 ) -> str:
     now = datetime.now(UTC)
+    with session_factory() as db:
+        existing_exec = db.scalar(
+            select(RenderJob.external_execution_id).where(RenderJob.id == job_id)
+        )
+    remote_usage = _fetch_remote_usage_best_effort(backend, existing_exec)
+    cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
+        remote_usage,
+        CostRateCard.from_settings(settings),
+    )
     with session_factory() as db:
         job = _select_job_for_update(db, job_id, settings.database_url)
         if job is None:
@@ -305,6 +388,21 @@ def _mark_remote_cancelled(
             status="cancelled",
             progress_pct=job.progress_pct,
             database_url=settings.database_url,
+        )
+        record_usage_cost_event(
+            db,
+            cost_category="render_compute",
+            project_id=job.project_id,
+            source_job_id=job.id,
+            backend_or_provider=job.render_backend,
+            terminal_status="cancelled",
+            cost_usd=cost_usd,
+            usage_json=usage_json,
+            rate_card_json=rate_card_json,
+            credits_charged=job.credits_charged if job.remote_dispatched_at is not None else 0,
+            duration_ms=remote_usage.lambda_billed_ms if remote_usage is not None else None,
+            is_cache_hit=False,
+            occurred_at=now,
         )
         db.commit()
     backend.cleanup_staging(job_id)
@@ -421,6 +519,10 @@ def _reap_exhausted_remote_dispatches(
         if settings.database_url.startswith("postgresql"):
             stmt = stmt.with_for_update(skip_locked=True)
         stranded = list(db.scalars(stmt).all())
+        cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
+            None,
+            CostRateCard.from_settings(settings),
+        )
         for job in stranded:
             job.status = "failed"
             job.lease_expires_at = None
@@ -439,6 +541,21 @@ def _reap_exhausted_remote_dispatches(
                 status="failed",
                 progress_pct=job.progress_pct,
                 database_url=settings.database_url,
+            )
+            record_usage_cost_event(
+                db,
+                cost_category="render_compute",
+                project_id=job.project_id,
+                source_job_id=job.id,
+                backend_or_provider=job.render_backend,
+                terminal_status="failed",
+                cost_usd=cost_usd,
+                usage_json=usage_json,
+                rate_card_json=rate_card_json,
+                credits_charged=0,
+                duration_ms=0,
+                is_cache_hit=False,
+                occurred_at=now,
             )
             reaped += 1
         if reaped:
@@ -640,6 +757,25 @@ def process_remote_renders_once(
                             db,
                             job=job,
                             note="Refund for failed remote render dispatch",
+                        )
+                        cost_usd, usage_json, rate_card_json = compute_aws_sfn_lambda_cost(
+                            None,
+                            CostRateCard.from_settings(settings),
+                        )
+                        record_usage_cost_event(
+                            db,
+                            cost_category="render_compute",
+                            project_id=job.project_id,
+                            source_job_id=job.id,
+                            backend_or_provider=job.render_backend,
+                            terminal_status="failed",
+                            cost_usd=cost_usd,
+                            usage_json=usage_json,
+                            rate_card_json=rate_card_json,
+                            credits_charged=0,
+                            duration_ms=0,
+                            is_cache_hit=False,
+                            occurred_at=now,
                         )
                     _notify_job_event(
                         db,

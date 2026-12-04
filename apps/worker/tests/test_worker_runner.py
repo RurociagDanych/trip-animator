@@ -32,6 +32,7 @@ from trip_worker.runner import (
     HEARTBEAT_SQL,
     MARK_FAILED_SQL,
     MARK_SUCCEEDED_SQL,
+    _record_local_render_cost_on_conn,
     mark_job_failed,
     mark_job_succeeded,
     record_audit_event,
@@ -2278,3 +2279,136 @@ def test_run_once_records_render_outcome_on_chunked_finalization(
     )
     assert did_work is True
     assert outcomes == [(job_id, "succeeded")]
+
+
+def test_record_local_render_cost_on_conn_statuses_refund_errors_and_dedup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        "trip_worker.runner.record_cost_event",
+        lambda **kwargs: emitted.append(kwargs),
+    )
+
+    class _FakeCostConn:
+        def __init__(
+            self,
+            *,
+            job_credits: int = 100,
+            refunded: bool = False,
+            insert_rowcount: int = 1,
+            insert_exc: Exception | None = None,
+        ) -> None:
+            self.job_credits = job_credits
+            self.refunded = refunded
+            self.insert_rowcount = insert_rowcount
+            self.insert_exc = insert_exc
+            self.inserted_params: list[dict[str, Any]] = []
+            self.commits = 0
+            self.rollbacks = 0
+
+        def execute(self, query: str, params: Any = None) -> _MemoryCursor:
+            if "FROM render_jobs" in query:
+                return _MemoryCursor([(self.job_credits,)], rowcount=1)
+            if "FROM credit_ledger_entries" in query:
+                return _MemoryCursor(
+                    [(1,)] if self.refunded else [], rowcount=1 if self.refunded else 0
+                )
+            if "INSERT INTO usage_cost_events" in query:
+                if self.insert_exc is not None:
+                    raise self.insert_exc
+                self.inserted_params.append(dict(params))
+                return _MemoryCursor([], rowcount=self.insert_rowcount)
+            raise AssertionError(f"Unexpected SQL: {query}")
+
+        def commit(self) -> None:
+            self.commits += 1
+
+        def rollback(self) -> None:
+            self.rollbacks += 1
+
+    settings = WorkerSettings(cost_local_render_hour_usd=0.36)
+    project_id = uuid.uuid4()
+
+    job_ok = uuid.uuid4()
+    conn_ok = _FakeCostConn(job_credits=120)
+    _record_local_render_cost_on_conn(
+        conn_ok,
+        job_id=job_ok,
+        project_id=project_id,
+        status="succeeded",
+        duration_ms=10_000,
+        settings=settings,
+        chunks=3,
+    )
+    assert conn_ok.commits == 1
+    assert conn_ok.rollbacks == 0
+    assert len(conn_ok.inserted_params) == 1
+    assert conn_ok.inserted_params[0]["credits_charged"] == 120
+    assert json.loads(conn_ok.inserted_params[0]["usage_json"]) == {
+        "wall_duration_ms": 10_000,
+        "chunks": 3,
+    }
+    assert len(emitted) == 1
+    assert emitted[0]["source_job_id"] == job_ok
+    assert emitted[0]["credits_charged"] == 120
+
+    job_cancel_unrefunded = uuid.uuid4()
+    conn_cancel_unrefunded = _FakeCostConn(job_credits=80, refunded=False)
+    _record_local_render_cost_on_conn(
+        conn_cancel_unrefunded,
+        job_id=job_cancel_unrefunded,
+        project_id=project_id,
+        status="cancelled",
+        duration_ms=5_000,
+        settings=settings,
+    )
+    assert conn_cancel_unrefunded.inserted_params[0]["credits_charged"] == 80
+
+    job_cancel_refunded = uuid.uuid4()
+    conn_cancel_refunded = _FakeCostConn(job_credits=80, refunded=True)
+    _record_local_render_cost_on_conn(
+        conn_cancel_refunded,
+        job_id=job_cancel_refunded,
+        project_id=project_id,
+        status="cancelled",
+        duration_ms=5_000,
+        settings=settings,
+    )
+    assert conn_cancel_refunded.inserted_params[0]["credits_charged"] == 0
+
+    emitted.clear()
+    conn_dup = _FakeCostConn(job_credits=50, insert_rowcount=0)
+    _record_local_render_cost_on_conn(
+        conn_dup,
+        job_id=uuid.uuid4(),
+        project_id=project_id,
+        status="succeeded",
+        duration_ms=1_000,
+        settings=settings,
+    )
+    assert conn_dup.commits == 1
+    assert emitted == []
+
+    conn_sql_err = _FakeCostConn(insert_exc=RuntimeError("constraint violation"))
+    _record_local_render_cost_on_conn(
+        conn_sql_err,
+        job_id=uuid.uuid4(),
+        project_id=project_id,
+        status="failed",
+        duration_ms=1_000,
+        settings=settings,
+    )
+    assert conn_sql_err.commits == 0
+    assert conn_sql_err.rollbacks == 1
+
+    conn_op_err = _FakeCostConn(insert_exc=psycopg.OperationalError("connection lost"))
+    with pytest.raises(psycopg.OperationalError):
+        _record_local_render_cost_on_conn(
+            conn_op_err,
+            job_id=uuid.uuid4(),
+            project_id=project_id,
+            status="succeeded",
+            duration_ms=1_000,
+            settings=settings,
+        )

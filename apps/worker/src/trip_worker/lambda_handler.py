@@ -533,6 +533,6 @@ def handle_event(
 
 
 def handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
-    _ = context
+    del context
     configure_logging()
     return handle_event(event)

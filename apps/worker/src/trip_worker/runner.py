@@ -10,9 +10,10 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -26,7 +27,11 @@ from trip_telemetry import (
     normalize_activity_type,
     summit_names_loader,
 )
-from trip_telemetry.operational_events import record_render_outcome, start_service_heartbeat
+from trip_telemetry.operational_events import (
+    record_cost_event,
+    record_render_outcome,
+    start_service_heartbeat,
+)
 
 from trip_worker.config import WorkerSettings
 from trip_worker.encoder import (
@@ -102,7 +107,20 @@ WHERE COALESCE(render_backend, 'local') = 'local'
   AND COALESCE(is_chunked, FALSE) = FALSE
   AND lease_expires_at < NOW()
   AND attempt_count >= %(max_attempts)s
-RETURNING id, progress_pct;
+RETURNING id, progress_pct, project_id;
+"""
+
+JOB_COST_METRICS_SQL = """
+SELECT
+    GREATEST(
+        0,
+        FLOOR(EXTRACT(EPOCH FROM (NOW() - COALESCE(MIN(c.created_at), rj.created_at))) * 1000)
+    )::BIGINT AS elapsed_ms,
+    GREATEST(COUNT(c.id), 1)::INTEGER AS chunk_count
+FROM render_jobs rj
+LEFT JOIN render_job_chunks c ON c.render_job_id = rj.id
+WHERE rj.id = %(job_id)s
+GROUP BY rj.id, rj.created_at;
 """
 
 HEARTBEAT_SQL = """
@@ -727,9 +745,15 @@ def refund_render_job_credits(
         logger.debug("Credit refund skipped for job %s: %s", job_id, exc)
 
 
-def reap_exhausted_jobs(conn: DbConnection, *, max_attempts: int) -> int:
+def reap_exhausted_jobs(
+    conn: DbConnection,
+    *,
+    max_attempts: int,
+    settings: WorkerSettings | None = None,
+) -> int:
     cur = conn.execute(REAP_EXHAUSTED_SQL, {"max_attempts": max_attempts})
     rows = cur.fetchall()
+    reaped_for_cost: list[tuple[uuid.UUID, uuid.UUID]] = []
     for r in rows:
         jid = _parse_uuid(r[0])
         refund_render_job_credits(conn, job_id=jid, note="Refund for exhausted local render")
@@ -739,13 +763,40 @@ def reap_exhausted_jobs(conn: DbConnection, *, max_attempts: int) -> int:
             status="failed",
             progress_pct=int(r[1]) if len(r) > 1 and r[1] is not None else 0,
         )
+        if len(r) > 2 and r[2] is not None:
+            reaped_for_cost.append((jid, _parse_uuid(r[2])))
     conn.commit()
+    if reaped_for_cost:
+        cfg = settings or WorkerSettings()
+        for jid, pid in reaped_for_cost:
+            try:
+                _record_job_cost_with_metrics_on_conn(
+                    conn,
+                    job_id=jid,
+                    project_id=pid,
+                    status="failed",
+                    fallback_duration_ms=0,
+                    fallback_chunks=1,
+                    settings=cfg,
+                )
+            except Exception:
+                logger.warning(
+                    "Best-effort local render cost recording failed for reaped job %s",
+                    jid,
+                    exc_info=True,
+                )
     return max(len(rows), max(0, int(cur.rowcount)))
 
 
-def reap_exhausted_chunks(conn: DbConnection, *, max_attempts: int) -> int:
+def reap_exhausted_chunks(
+    conn: DbConnection,
+    *,
+    max_attempts: int,
+    settings: WorkerSettings | None = None,
+) -> int:
     cur = conn.execute(REAP_EXHAUSTED_CHUNKS_SQL, {"max_attempts": max_attempts})
     rows = cur.fetchall()
+    failed_parents: list[tuple[uuid.UUID, uuid.UUID]] = []
     if rows:
         failed_job_ids: set[uuid.UUID] = set()
         for r in rows:
@@ -771,7 +822,28 @@ def reap_exhausted_chunks(conn: DbConnection, *, max_attempts: int) -> int:
                     status="failed",
                     progress_pct=int(parent_row[3]) if parent_row[3] is not None else 0,
                 )
+                if len(parent_row) > 2 and parent_row[2] is not None:
+                    failed_parents.append((jid, _parse_uuid(parent_row[2])))
     conn.commit()
+    if failed_parents:
+        cfg = settings or WorkerSettings()
+        for jid, pid in failed_parents:
+            try:
+                _record_job_cost_with_metrics_on_conn(
+                    conn,
+                    job_id=jid,
+                    project_id=pid,
+                    status="failed",
+                    fallback_duration_ms=0,
+                    fallback_chunks=1,
+                    settings=cfg,
+                )
+            except Exception:
+                logger.warning(
+                    "Best-effort local render cost recording failed for reaped chunked job %s",
+                    jid,
+                    exc_info=True,
+                )
     return max(len(rows), max(0, int(cur.rowcount)))
 
 
@@ -1569,10 +1641,37 @@ def _finalize_chunked_job(
     started_at: datetime | None = None,
 ) -> str:
     t_start = started_at or datetime.now(UTC)
+    finalize_started = time.monotonic()
+    chunks_count = 1
     heartbeat_interval_s = min(
         settings.lease_heartbeat_interval_seconds,
         max(0.05, settings.lease_seconds / 3.0),
     )
+
+    def _record_final_cost(
+        lease: _JobLeaseSession,
+        *,
+        status: str,
+        fallback_chunks: int,
+    ) -> None:
+        try:
+            lease.run(
+                lambda conn: _record_job_cost_with_metrics_on_conn(
+                    conn,
+                    job_id=job.id,
+                    project_id=job.project_id,
+                    status=status,
+                    fallback_duration_ms=int(round(elapsed_ms(finalize_started))),
+                    fallback_chunks=fallback_chunks,
+                    settings=settings,
+                )
+            )
+        except Exception:
+            logger.warning(
+                "Best-effort local render cost recording failed for %s",
+                job.id,
+                exc_info=True,
+            )
 
     with _JobLeaseSession(
         conn_factory,
@@ -1609,9 +1708,11 @@ def _finalize_chunked_job(
             if cancelled or manifest is None:
                 if cancelled:
                     _delete_blob_best_effort(store, chunk_manifest_key(job.id))
+                    _record_final_cost(lease, status="cancelled", fallback_chunks=chunks_count)
                 return "cancelled"
             if not chunks_meta:
                 raise ValueError("No succeeded chunks available for finalization")
+            chunks_count = len(chunks_meta)
 
             output_key = f"outputs/{job.id}.mp4"
             thumbnail_key = f"outputs/{job.id}.webp"
@@ -1695,7 +1796,10 @@ def _finalize_chunked_job(
                 )
                 return "succeeded"
 
-            return lease.run(_commit_final)
+            final_status = lease.run(_commit_final)
+            if final_status in {"succeeded", "cancelled"}:
+                _record_final_cost(lease, status=final_status, fallback_chunks=chunks_count)
+            return final_status
 
         except RenderCancelledError:
             lease.stop_background_renewer()
@@ -1715,14 +1819,17 @@ def _finalize_chunked_job(
                 )
                 return "cancelled"
 
-            return lease.run(_cancel_cleanup)
+            cancel_status = lease.run(_cancel_cleanup)
+            if cancel_status == "cancelled":
+                _record_final_cost(lease, status="cancelled", fallback_chunks=chunks_count)
+            return cancel_status
 
         except Exception as exc:
             lease.stop_background_renewer()
             msg = _sanitize_error_message(exc)
             logger.exception("Chunked job %s finalization failed: %s", job.id, msg)
 
-            def _fail_final(conn: DbConnection) -> str:
+            def _fail_final(conn: DbConnection) -> tuple[str, bool]:
                 row = conn.execute(
                     FAIL_CHUNKED_JOB_SQL, {"job_id": job.id, "error_message": msg}
                 ).fetchone()
@@ -1746,9 +1853,12 @@ def _finalize_chunked_job(
                     event_type="render_failed",
                     metadata={"job_id": str(job.id), "error": msg, "is_chunked": True},
                 )
-                return "failed"
+                return ("failed", row is not None)
 
-            return lease.run(_fail_final)
+            fail_status, transitioned = lease.run(_fail_final)
+            if transitioned:
+                _record_final_cost(lease, status="failed", fallback_chunks=chunks_count)
+            return fail_status
 
 
 def process_claimed_chunk(
@@ -1802,6 +1912,7 @@ def _process_claimed_chunk(
     render_fn: RenderCallable,
     browser_host: WarmPlaywrightHost | None,
 ) -> str:
+    chunk_started = time.monotonic()
     heartbeat_interval_s = min(
         settings.lease_heartbeat_interval_seconds,
         max(0.05, settings.lease_seconds / 3.0),
@@ -1976,7 +2087,7 @@ def _process_claimed_chunk(
                 exc_info=True,
             )
 
-            def _handle_chunk_error(conn: DbConnection) -> str:
+            def _handle_chunk_error(conn: DbConnection) -> tuple[str, uuid.UUID | None]:
                 res_row = conn.execute(
                     MARK_CHUNK_FAILED_SQL,
                     {
@@ -1989,8 +2100,9 @@ def _process_claimed_chunk(
                 ).fetchone()
                 if res_row is None:
                     conn.commit()
-                    return "lost_lease"
+                    return ("lost_lease", None)
                 chunk_status = str(res_row[0])
+                failed_project_id: uuid.UUID | None = None
                 if chunk_status == "failed":
                     parent_row = conn.execute(
                         FAIL_CHUNKED_JOB_SQL,
@@ -2009,6 +2121,8 @@ def _process_claimed_chunk(
                             status="failed",
                             progress_pct=int(parent_row[3]) if parent_row[3] is not None else 0,
                         )
+                        if len(parent_row) > 2 and parent_row[2] is not None:
+                            failed_project_id = _parse_uuid(parent_row[2])
                     conn.commit()
                     _delete_blob_best_effort(store, chunk_manifest_key(chunk.render_job_id))
                     if job_meta is not None:
@@ -2026,9 +2140,220 @@ def _process_claimed_chunk(
                         )
                 else:
                     conn.commit()
-                return chunk_status
+                return (chunk_status, failed_project_id)
 
-            return lease.run(_handle_chunk_error)
+            chunk_status, failed_project_id = lease.run(_handle_chunk_error)
+            if failed_project_id is not None:
+                try:
+                    lease.run(
+                        lambda conn: _record_job_cost_with_metrics_on_conn(
+                            conn,
+                            job_id=chunk.render_job_id,
+                            project_id=failed_project_id,
+                            status="failed",
+                            fallback_duration_ms=int(round(elapsed_ms(chunk_started))),
+                            fallback_chunks=1,
+                            settings=settings,
+                        )
+                    )
+                except Exception:
+                    logger.warning(
+                        "Best-effort local render cost recording failed for %s",
+                        chunk.render_job_id,
+                        exc_info=True,
+                    )
+            return chunk_status
+
+
+def _record_local_render_cost_on_conn(
+    conn: DbConnection,
+    *,
+    job_id: uuid.UUID,
+    project_id: uuid.UUID,
+    status: str,
+    duration_ms: int,
+    settings: WorkerSettings,
+    chunks: int = 1,
+) -> None:
+    if status not in {"succeeded", "failed", "cancelled"}:
+        return
+    try:
+        clamped_ms = max(0, int(duration_ms))
+        chunk_count = max(1, int(chunks))
+        rate = Decimal(str(settings.cost_local_render_hour_usd))
+        raw_cost = (Decimal(clamped_ms) / Decimal(3_600_000)) * rate
+        cost_usd = (
+            Decimal("0.000000")
+            if raw_cost <= 0
+            else raw_cost.quantize(Decimal("0.000001"), rounding=ROUND_HALF_UP)
+        )
+        usage_json = json.dumps({"wall_duration_ms": clamped_ms, "chunks": chunk_count})
+        rate_card_json = json.dumps({"local_render_hour_usd": str(rate)})
+        idem_key = f"render_compute:{job_id}"
+        credits_charged = 0
+        cur = conn.execute(
+            "SELECT credits_charged FROM render_jobs WHERE id = %(job_id)s",
+            {"job_id": job_id},
+        )
+        row = cur.fetchone()
+        job_credits = max(0, int(row[0])) if row is not None and row[0] is not None else 0
+        if status == "succeeded":
+            credits_charged = job_credits
+        elif status == "cancelled" and job_credits > 0:
+            refund_cur = conn.execute(
+                "SELECT 1 FROM credit_ledger_entries "
+                "WHERE idempotency_key = %(idempotency_key)s LIMIT 1",
+                {"idempotency_key": f"render_refund:{job_id}"},
+            )
+            if refund_cur.fetchone() is None:
+                credits_charged = job_credits
+        insert_cur = conn.execute(
+            """
+            INSERT INTO usage_cost_events (
+                id,
+                occurred_at,
+                cost_category,
+                project_id,
+                source_job_id,
+                idempotency_key,
+                backend_or_provider,
+                terminal_status,
+                is_cache_hit,
+                credits_charged,
+                duration_ms,
+                cost_usd,
+                usage_json,
+                rate_card_json
+            )
+            VALUES (
+                %(id)s,
+                %(occurred_at)s,
+                'render_compute',
+                %(project_id)s,
+                %(source_job_id)s,
+                %(idempotency_key)s,
+                'local',
+                %(terminal_status)s,
+                FALSE,
+                %(credits_charged)s,
+                %(duration_ms)s,
+                %(cost_usd)s,
+                %(usage_json)s::jsonb,
+                %(rate_card_json)s::jsonb
+            )
+            ON CONFLICT (idempotency_key) DO NOTHING
+            """,
+            {
+                "id": uuid.uuid4(),
+                "occurred_at": datetime.now(UTC),
+                "project_id": project_id,
+                "source_job_id": job_id,
+                "idempotency_key": idem_key,
+                "terminal_status": status,
+                "credits_charged": credits_charged,
+                "duration_ms": clamped_ms,
+                "cost_usd": cost_usd,
+                "usage_json": usage_json,
+                "rate_card_json": rate_card_json,
+            },
+        )
+        inserted = int(insert_cur.rowcount or 0) > 0
+        conn.commit()
+        if inserted:
+            record_cost_event(
+                service="worker",
+                category="render_compute",
+                project_id=project_id,
+                source_job_id=job_id,
+                backend_or_provider="local",
+                status=status,
+                cost_usd=str(cost_usd),
+                credits_charged=credits_charged,
+                is_cache_hit=False,
+            )
+    except (psycopg.OperationalError, psycopg.InterfaceError):
+        raise
+    except Exception:
+        with suppress(Exception):
+            conn.rollback()
+        logger.warning(
+            "Best-effort local render cost recording skipped for %s",
+            job_id,
+            exc_info=True,
+        )
+
+
+def _record_job_cost_with_metrics_on_conn(
+    conn: DbConnection,
+    *,
+    job_id: uuid.UUID,
+    project_id: uuid.UUID,
+    status: str,
+    fallback_duration_ms: int,
+    fallback_chunks: int,
+    settings: WorkerSettings,
+) -> None:
+    if status not in {"succeeded", "failed", "cancelled"}:
+        return
+    duration_ms = max(0, int(fallback_duration_ms))
+    chunks = max(1, int(fallback_chunks))
+    try:
+        row = conn.execute(JOB_COST_METRICS_SQL, {"job_id": job_id}).fetchone()
+        if row is not None:
+            if row[0] is not None:
+                duration_ms = max(duration_ms, int(row[0]))
+            if row[1] is not None:
+                chunks = max(chunks, int(row[1]))
+    except (psycopg.OperationalError, psycopg.InterfaceError):
+        raise
+    except Exception:
+        with suppress(Exception):
+            conn.rollback()
+        logger.warning(
+            "Best-effort job cost metrics lookup skipped for %s",
+            job_id,
+            exc_info=True,
+        )
+    _record_local_render_cost_on_conn(
+        conn,
+        job_id=job_id,
+        project_id=project_id,
+        status=status,
+        duration_ms=duration_ms,
+        settings=settings,
+        chunks=chunks,
+    )
+
+
+def _record_local_render_cost_best_effort(
+    conn_factory: Callable[[], AbstractContextManager[DbConnection]],
+    *,
+    job_id: uuid.UUID,
+    project_id: uuid.UUID,
+    status: str,
+    duration_ms: int,
+    settings: WorkerSettings,
+    chunks: int = 1,
+) -> None:
+    if status not in {"succeeded", "failed", "cancelled"}:
+        return
+    try:
+        with conn_factory() as conn:
+            _record_local_render_cost_on_conn(
+                conn,
+                job_id=job_id,
+                project_id=project_id,
+                status=status,
+                duration_ms=duration_ms,
+                settings=settings,
+                chunks=chunks,
+            )
+    except Exception:
+        logger.warning(
+            "Best-effort local render cost recording skipped for %s",
+            job_id,
+            exc_info=True,
+        )
 
 
 def process_claimed_job(
@@ -2057,6 +2382,7 @@ def process_claimed_job(
         )
         return status
     finally:
+        total_ms = elapsed_ms(started)
         if status != "chunked_in_progress":
             record_render_outcome(job.id, status)
         logger.info(
@@ -2066,7 +2392,7 @@ def process_claimed_job(
                 **job_extra,
                 "event": "job_finish",
                 "status": status,
-                "duration_ms": elapsed_ms(started),
+                "duration_ms": total_ms,
                 "rss_mb": current_rss_mb(),
             },
         )
@@ -2083,6 +2409,7 @@ def _process_claimed_job(
     frame_count_fn: FrameCountCallable,
 ) -> str:
     started_at = datetime.now(UTC)
+    started_mono = time.monotonic()
     heartbeat_interval_s = min(
         settings.lease_heartbeat_interval_seconds,
         max(0.05, settings.lease_seconds / 3.0),
@@ -2094,118 +2421,57 @@ def _process_claimed_job(
         lease_seconds=settings.lease_seconds,
         heartbeat_interval_s=heartbeat_interval_s,
     ) as lease:
-        try:
-            total_frames_spec = _compute_spec_total_frames(job.spec_json)
-            cinematic_stops = job.spec_json.get("photo_card_style") == "cinematic_stop"
-            if cinematic_stops:
-
-                def _load_probe_manifest(
-                    conn: DbConnection,
-                ) -> tuple[bool, RenderManifest | None, dict[str, bytes]]:
-                    return _load_manifest_and_photo_assets(
+        result_status = _run_claimed_job_in_lease(
+            lease,
+            conn_factory=conn_factory,
+            job=job,
+            settings=settings,
+            store=store,
+            started_at=started_at,
+            render_fn=render_fn,
+            browser_host=browser_host,
+            frame_count_fn=frame_count_fn,
+        )
+        if result_status in {"succeeded", "failed", "cancelled"}:
+            duration_ms = int(round(elapsed_ms(started_mono)))
+            try:
+                lease.run(
+                    lambda conn: _record_local_render_cost_on_conn(
                         conn,
                         job_id=job.id,
                         project_id=job.project_id,
-                        spec_json=job.spec_json,
+                        status=result_status,
+                        duration_ms=duration_ms,
                         settings=settings,
-                        store=store,
-                        load_assets=False,
                     )
+                )
+            except Exception:
+                logger.warning(
+                    "Best-effort local render cost recording failed for %s",
+                    job.id,
+                    exc_info=True,
+                )
+        return result_status
 
-                probe_cancelled, probe_manifest, _ = lease.run(_load_probe_manifest)
-                if probe_cancelled or probe_manifest is None:
-                    return "cancelled"
-                if probe_manifest.photos:
-                    probe_started = time.monotonic()
-                    logger.info(
-                        "Probe started",
-                        extra={"event": "probe_start", "job_id": job.id, "stage": "probe"},
-                    )
-                    total_frames_spec = frame_count_fn(probe_manifest, settings, browser_host)
-                    logger.info(
-                        "Probe finished: %d frames",
-                        total_frames_spec,
-                        extra={
-                            "event": "probe_finish",
-                            "job_id": job.id,
-                            "stage": "probe",
-                            "duration_ms": elapsed_ms(probe_started),
-                        },
-                    )
 
-            if total_frames_spec > settings.chunk_threshold_frames:
+def _run_claimed_job_in_lease(
+    lease: _JobLeaseSession,
+    *,
+    conn_factory: Callable[[], AbstractContextManager[DbConnection]],
+    job: ClaimedJob,
+    settings: WorkerSettings,
+    store: ObjectStore,
+    started_at: datetime,
+    render_fn: RenderCallable,
+    browser_host: WarmPlaywrightHost | None,
+    frame_count_fn: FrameCountCallable,
+) -> str:
+    try:
+        total_frames_spec = _compute_spec_total_frames(job.spec_json)
+        cinematic_stops = job.spec_json.get("photo_card_style") == "cinematic_stop"
+        if cinematic_stops:
 
-                def _prepare_chunked(
-                    conn: DbConnection,
-                ) -> tuple[bool, bool]:
-                    if is_job_cancelled(conn, job_id=job.id):
-                        return (True, False)
-                    _cancelled, _manifest, _assets = _load_manifest_and_photo_assets(
-                        conn,
-                        job_id=job.id,
-                        project_id=job.project_id,
-                        spec_json=job.spec_json,
-                        settings=settings,
-                        store=store,
-                        load_assets=False,
-                    )
-                    if _cancelled or _manifest is None:
-                        return (True, False)
-                    if cinematic_stops:
-                        _manifest = _with_film_frame_count(_manifest, total_frames_spec)
-                    manifest_key = chunk_manifest_key(job.id)
-                    store.put_bytes(
-                        manifest_key,
-                        _manifest.model_dump_json().encode("utf-8"),
-                        content_type="application/json",
-                    )
-                    split_ok = _split_job_into_chunks(
-                        conn,
-                        job=job,
-                        total_frames=total_frames_spec,
-                        chunk_size_frames=settings.chunk_size_frames,
-                        preroll_frames=settings.chunk_preroll_frames,
-                    )
-                    if not split_ok:
-                        _delete_blob_best_effort(store, manifest_key)
-                    return (False, split_ok)
-
-                cancelled_at_start, split_ok = lease.run(_prepare_chunked)
-                if cancelled_at_start:
-                    return "cancelled"
-                if not split_ok:
-                    return "lost_lease"
-
-                last_result = "chunked_in_progress"
-                while True:
-                    with conn_factory() as chunk_conn:
-                        next_chunk = claim_next_chunk(
-                            chunk_conn,
-                            max_attempts=settings.max_attempts,
-                            lease_seconds=settings.lease_seconds,
-                            job_id=job.id,
-                        )
-                    if next_chunk is None:
-                        break
-                    last_result = process_claimed_chunk(
-                        conn_factory,
-                        next_chunk,
-                        settings,
-                        store,
-                        render_fn=render_fn,
-                        browser_host=browser_host,
-                    )
-                    if last_result in {"succeeded", "failed", "cancelled"}:
-                        with conn_factory() as check_conn:
-                            row = check_conn.execute(
-                                CHECK_STATUS_SQL, {"job_id": job.id}
-                            ).fetchone()
-                            check_conn.commit()
-                        if row is not None and str(row[0]) in {"succeeded", "failed", "cancelled"}:
-                            return str(row[0])
-                return last_result
-
-            def _load_job_inputs(
+            def _load_probe_manifest(
                 conn: DbConnection,
             ) -> tuple[bool, RenderManifest | None, dict[str, bytes]]:
                 return _load_manifest_and_photo_assets(
@@ -2215,200 +2481,307 @@ def _process_claimed_job(
                     spec_json=job.spec_json,
                     settings=settings,
                     store=store,
+                    load_assets=False,
                 )
 
-            cancelled_at_start, manifest, photo_assets = lease.run(_load_job_inputs)
-            if cancelled_at_start or manifest is None:
+            probe_cancelled, probe_manifest, _ = lease.run(_load_probe_manifest)
+            if probe_cancelled or probe_manifest is None:
                 return "cancelled"
-            if cinematic_stops:
-                manifest = _with_film_frame_count(manifest, total_frames_spec)
-
-            output_key = f"outputs/{job.id}.mp4"
-            thumbnail_key = f"outputs/{job.id}.webp"
-
-            lease.start_background_renewer()
-            try:
-                with tempfile.TemporaryDirectory(prefix="trip_render_") as tmpdir:
-                    tmp_root = Path(tmpdir)
-                    mp4_path = tmp_root / f"{job.id}.mp4"
-
-                    _execute_render(
-                        render_fn,
-                        manifest,
-                        mp4_path,
-                        settings,
-                        browser_host=browser_host,
-                        on_progress=lease.on_render_progress,
-                        is_cancelled=lease.is_cancelled,
-                        photo_assets=photo_assets,
-                    )
-
-                    probe = _verify_and_upload_render(
-                        mp4_path,
-                        manifest,
-                        settings,
-                        lease,
-                        store,
-                        job_id=job.id,
-                        output_key=output_key,
-                        thumbnail_key=thumbnail_key,
-                    )
-            finally:
-                lease.stop_background_renewer()
-
-            completed_at = datetime.now(UTC)
-            expires_at = completed_at + timedelta(hours=settings.output_ttl_hours)
-
-            def _complete_job(conn: DbConnection) -> str:
-                committed = mark_job_succeeded(
-                    conn,
-                    job_id=job.id,
-                    attempt_count=job.attempt_count,
-                    output_object_key=output_key,
-                    thumbnail_key=thumbnail_key,
-                    expires_at=expires_at,
-                )
-                if not committed:
-                    if is_job_cancelled(conn, job_id=job.id):
-                        store.delete(output_key)
-                        store.delete(thumbnail_key)
-                        return "cancelled"
-                    logger.warning(
-                        "Lost lease/fencing token for job %s (attempt=%d) before commit",
-                        job.id,
-                        job.attempt_count,
-                        extra={"event": "lease_lost", "job_id": job.id, "stage": "commit"},
-                    )
-                    return "lost_lease"
-                record_audit_event(
-                    conn,
-                    user_id=job.owner_user_id,
-                    project_id=job.project_id,
-                    event_type="render_succeeded",
-                    metadata={
-                        "job_id": str(job.id),
-                        "project_id": str(job.project_id),
-                        "width": probe.width,
-                        "height": probe.height,
-                        "duration_s": probe.duration_s,
-                        "fps": manifest.fps,
-                        "is_preview": manifest.is_preview,
-                        "render_started_at": started_at.isoformat(),
-                        "render_completed_at": completed_at.isoformat(),
-                    },
-                )
-                return "succeeded"
-
-            return lease.run(_complete_job)
-
-        except RenderCancelledError:
-            lease.stop_background_renewer()
-
-            def _handle_cancel(conn: DbConnection) -> str:
-                if not is_job_cancelled(conn, job_id=job.id):
-                    logger.warning(
-                        "Lost lease/fencing token for job %s (attempt=%d); aborting cleanly",
-                        job.id,
-                        job.attempt_count,
-                        extra={"event": "lease_lost", "job_id": job.id, "stage": "cancel"},
-                    )
-                    return "lost_lease"
+            if probe_manifest.photos:
+                probe_started = time.monotonic()
                 logger.info(
-                    "Render job %s cancelled; aborting cleanly",
-                    job.id,
-                    extra={"event": "job_cancelled", "job_id": job.id, "stage": "cancel"},
+                    "Probe started",
+                    extra={"event": "probe_start", "job_id": job.id, "stage": "probe"},
                 )
-                record_audit_event(
-                    conn,
-                    user_id=job.owner_user_id,
-                    project_id=job.project_id,
-                    event_type="render_cancelled",
-                    metadata={"job_id": str(job.id), "project_id": str(job.project_id)},
-                )
-                return "cancelled"
-
-            return lease.run(_handle_cancel)
-
-        except (ValidationError, ValueError) as exc:
-            lease.stop_background_renewer()
-            msg = _sanitize_error_message(exc)
-            logger.warning(
-                "Render job %s failed validation fatally: %s",
-                job.id,
-                msg,
-                extra={"event": "job_failed_fatal", "job_id": job.id, "stage": "job"},
-            )
-
-            def _handle_fatal(conn: DbConnection) -> str:
-                final_status = mark_job_failed(
-                    conn,
-                    job_id=job.id,
-                    attempt_count=job.attempt_count,
-                    error_message=msg,
-                    max_attempts=settings.max_attempts,
-                    fatal=True,
-                )
-                if final_status is None:
-                    logger.warning(
-                        "Fencing token lost for job %s (attempt=%d) during fatal failure",
-                        job.id,
-                        job.attempt_count,
-                        extra={"event": "lease_lost", "job_id": job.id, "stage": "fail"},
-                    )
-                    return "lost_lease"
-                record_audit_event(
-                    conn,
-                    user_id=job.owner_user_id,
-                    project_id=job.project_id,
-                    event_type="render_failed",
-                    metadata={"job_id": str(job.id), "error": msg, "fatal": True},
-                )
-                return final_status
-
-            return lease.run(_handle_fatal)
-
-        except Exception as exc:
-            lease.stop_background_renewer()
-            msg = _sanitize_error_message(exc)
-            logger.exception(
-                "Render job %s failed: %s",
-                job.id,
-                msg,
-                extra={"event": "job_failed", "job_id": job.id, "stage": "job"},
-            )
-
-            def _handle_error(conn: DbConnection) -> str:
-                final_status = mark_job_failed(
-                    conn,
-                    job_id=job.id,
-                    attempt_count=job.attempt_count,
-                    error_message=msg,
-                    max_attempts=settings.max_attempts,
-                    fatal=False,
-                )
-                if final_status is None:
-                    logger.warning(
-                        "Fencing token lost for job %s (attempt=%d) during error handling",
-                        job.id,
-                        job.attempt_count,
-                        extra={"event": "lease_lost", "job_id": job.id, "stage": "fail"},
-                    )
-                    return "lost_lease"
-                record_audit_event(
-                    conn,
-                    user_id=job.owner_user_id,
-                    project_id=job.project_id,
-                    event_type="render_failed",
-                    metadata={
-                        "job_id": str(job.id),
-                        "attempt": job.attempt_count,
-                        "status_after": final_status,
-                        "error": msg,
+                total_frames_spec = frame_count_fn(probe_manifest, settings, browser_host)
+                logger.info(
+                    "Probe finished: %d frames",
+                    total_frames_spec,
+                    extra={
+                        "event": "probe_finish",
+                        "job_id": job.id,
+                        "stage": "probe",
+                        "duration_ms": elapsed_ms(probe_started),
                     },
                 )
-                return final_status
 
-            return lease.run(_handle_error)
+        if total_frames_spec > settings.chunk_threshold_frames:
+
+            def _prepare_chunked(
+                conn: DbConnection,
+            ) -> tuple[bool, bool]:
+                if is_job_cancelled(conn, job_id=job.id):
+                    return (True, False)
+                _cancelled, _manifest, _assets = _load_manifest_and_photo_assets(
+                    conn,
+                    job_id=job.id,
+                    project_id=job.project_id,
+                    spec_json=job.spec_json,
+                    settings=settings,
+                    store=store,
+                    load_assets=False,
+                )
+                if _cancelled or _manifest is None:
+                    return (True, False)
+                if cinematic_stops:
+                    _manifest = _with_film_frame_count(_manifest, total_frames_spec)
+                manifest_key = chunk_manifest_key(job.id)
+                store.put_bytes(
+                    manifest_key,
+                    _manifest.model_dump_json().encode("utf-8"),
+                    content_type="application/json",
+                )
+                split_ok = _split_job_into_chunks(
+                    conn,
+                    job=job,
+                    total_frames=total_frames_spec,
+                    chunk_size_frames=settings.chunk_size_frames,
+                    preroll_frames=settings.chunk_preroll_frames,
+                )
+                if not split_ok:
+                    _delete_blob_best_effort(store, manifest_key)
+                return (False, split_ok)
+
+            cancelled_at_start, split_ok = lease.run(_prepare_chunked)
+            if cancelled_at_start:
+                return "cancelled"
+            if not split_ok:
+                return "lost_lease"
+
+            while True:
+                with conn_factory() as chunk_conn:
+                    next_chunk = claim_next_chunk(
+                        chunk_conn,
+                        max_attempts=settings.max_attempts,
+                        lease_seconds=settings.lease_seconds,
+                        job_id=job.id,
+                    )
+                if next_chunk is None:
+                    with conn_factory() as check_conn:
+                        row = check_conn.execute(CHECK_STATUS_SQL, {"job_id": job.id}).fetchone()
+                        check_conn.commit()
+                    if row is not None and str(row[0]) in {"succeeded", "failed", "cancelled"}:
+                        return str(row[0])
+                    return "chunked_in_progress"
+                chunk_result = process_claimed_chunk(
+                    conn_factory,
+                    next_chunk,
+                    settings,
+                    store,
+                    render_fn=render_fn,
+                    browser_host=browser_host,
+                )
+                if chunk_result in {"succeeded", "failed", "cancelled"}:
+                    with conn_factory() as check_conn:
+                        row = check_conn.execute(CHECK_STATUS_SQL, {"job_id": job.id}).fetchone()
+                        check_conn.commit()
+                    if row is not None and str(row[0]) in {"succeeded", "failed", "cancelled"}:
+                        return str(row[0])
+
+        def _load_job_inputs(
+            conn: DbConnection,
+        ) -> tuple[bool, RenderManifest | None, dict[str, bytes]]:
+            return _load_manifest_and_photo_assets(
+                conn,
+                job_id=job.id,
+                project_id=job.project_id,
+                spec_json=job.spec_json,
+                settings=settings,
+                store=store,
+            )
+
+        cancelled_at_start, manifest, photo_assets = lease.run(_load_job_inputs)
+        if cancelled_at_start or manifest is None:
+            return "cancelled"
+        if cinematic_stops:
+            manifest = _with_film_frame_count(manifest, total_frames_spec)
+
+        output_key = f"outputs/{job.id}.mp4"
+        thumbnail_key = f"outputs/{job.id}.webp"
+
+        lease.start_background_renewer()
+        try:
+            with tempfile.TemporaryDirectory(prefix="trip_render_") as tmpdir:
+                tmp_root = Path(tmpdir)
+                mp4_path = tmp_root / f"{job.id}.mp4"
+
+                _execute_render(
+                    render_fn,
+                    manifest,
+                    mp4_path,
+                    settings,
+                    browser_host=browser_host,
+                    on_progress=lease.on_render_progress,
+                    is_cancelled=lease.is_cancelled,
+                    photo_assets=photo_assets,
+                )
+
+                probe = _verify_and_upload_render(
+                    mp4_path,
+                    manifest,
+                    settings,
+                    lease,
+                    store,
+                    job_id=job.id,
+                    output_key=output_key,
+                    thumbnail_key=thumbnail_key,
+                )
+        finally:
+            lease.stop_background_renewer()
+
+        completed_at = datetime.now(UTC)
+        expires_at = completed_at + timedelta(hours=settings.output_ttl_hours)
+
+        def _complete_job(conn: DbConnection) -> str:
+            committed = mark_job_succeeded(
+                conn,
+                job_id=job.id,
+                attempt_count=job.attempt_count,
+                output_object_key=output_key,
+                thumbnail_key=thumbnail_key,
+                expires_at=expires_at,
+            )
+            if not committed:
+                if is_job_cancelled(conn, job_id=job.id):
+                    store.delete(output_key)
+                    store.delete(thumbnail_key)
+                    return "cancelled"
+                logger.warning(
+                    "Lost lease/fencing token for job %s (attempt=%d) before commit",
+                    job.id,
+                    job.attempt_count,
+                    extra={"event": "lease_lost", "job_id": job.id, "stage": "commit"},
+                )
+                return "lost_lease"
+            record_audit_event(
+                conn,
+                user_id=job.owner_user_id,
+                project_id=job.project_id,
+                event_type="render_succeeded",
+                metadata={
+                    "job_id": str(job.id),
+                    "project_id": str(job.project_id),
+                    "width": probe.width,
+                    "height": probe.height,
+                    "duration_s": probe.duration_s,
+                    "fps": manifest.fps,
+                    "is_preview": manifest.is_preview,
+                    "render_started_at": started_at.isoformat(),
+                    "render_completed_at": completed_at.isoformat(),
+                },
+            )
+            return "succeeded"
+
+        return lease.run(_complete_job)
+
+    except RenderCancelledError:
+        lease.stop_background_renewer()
+
+        def _handle_cancel(conn: DbConnection) -> str:
+            if not is_job_cancelled(conn, job_id=job.id):
+                logger.warning(
+                    "Lost lease/fencing token for job %s (attempt=%d); aborting cleanly",
+                    job.id,
+                    job.attempt_count,
+                    extra={"event": "lease_lost", "job_id": job.id, "stage": "cancel"},
+                )
+                return "lost_lease"
+            logger.info(
+                "Render job %s cancelled; aborting cleanly",
+                job.id,
+                extra={"event": "job_cancelled", "job_id": job.id, "stage": "cancel"},
+            )
+            record_audit_event(
+                conn,
+                user_id=job.owner_user_id,
+                project_id=job.project_id,
+                event_type="render_cancelled",
+                metadata={"job_id": str(job.id), "project_id": str(job.project_id)},
+            )
+            return "cancelled"
+
+        return lease.run(_handle_cancel)
+
+    except (ValidationError, ValueError) as exc:
+        lease.stop_background_renewer()
+        msg = _sanitize_error_message(exc)
+        logger.warning(
+            "Render job %s failed validation fatally: %s",
+            job.id,
+            msg,
+            extra={"event": "job_failed_fatal", "job_id": job.id, "stage": "job"},
+        )
+
+        def _handle_fatal(conn: DbConnection) -> str:
+            final_status = mark_job_failed(
+                conn,
+                job_id=job.id,
+                attempt_count=job.attempt_count,
+                error_message=msg,
+                max_attempts=settings.max_attempts,
+                fatal=True,
+            )
+            if final_status is None:
+                logger.warning(
+                    "Fencing token lost for job %s (attempt=%d) during fatal failure",
+                    job.id,
+                    job.attempt_count,
+                    extra={"event": "lease_lost", "job_id": job.id, "stage": "fail"},
+                )
+                return "lost_lease"
+            record_audit_event(
+                conn,
+                user_id=job.owner_user_id,
+                project_id=job.project_id,
+                event_type="render_failed",
+                metadata={"job_id": str(job.id), "error": msg, "fatal": True},
+            )
+            return final_status
+
+        return lease.run(_handle_fatal)
+
+    except Exception as exc:
+        lease.stop_background_renewer()
+        msg = _sanitize_error_message(exc)
+        logger.exception(
+            "Render job %s failed: %s",
+            job.id,
+            msg,
+            extra={"event": "job_failed", "job_id": job.id, "stage": "job"},
+        )
+
+        def _handle_error(conn: DbConnection) -> str:
+            final_status = mark_job_failed(
+                conn,
+                job_id=job.id,
+                attempt_count=job.attempt_count,
+                error_message=msg,
+                max_attempts=settings.max_attempts,
+                fatal=False,
+            )
+            if final_status is None:
+                logger.warning(
+                    "Fencing token lost for job %s (attempt=%d) during error handling",
+                    job.id,
+                    job.attempt_count,
+                    extra={"event": "lease_lost", "job_id": job.id, "stage": "fail"},
+                )
+                return "lost_lease"
+            record_audit_event(
+                conn,
+                user_id=job.owner_user_id,
+                project_id=job.project_id,
+                event_type="render_failed",
+                metadata={
+                    "job_id": str(job.id),
+                    "attempt": job.attempt_count,
+                    "status_after": final_status,
+                    "error": msg,
+                },
+            )
+            return final_status
+
+        return lease.run(_handle_error)
 
 
 def _claim_ready_finalize_job(
@@ -2444,8 +2817,8 @@ def run_once(
     obj_store = store or build_object_store(cfg.object_store_config())
 
     with cf() as conn:
-        reap_exhausted_jobs(conn, max_attempts=cfg.max_attempts)
-        reap_exhausted_chunks(conn, max_attempts=cfg.max_attempts)
+        reap_exhausted_jobs(conn, max_attempts=cfg.max_attempts, settings=cfg)
+        reap_exhausted_chunks(conn, max_attempts=cfg.max_attempts, settings=cfg)
 
         chunk = claim_next_chunk(
             conn,

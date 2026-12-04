@@ -26,9 +26,34 @@ case "$flag" in
       exit 1
     fi
     export GRAFANA_ADMIN_PASSWORD
+    pg_costs_pw_file=$(dirname -- "$env_file")/secrets/grafana_pg_costs_password
+    if [[ ! -s "$pg_costs_pw_file" ]]; then
+      mkdir -p "$(dirname -- "$pg_costs_pw_file")"
+      (umask 077 && openssl rand -hex 24 > "$pg_costs_pw_file")
+    fi
+    GRAFANA_PG_COSTS_PASSWORD=$(<"$pg_costs_pw_file")
+    if [[ -z "${GRAFANA_PG_COSTS_PASSWORD//[[:space:]]/}" || "$GRAFANA_PG_COSTS_PASSWORD" == *$'\n'* || "$GRAFANA_PG_COSTS_PASSWORD" == *$'\r'* ]]; then
+      printf '%s\n' 'The Grafana Postgres cost password file must be a single non-blank line.' >&2
+      exit 1
+    fi
+    export GRAFANA_PG_COSTS_PASSWORD
     if [[ -z "${COMPOSE_PROJECT_NAME:-}" ]]; then
       COMPOSE_PROJECT_NAME=$("${base[@]}" config | awk '/^name:/ {print $2; exit}')
       export COMPOSE_PROJECT_NAME
+    fi
+    pg_user=$("${base[@]}" config --environment | awk '/^POSTGRES_USER=/ {sub(/^[^=]*=/, ""); print}')
+    pg_db=$("${base[@]}" config --environment | awk '/^POSTGRES_DB=/ {sub(/^[^=]*=/, ""); print}')
+    pg_user=${pg_user:-trip_app}
+    pg_db=${pg_db:-trip_animator}
+    if "${stack[@]}" ps --services --status running | grep -qx postgres; then
+      pw_b64=$(printf '%s' "$GRAFANA_PG_COSTS_PASSWORD" | base64 | tr -d '\n')
+      if ! {
+        printf "SELECT set_config('trip.grafana_cost_password', convert_from(decode('%s', 'base64'), 'UTF8'), false);\n" "$pw_b64"
+        cat "$root/infra/observability/provision-grafana-pg-role.sql"
+      } | "${stack[@]}" exec -T postgres psql -v ON_ERROR_STOP=1 -U "$pg_user" -d "$pg_db" -f - >/dev/null; then
+        printf '%s\n' 'Failed to provision the grafana_cost_ro PostgreSQL role.' >&2
+        exit 1
+      fi
     fi
     "${stack[@]}" up -d --no-deps "${services[@]}"
     editor_config=$(dirname -- "$env_file")/secrets/editor_probe.json

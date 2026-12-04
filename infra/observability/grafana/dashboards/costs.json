@@ -1,0 +1,147 @@
+{
+  "uid": "trip-costs-overview",
+  "title": "Trip Animator — Render and weather costs",
+  "schemaVersion": 39,
+  "refresh": "30s",
+  "time": {"from": "now-7d", "to": "now"},
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total variable cost (USD)",
+      "gridPos": {"h": 4, "w": 6, "x": 0, "y": 0},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "decimals": 4}},
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(SUM(cost_usd), 0)::double precision AS total_cost_usd FROM usage_cost_events WHERE $__timeFilter(occurred_at)"
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Render compute cost (USD)",
+      "gridPos": {"h": 4, "w": 6, "x": 6, "y": 0},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "decimals": 4}},
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(SUM(cost_usd), 0)::double precision AS render_cost_usd FROM usage_cost_events WHERE cost_category = 'render_compute' AND $__timeFilter(occurred_at)"
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Weather sync cost (USD)",
+      "gridPos": {"h": 4, "w": 6, "x": 12, "y": 0},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "decimals": 4}},
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(SUM(cost_usd), 0)::double precision AS weather_cost_usd FROM usage_cost_events WHERE cost_category = 'weather_sync' AND $__timeFilter(occurred_at)"
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "Net render credits charged",
+      "gridPos": {"h": 4, "w": 6, "x": 18, "y": 0},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
+      "fieldConfig": {"defaults": {"unit": "none", "decimals": 0}},
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT COALESCE(SUM(credits_charged), 0)::bigint AS credits_charged FROM usage_cost_events WHERE cost_category = 'render_compute' AND $__timeFilter(occurred_at)"
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Daily variable cost by category (USD)",
+      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
+      "fieldConfig": {"defaults": {"unit": "currencyUSD", "decimals": 4, "min": 0}},
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT date_trunc('day', occurred_at, 'UTC') AS time, cost_category AS metric, SUM(cost_usd)::double precision AS value FROM usage_cost_events WHERE $__timeFilter(occurred_at) GROUP BY 1, 2 ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Daily Visual Crossing records billed (free quota reference = 1000/day)",
+      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "none",
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {"color": "green", "value": null},
+              {"color": "orange", "value": 1000}
+            ]
+          }
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawQuery": true,
+          "rawSql": "SELECT date_trunc('day', occurred_at, 'UTC') AS time, 'records_billed' AS metric, COALESCE(SUM((usage_json->>'records_billed')::bigint), 0)::double precision AS value FROM usage_cost_events WHERE cost_category = 'weather_sync' AND $__timeFilter(occurred_at) GROUP BY 1 ORDER BY 1"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "table",
+      "title": "Renders joined with project weather cost",
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 12},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT occurred_at, render_job_id::text AS render_job_id, project_id::text AS project_id, backend_or_provider, terminal_status, is_cache_hit, credits_charged, duration_ms, render_cost_usd::double precision AS render_cost_usd, project_weather_cost_usd::double precision AS project_weather_cost_usd, render_plus_project_weather_usd::double precision AS render_plus_project_weather_usd FROM v_render_cost_with_project_weather WHERE $__timeFilter(occurred_at) ORDER BY occurred_at DESC LIMIT 200"
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "type": "table",
+      "title": "Total cost per project — render compute + weather (All Time)",
+      "gridPos": {"h": 10, "w": 24, "x": 0, "y": 22},
+      "datasource": {"type": "grafana-postgresql-datasource", "uid": "trip-postgres-costs"},
+      "targets": [
+        {
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "rawSql": "SELECT project_id::text AS project_id, render_count, render_succeeded_count, render_failed_count, render_cancelled_count, render_cache_hit_count, render_compute_cost_usd::double precision AS render_compute_cost_usd, weather_sync_count, weather_cost_usd::double precision AS weather_cost_usd, total_cost_usd::double precision AS total_cost_usd, total_credits_charged, last_event_at FROM v_project_cost_summary ORDER BY total_cost_usd DESC, last_event_at DESC LIMIT 200"
+        }
+      ]
+    }
+  ]
+}

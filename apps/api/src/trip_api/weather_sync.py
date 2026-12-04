@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Literal, cast
 
-from sqlalchemy import Table, and_, delete, or_, select
+from sqlalchemy import Table, and_, delete, or_, select, update
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -18,6 +18,12 @@ from sqlalchemy.orm.exc import StaleDataError
 from sqlalchemy.sql.elements import ColumnElement
 from trip_object_store import ObjectStore
 
+from trip_api.costs import (
+    CostRateCard,
+    CostTerminalStatus,
+    compute_weather_sync_cost,
+    record_usage_cost_event,
+)
 from trip_api.db import Stage, WeatherCache, WeatherStagePlan, WeatherStageSample, WeatherSyncJob
 from trip_api.deps import ensure_utc
 from trip_api.services import get_project_stages
@@ -100,25 +106,59 @@ def _eligible_condition(now: datetime) -> ColumnElement[bool]:
     )
 
 
-def _finish(job: WeatherSyncJob, status: str, error_code: str | None, now: datetime) -> None:
+def _finish(
+    db: Session,
+    job: WeatherSyncJob,
+    status: CostTerminalStatus,
+    error_code: str | None,
+    now: datetime,
+    cost_rates: CostRateCard,
+) -> None:
     job.status = status
     job.error_code = error_code
     job.lease_expires_at = None
     job.finished_at = now
+    duration_ms: int | None = None
+    if job.started_at is not None:
+        started = ensure_utc(job.started_at)
+        duration_ms = max(0, int((now - started).total_seconds() * 1000.0))
+    cost_usd, usage_json, rate_card_json = compute_weather_sync_cost(
+        days_fetched=job.days_fetched,
+        cache_hits=job.cache_hits,
+        rates=cost_rates,
+    )
+    record_usage_cost_event(
+        db,
+        cost_category="weather_sync",
+        project_id=job.project_id,
+        source_job_id=job.id,
+        backend_or_provider="visual_crossing",
+        terminal_status=status,
+        cost_usd=cost_usd,
+        usage_json=usage_json,
+        rate_card_json=rate_card_json,
+        credits_charged=0,
+        duration_ms=duration_ms,
+        is_cache_hit=job.days_fetched == 0 and job.cache_hits > 0,
+        occurred_at=now,
+        operational_service="ingest",
+    )
 
 
 @dataclass(frozen=True, slots=True)
 class _Claim:
-    """A job id with the token that proves this worker still owns its lease."""
-
     job_id: uuid.UUID
     token: uuid.UUID
 
 
 def _claim(
-    db: Session, *, batch_size: int, max_attempts: int, now: datetime
+    db: Session,
+    *,
+    batch_size: int,
+    max_attempts: int,
+    now: datetime,
+    cost_rates: CostRateCard,
 ) -> tuple[list[_Claim], int]:
-    """Lease queued or lease-expired jobs and commit, so no row lock outlives this call."""
     stmt = (
         select(WeatherSyncJob)
         .where(_eligible_condition(now))
@@ -131,7 +171,7 @@ def _claim(
     exhausted = 0
     for job in db.scalars(stmt).all():
         if job.attempt_count >= max_attempts:
-            _finish(job, "failed", "provider_error", now)
+            _finish(db, job, "failed", "provider_error", now, cost_rates)
             job.claim_token = None
             exhausted += 1
             continue
@@ -192,6 +232,7 @@ def _run_job(
     now: datetime,
     should_stop: Callable[[], bool],
     budget_spent: Callable[[], bool],
+    cost_rates: CostRateCard,
 ) -> str:
     """Run one claimed job; returns succeeded, failed, requeued, lost or gone.
 
@@ -208,14 +249,14 @@ def _run_job(
     created_at = ensure_utc(job.created_at)
     db.rollback()
     if provider is None:
-        return _fail(db, claim, "provider_error")
+        return _fail(db, claim, "provider_error", cost_rates)
     if provider.cache_tag != WEATHER_METHOD_TAG:
         logger.error(
             "Weather provider cache tag %s does not match the tag %s that readers use",
             provider.cache_tag,
             WEATHER_METHOD_TAG,
         )
-        return _fail(db, claim, "provider_error")
+        return _fail(db, claim, "provider_error", cost_rates)
 
     stages = get_project_stages(db, project_id)
     stored = {
@@ -269,6 +310,10 @@ def _run_job(
     job = _load_job(db, claim)
     if job is None:
         return _lost(db)
+    if job.stages_total == 0 and job.cache_hits == 0 and job.days_fetched == 0:
+        job.cache_hits = len(
+            {_key(s) for s in all_samples if _ended(s.hour, now) and _key(s) in cached}
+        )
     job.stages_total = len(plans)
     job.stages_done = done_count()
     job.skipped_stage_ids = skipped
@@ -281,9 +326,9 @@ def _run_job(
         try:
             records = provider.fetch_day(lat_cell, lon_cell, day)
         except WeatherQuotaError:
-            return _fail(db, claim, "quota_exhausted")
+            return _fail(db, claim, "quota_exhausted", cost_rates)
         except WeatherProviderError:
-            return _fail(db, claim, "provider_error")
+            return _fail(db, claim, "provider_error", cost_rates)
         units += 1
 
         fetched_at = datetime.now(UTC)
@@ -294,8 +339,9 @@ def _run_job(
         job = _load_job(db, claim)
         if job is None:
             db.rollback()
-            _store_unowned_day(db, lat_cell, lon_cell, day, rows)
+            _store_unowned_day(db, lat_cell, lon_cell, day, rows, job_id=claim.job_id)
             return "lost"
+        job.days_fetched += 1
         job.stages_done = done_count()
         job.lease_expires_at = fetched_at + timedelta(seconds=WEATHER_LEASE_SECONDS)
         _store_day(db, lat_cell, lon_cell, day, rows)
@@ -305,7 +351,7 @@ def _run_job(
     if job is None:
         return _lost(db)
     job.stages_done = job.stages_total
-    _finish(job, "succeeded", None, datetime.now(UTC))
+    _finish(db, job, "succeeded", None, datetime.now(UTC), cost_rates)
     job.claim_token = None
     db.commit()
     return "succeeded"
@@ -487,17 +533,36 @@ def _store_unowned_day(
     lon_cell: float,
     day: date,
     rows: dict[datetime, dict[str, object]],
+    *,
+    job_id: uuid.UUID | None = None,
 ) -> None:
     """Keep the billed day that a worker fetched just before it lost its job."""
     _store_day(db, lat_cell, lon_cell, day, rows)
+    if job_id is not None:
+        try:
+            with db.begin_nested():
+                db.execute(
+                    update(WeatherSyncJob)
+                    .where(
+                        WeatherSyncJob.id == job_id,
+                        WeatherSyncJob.status.in_(ACTIVE_STATUSES),
+                    )
+                    .values(days_fetched=WeatherSyncJob.days_fetched + 1)
+                )
+        except Exception:
+            logger.warning(
+                "Best-effort days_fetched increment failed for unowned weather job %s",
+                job_id,
+                exc_info=True,
+            )
     db.commit()
 
 
-def _fail(db: Session, claim: _Claim, error_code: str) -> str:
+def _fail(db: Session, claim: _Claim, error_code: str, cost_rates: CostRateCard) -> str:
     job = _load_job(db, claim)
     if job is None:
         return _lost(db)
-    _finish(job, "failed", error_code, datetime.now(UTC))
+    _finish(db, job, "failed", error_code, datetime.now(UTC), cost_rates)
     job.claim_token = None
     db.commit()
     return "failed"
@@ -514,21 +579,15 @@ def process_pending_weather_syncs(
     now: datetime | None = None,
     budget_s: float = DEFAULT_BUDGET_S,
     clock: Callable[[], float] = time.monotonic,
+    cost_rates: CostRateCard | None = None,
 ) -> dict[str, int]:
-    """Claim queued or lease-expired Weather Syncs and run them for at most `budget_s`.
-
-    Provider requests are strictly sequential. Once the budget is spent a job is put
-    back in the queue and resumes from the cache on the next call, so weather work never
-    holds the shared ingest loop for long. Each call does at least one unit of work per
-    job, either a stage plan (a Silver read, without a timeout) or one provider request
-    for one cell and UTC day (bounded by its own timeout). A claim counts as an attempt unless the
-    job yields, so only a crash (an expired lease) or an unexpected error uses attempts, up
-    to `max_attempts`.
-    """
+    rates = cost_rates if cost_rates is not None else CostRateCard()
     stop = should_stop or (lambda: False)
     deadline = clock() + budget_s
     current = ensure_utc(now) if now is not None else datetime.now(UTC)
-    claims, exhausted = _claim(db, batch_size=batch_size, max_attempts=max_attempts, now=current)
+    claims, exhausted = _claim(
+        db, batch_size=batch_size, max_attempts=max_attempts, now=current, cost_rates=rates
+    )
     counts = {
         "claimed": len(claims),
         "succeeded": 0,
@@ -546,6 +605,7 @@ def process_pending_weather_syncs(
                 now=current,
                 should_stop=stop,
                 budget_spent=lambda: clock() >= deadline,
+                cost_rates=rates,
             )
         except Exception as exc:
             db.rollback()

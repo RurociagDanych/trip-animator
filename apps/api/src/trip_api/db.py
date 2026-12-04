@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import date, datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import (
@@ -15,6 +16,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    Numeric,
     SmallInteger,
     String,
     Text,
@@ -553,6 +555,12 @@ class WeatherSyncJob(Base):
     skipped_stage_ids: Mapped[list[str]] = mapped_column(
         JSONVariant, default=list, server_default=text("'[]'"), nullable=False
     )
+    days_fetched: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    cache_hits: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
     error_code: Mapped[str | None] = mapped_column(String(32), nullable=True)
     attempt_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0"), nullable=False
@@ -981,6 +989,62 @@ class CreditLedgerEntry(Base):
     note: Mapped[str] = mapped_column(String(280), default="", server_default="", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class UsageCostEvent(Base):
+    __tablename__ = "usage_cost_events"
+    __table_args__ = (
+        CheckConstraint(
+            "cost_category IN ('render_compute', 'weather_sync')",
+            name="ck_usage_cost_events_category",
+        ),
+        CheckConstraint(
+            "terminal_status IN ('succeeded', 'failed', 'cancelled')",
+            name="ck_usage_cost_events_status",
+        ),
+        CheckConstraint(
+            "cost_usd >= 0",
+            name="ck_usage_cost_events_cost_nonneg",
+        ),
+        Index(
+            "ix_usage_cost_events_project_category_time",
+            "project_id",
+            "cost_category",
+            "occurred_at",
+        ),
+        Index(
+            "ix_usage_cost_events_category_time",
+            "cost_category",
+            "occurred_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    occurred_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False, index=True
+    )
+    cost_category: Mapped[str] = mapped_column(String(24), nullable=False)
+    project_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    source_job_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(160), unique=True, nullable=False)
+    backend_or_provider: Mapped[str] = mapped_column(String(48), nullable=False)
+    terminal_status: Mapped[str] = mapped_column(String(24), nullable=False)
+    is_cache_hit: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
+    credits_charged: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_usd: Mapped[Decimal] = mapped_column(
+        Numeric(12, 6), default=Decimal("0.000000"), server_default=text("0"), nullable=False
+    )
+    usage_json: Mapped[dict[str, object]] = mapped_column(
+        JSONVariant, default=dict, server_default=text("'{}'"), nullable=False
+    )
+    rate_card_json: Mapped[dict[str, object]] = mapped_column(
+        JSONVariant, default=dict, server_default=text("'{}'"), nullable=False
     )
 
 
