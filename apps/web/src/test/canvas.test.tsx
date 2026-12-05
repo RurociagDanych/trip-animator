@@ -32,6 +32,10 @@ const mockState = vi.hoisted(() => ({
   cameraForBoundsCalls: [] as { padding?: { top: number; bottom: number; left: number; right: number } }[],
   solveInputs: [] as unknown[],
   setPixelRatioCalls: [] as number[],
+  mapCanvasSize: [960, 540] as [number, number],
+  deckDrawingBufferSize: [960, 540] as [number, number],
+  setDrawingBufferSizeCalls: [] as Array<[number, number]>,
+  deckRedrawCalls: [] as Array<string | undefined>,
   mapInitOptions: [] as Record<string, unknown>[],
   cameraForBoundsZoom: 10.5,
   cameraForBoundsCenter: [0.55, 0.25] as [number, number],
@@ -237,9 +241,20 @@ vi.mock("maplibre-gl", () => {
       };
       this.on(event, wrapped);
     }
+    getCanvas() {
+      return {
+        get width() {
+          return mockState.mapCanvasSize[0];
+        },
+        get height() {
+          return mockState.mapCanvasSize[1];
+        },
+      };
+    }
     resize() {}
     setPixelRatio(ratio: number) {
       mockState.setPixelRatioCalls.push(ratio);
+      mockState.mapCanvasSize = [Math.floor(960 * ratio), Math.floor(540 * ratio)];
       mockState.emit?.("move");
     }
     remove() {
@@ -259,6 +274,18 @@ vi.mock("@deck.gl/mapbox", () => {
       get isInitialized() {
         return mockState.deckInitialized;
       },
+      device: {
+        canvasContext: {
+          getDrawingBufferSize: (): [number, number] => [
+            mockState.deckDrawingBufferSize[0],
+            mockState.deckDrawingBufferSize[1],
+          ],
+          setDrawingBufferSize: (width: number, height: number) => {
+            mockState.deckDrawingBufferSize = [width, height];
+            mockState.setDrawingBufferSizeCalls.push([width, height]);
+          },
+        },
+      },
       layerManager: {
         updateLayers: () => {
           mockState.callOrder.push("deck.updateLayers");
@@ -267,6 +294,9 @@ vi.mock("@deck.gl/mapbox", () => {
       needsRedraw: (opts?: { clearRedrawFlags?: boolean }) => {
         mockState.needsRedrawCalls.push(opts);
         mockState.callOrder.push("deck.needsRedraw");
+      },
+      redraw: (reason?: string) => {
+        mockState.deckRedrawCalls.push(reason);
       },
     };
     setProps() {}
@@ -384,6 +414,10 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
     mockState.cameraForBoundsCalls = [];
     mockState.solveInputs = [];
     mockState.setPixelRatioCalls = [];
+    mockState.mapCanvasSize = [960, 540];
+    mockState.deckDrawingBufferSize = [960, 540];
+    mockState.setDrawingBufferSizeCalls = [];
+    mockState.deckRedrawCalls = [];
     mockState.mapInitOptions = [];
     mockState.cameraForBoundsZoom = 10.5;
     mockState.cameraForBoundsCenter = [0.55, 0.25];
@@ -2842,6 +2876,64 @@ describe("TripStageCanvas WebGL wiring (canvas.test.tsx)", () => {
       expect(mockState.solveInputs.length).toBeGreaterThan(solveCountBefore);
       expect(latestSolve.followCamera?.zoom).not.toBeCloseTo(7.77, 2);
       expect(latestSolve.followCamera?.center?.[0]).not.toBeCloseTo(12.34, 2);
+    });
+
+    it("syncs interleaved deck drawing buffer size when setPixelRatio or map resize changes the canvas buffer", () => {
+      const stage = makeVariableSpeedStage();
+      const spec = createDefaultRenderSpecV2();
+      spec.camera_mode = "fit-track";
+      spec.follow_zoom_mode = "adaptive";
+      spec.timeline_mode = "recorded-time";
+      spec.duration_seconds = 30;
+      spec.intro_hold_seconds = 0;
+      spec.outro_hold_seconds = 0;
+
+      const { rerender } = render(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={spec}
+          progressRatio={0.2}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="interactive"
+          exactSize={{ width: 960, height: 540 }}
+        />,
+      );
+
+      expect(mockState.setDrawingBufferSizeCalls).toEqual([]);
+
+      const followSpec = { ...spec, camera_mode: "follow-marker" as const };
+      rerender(
+        <TripStageCanvas
+          stages={[stage]}
+          spec={followSpec}
+          progressRatio={0.2}
+          durationS={30}
+          travelDurationS={30}
+          renderMode="interactive"
+          exactSize={{ width: 960, height: 540 }}
+        />,
+      );
+
+      expect(mockState.setPixelRatioCalls).toEqual([1.5]);
+      expect(mockState.setDrawingBufferSizeCalls).toEqual([[1440, 810]]);
+      expect(mockState.deckDrawingBufferSize).toEqual([1440, 810]);
+      expect(mockState.deckRedrawCalls).toEqual(["Canvas resized"]);
+
+      mockState.mapCanvasSize = [1920, 1080];
+      act(() => {
+        mockState.emit?.("resize");
+      });
+      expect(mockState.setDrawingBufferSizeCalls).toEqual([
+        [1440, 810],
+        [1920, 1080],
+      ]);
+
+      const callsBeforeNoopRender = mockState.setDrawingBufferSizeCalls.length;
+      act(() => {
+        mockState.emit?.("render");
+      });
+      expect(mockState.setDrawingBufferSizeCalls.length).toBe(callsBeforeNoopRender);
     });
   });
 });
