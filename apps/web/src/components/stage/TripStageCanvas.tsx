@@ -256,12 +256,21 @@ function awaitNextAnimationFrames(count = 2): Promise<void> {
   });
 }
 
+interface InterleavedDeckCanvasContextLike {
+  getDrawingBufferSize?: () => [number, number];
+  setDrawingBufferSize?: (width: number, height: number) => void;
+}
+
 interface InterleavedDeckLike {
   isInitialized?: boolean;
+  device?: {
+    canvasContext?: InterleavedDeckCanvasContextLike;
+  };
   layerManager?: {
     updateLayers?: () => void;
   };
   needsRedraw?: (opts?: { clearRedrawFlags?: boolean }) => unknown;
+  redraw?: (reason?: string) => unknown;
 }
 
 interface MapLibreInternalLike {
@@ -297,6 +306,36 @@ function isInterleavedDeckInitialized(map: MapLibreMap, overlay: MapboxOverlay |
   return !deck || deck.isInitialized !== false;
 }
 
+function syncInterleavedDeckDrawingBuffer(
+  map: MapLibreMap,
+  overlay: MapboxOverlay | null,
+): boolean {
+  try {
+    const deck = getInterleavedDeck(map, overlay);
+    const canvasContext = deck?.device?.canvasContext;
+    const canvas = typeof map.getCanvas === "function" ? map.getCanvas() : null;
+    if (
+      !deck ||
+      !canvasContext ||
+      typeof canvasContext.setDrawingBufferSize !== "function" ||
+      !canvas ||
+      canvas.width <= 0 ||
+      canvas.height <= 0
+    ) {
+      return false;
+    }
+    const current = canvasContext.getDrawingBufferSize?.();
+    if (current && current[0] === canvas.width && current[1] === canvas.height) {
+      return false;
+    }
+    canvasContext.setDrawingBufferSize(canvas.width, canvas.height);
+    deck.redraw?.("Canvas resized");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function syncInterleavedDeck(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
   try {
     const deck = getInterleavedDeck(map, overlay);
@@ -306,6 +345,7 @@ function syncInterleavedDeck(map: MapLibreMap, overlay: MapboxOverlay | null): b
     if (deck.isInitialized === false) {
       return false;
     }
+    syncInterleavedDeckDrawingBuffer(map, overlay);
     deck.layerManager?.updateLayers?.();
     deck.needsRedraw?.({ clearRedrawFlags: true });
     return true;
@@ -1908,6 +1948,13 @@ export function TripStageCanvas({
       });
     };
     map.on("move", handleManualMove);
+    const handleDeckBufferSync = () => {
+      if (syncInterleavedDeckDrawingBuffer(map, overlay)) {
+        map.triggerRepaint();
+      }
+    };
+    map.on("resize", handleDeckBufferSync);
+    map.on("render", handleDeckBufferSync);
     map.on("error", (event) => {
       if (isMarkedTrailsSourceError(event)) {
         setFailedMarkedTrailsUrl(markedTrailsOverlayRef.current.pmtilesUrl);
@@ -1954,6 +2001,8 @@ export function TripStageCanvas({
       fitCameraRef.current = null;
       fitFocusAppliedRef.current = false;
       map.off("move", handleManualMove);
+      map.off("resize", handleDeckBufferSync);
+      map.off("render", handleDeckBufferSync);
       try {
         map.removeControl(overlay as unknown as maplibregl.IControl);
       } catch {
@@ -1980,6 +2029,8 @@ export function TripStageCanvas({
       suppressMoveEventRef.current = true;
       map.setPixelRatio(targetMapPixelRatio);
       appliedPixelRatioRef.current = targetMapPixelRatio;
+      syncInterleavedDeckDrawingBuffer(map, overlayRef.current);
+      map.triggerRepaint();
     } finally {
       suppressMoveEventRef.current = false;
     }
@@ -2324,6 +2375,9 @@ export function TripStageCanvas({
     }
     const observer = new ResizeObserver(() => {
       map.resize();
+      if (syncInterleavedDeckDrawingBuffer(map, overlayRef.current)) {
+        map.triggerRepaint();
+      }
     });
     observer.observe(container);
     return () => observer.disconnect();
