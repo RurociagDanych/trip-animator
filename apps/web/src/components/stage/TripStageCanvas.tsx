@@ -1395,6 +1395,37 @@ export function TripStageCanvas({
     overlayScale,
   ]);
 
+  const fitMarkerScreen = useMemo<{ x: number; y: number } | null>(() => {
+    if (
+      spec.camera_mode !== "fit-track" ||
+      !blendedFitCamera ||
+      !evaluated.activeStage ||
+      !Number.isFinite(evaluated.markerPosition[0]) ||
+      !Number.isFinite(evaluated.markerPosition[1]) ||
+      Math.abs(evaluated.markerPosition[1]) > 90
+    ) {
+      return null;
+    }
+    const scr = projectLngLatToScreen(
+      evaluated.markerPosition,
+      blendedFitCamera.center,
+      blendedFitCamera.zoom,
+      blendedFitCamera.pitch,
+      blendedFitCamera.bearing,
+      viewportSize.width,
+      viewportSize.height,
+    );
+    return scr.visible ? { x: scr.x / overlayScale, y: scr.y / overlayScale } : null;
+  }, [
+    spec.camera_mode,
+    blendedFitCamera,
+    evaluated.activeStage,
+    evaluated.markerPosition,
+    viewportSize.width,
+    viewportSize.height,
+    overlayScale,
+  ]);
+
   const markedTrailTypesKey = (spec.marked_trail_types ?? []).join(",");
   const markedTrailsPmtilesUrl = markedTrailsBuild?.pmtilesUrl ?? null;
   const markedTrailsOverlay = useMemo<MarkedTrailsStyleOverlay>(
@@ -1475,6 +1506,7 @@ export function TripStageCanvas({
         hasActiveFinalePoster,
         climbMarkers: activeClimbs,
         climbCalloutTargets: fitClimbTargets,
+        markerScreen: fitMarkerScreen,
         followCamera:
           spec.camera_mode === "follow-marker" && adaptiveFollow
             ? {
@@ -1503,6 +1535,7 @@ export function TripStageCanvas({
       hasActiveFinalePoster,
       activeClimbs,
       fitClimbTargets,
+      fitMarkerScreen,
       adaptiveFollow,
       effectiveFollowCenter,
       mapFollowZoom,
@@ -2807,6 +2840,11 @@ export function TripStageCanvas({
       {spec.photo_card_style !== "cinematic_stop" && activePhoto && layout.photoCard && activePhoto.opacity > 0.01 && activePhoto.photo.src ? (() => {
         const cardStyle = spec.photo_card_style ?? "corner";
         const cardRect = layout.photoCard.rect;
+        const cardScale = layout.photoCard.scale;
+        const baseW = cardRect.width / cardScale;
+        const baseH = cardRect.height / cardScale;
+        const left = cardRect.x + (cardRect.width - baseW) / 2;
+        const top = cardRect.y + (cardRect.height - baseH) / 2;
         const activePinProj = projectedPhotos.find((p) => p.photo.id === activePhoto.photo.id);
         const cardCenterX = cardRect.x + cardRect.width / 2;
         const cardCenterY = cardRect.y + cardRect.height / 2;
@@ -2837,7 +2875,9 @@ export function TripStageCanvas({
               data-photo-id={activePhoto.photo.id}
               data-photo-corner={layout.photoCard.corner}
               data-photo-style={cardStyle}
-              className={`pointer-events-none absolute z-20 overflow-hidden shadow-2xl ${
+              data-photo-position={spec.photo_card_position}
+              data-photo-scale={cardScale}
+              className={`pointer-events-none absolute z-20 flex flex-col overflow-hidden shadow-2xl ${
                 cardStyle === "polaroid"
                   ? "rounded-sm border border-slate-200 bg-[#f8fafc] p-2 pb-3 text-slate-900"
                   : cardStyle === "cinematic"
@@ -2845,28 +2885,28 @@ export function TripStageCanvas({
                     : "rounded-lg border border-white/20 bg-canvas/90 text-ink backdrop-blur-md"
               }`}
               style={{
-                left: `${cardRect.x}px`,
-                top: `${cardRect.y}px`,
-                width: `${cardRect.width}px`,
+                left: `${left}px`,
+                top: `${top}px`,
+                width: `${baseW}px`,
+                height: `${baseH}px`,
                 opacity: activePhoto.opacity,
-                transform: `scale(${activePhoto.scale})${cardStyle === "polaroid" ? " rotate(-1.5deg)" : ""}`,
+                transform: `scale(${cardScale * activePhoto.scale})${cardStyle === "polaroid" ? " rotate(-1.5deg)" : ""}`,
                 transformOrigin: "center center",
               }}
             >
-              <div className="overflow-hidden">
+              <div className="min-h-0 flex-1 overflow-hidden">
                 <img
                   src={activePhoto.photo.src}
                   alt={activePhoto.photo.caption ?? "Trip photo stop"}
-                  className="w-full object-cover"
+                  className="h-full w-full object-cover"
                   style={{
-                    height: `${Math.max(88, cardRect.height - (activePhoto.photo.takenAtUtc ? 52 : 38))}px`,
                     transform: imgScale !== 1 ? `scale(${imgScale.toFixed(4)})` : undefined,
                     transformOrigin: "center center",
                   }}
                 />
               </div>
               <figcaption
-                className={`flex flex-col gap-0.5 px-2.5 py-1.5 text-[10px] leading-snug ${
+                className={`flex shrink-0 flex-col gap-0.5 px-2.5 py-1.5 text-[10px] leading-snug ${
                   cardStyle === "polaroid" ? "text-slate-900" : "text-ink"
                 }`}
               >

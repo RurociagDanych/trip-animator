@@ -163,6 +163,26 @@ describe("editor-store.ts", () => {
     expect(useEditorStore.getState().spec.climb_callout_scale).toBe(1.0);
   });
 
+  it("coalesces rapid photo_card_scale drags and keeps explicit reset as a separate undo entry", () => {
+    useEditorStore.getState().hydrateProject(makeProject());
+
+    useEditorStore.getState().updateSpec({ photo_card_scale: 1.25 });
+    vi.advanceTimersByTime(200);
+    useEditorStore.getState().updateSpec({ photo_card_scale: 1.55 });
+    expect(useEditorStore.getState().undoStack).toHaveLength(1);
+    expect(useEditorStore.getState().spec.photo_card_scale).toBe(1.55);
+
+    vi.advanceTimersByTime(100);
+    useEditorStore.getState().updateSpec({ photo_card_scale: 1.0 }, null);
+    expect(useEditorStore.getState().undoStack).toHaveLength(2);
+    expect(useEditorStore.getState().spec.photo_card_scale).toBe(1.0);
+
+    useEditorStore.getState().undo();
+    expect(useEditorStore.getState().spec.photo_card_scale).toBe(1.55);
+    useEditorStore.getState().undo();
+    expect(useEditorStore.getState().spec.photo_card_scale).toBe(1.0);
+  });
+
   it("updates only the addressed statistics panel and ignores an unknown index", () => {
     const spec = createDefaultRenderSpecV2();
     spec.statistics_panels = [
@@ -376,7 +396,6 @@ describe("editor-store.ts", () => {
       color_by: "grade",
       camera_keyframes: kf,
     });
-    // Mutating external array/item must not corrupt stored spec
     kf[0]!.pitch_deg = 0;
     expect(useEditorStore.getState().spec.camera_keyframes[0]?.pitch_deg).toBe(52);
     expect(useEditorStore.getState().spec.director_preset).toBe("expedition-doc");

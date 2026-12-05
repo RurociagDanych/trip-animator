@@ -15,6 +15,7 @@ import { StageSidebar, type StageSidebarProps } from "../components/editor/Stage
 import { clearCsrfToken } from "../lib/api/client";
 import {
   createDefaultRenderSpecV2,
+  PHOTO_CARD_POSITIONS,
   type PhotoCardStyle,
   type RenderSpecV2,
 } from "../lib/api/types";
@@ -202,6 +203,79 @@ describe("PhotoDisplaySettings", () => {
     onUpdateSpec.mockClear();
     fireEvent.change(gapInput, { target: { value: "" } });
     expect(onUpdateSpec).not.toHaveBeenCalled();
+  });
+
+  it("exposes photo card size and position controls, supports reset, and hides them for cinematic_stop", () => {
+    const onUpdateSpec = vi.fn();
+    const { rerender } = render(
+      <PhotoDisplaySettings
+        spec={makeSpec({
+          show_photos: true,
+          photo_card_style: "corner",
+          photo_card_scale: 1.0,
+          photo_card_position: "auto",
+        })}
+        onUpdateSpec={onUpdateSpec}
+      />,
+    );
+
+    const group = screen.getByRole("group", { name: "Photo display" });
+    const sizeSlider = within(group).getByLabelText("Photo card size") as HTMLInputElement;
+    const positionSelect = within(group).getByLabelText("Photo card position") as HTMLSelectElement;
+
+    for (const control of [sizeSlider, positionSelect]) {
+      expect(control.id).toBeTruthy();
+      expect(group.querySelector(`label[for="${control.id}"]`)).not.toBeNull();
+    }
+    expect(sizeSlider).toHaveAttribute("min", "0.75");
+    expect(sizeSlider).toHaveAttribute("max", "1.75");
+    expect(sizeSlider).toHaveAttribute("step", "0.05");
+    expect(sizeSlider).toHaveAttribute("aria-valuetext", "1.00×");
+    expect(screen.getByText("1.00×")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reset photo card size" })).not.toBeInTheDocument();
+
+    fireEvent.change(sizeSlider, { target: { value: "1.45" } });
+    expect(onUpdateSpec).toHaveBeenCalledWith({ photo_card_scale: 1.45 });
+
+    for (const pos of PHOTO_CARD_POSITIONS) {
+      fireEvent.change(positionSelect, { target: { value: pos } });
+      expect(onUpdateSpec).toHaveBeenLastCalledWith({ photo_card_position: pos });
+    }
+
+    onUpdateSpec.mockClear();
+    rerender(
+      <PhotoDisplaySettings
+        spec={makeSpec({
+          show_photos: true,
+          photo_card_style: "polaroid",
+          photo_card_scale: 1.45,
+          photo_card_position: "top-center",
+        })}
+        onUpdateSpec={onUpdateSpec}
+      />,
+    );
+
+    expect(screen.getByLabelText("Photo card size")).toHaveAttribute("aria-valuetext", "1.45×");
+    expect(screen.getByText("1.45×")).toBeInTheDocument();
+    const resetButton = screen.getByRole("button", { name: "Reset photo card size" });
+    fireEvent.click(resetButton);
+    expect(onUpdateSpec).toHaveBeenCalledWith({ photo_card_scale: 1.0 }, null);
+
+    rerender(
+      <PhotoDisplaySettings
+        spec={makeSpec({
+          show_photos: true,
+          photo_card_style: "cinematic_stop",
+          photo_card_scale: 1.45,
+          photo_card_position: "top-center",
+        })}
+        onUpdateSpec={onUpdateSpec}
+      />,
+    );
+
+    expect(screen.queryByLabelText("Photo card size")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Photo card position")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Reset photo card size" })).not.toBeInTheDocument();
   });
 });
 

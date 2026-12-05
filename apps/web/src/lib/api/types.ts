@@ -83,6 +83,23 @@ export type ColorByMode = "stage" | "grade" | "speed" | "hr" | "watts";
 export type ChapterCardPosition = "top" | "bottom";
 export type DirectorPreset = "none" | "expedition-doc" | "climb-spotlight" | "social-reel";
 export type PhotoCardStyle = "corner" | "polaroid" | "cinematic" | "cinematic_stop";
+export type PhotoCardPosition =
+  | "auto"
+  | "top-left"
+  | "top-center"
+  | "top-right"
+  | "bottom-left"
+  | "bottom-center"
+  | "bottom-right";
+export const PHOTO_CARD_POSITIONS: readonly PhotoCardPosition[] = [
+  "auto",
+  "top-left",
+  "top-center",
+  "top-right",
+  "bottom-left",
+  "bottom-center",
+  "bottom-right",
+];
 export type PalettePreset = "alpine-dawn" | "topo-emerald" | "stage-by-stage";
 export type ClimbCategory = "HC" | "Cat 1" | "Cat 2" | "Cat 3" | "Cat 4";
 export type StageFocusMode = "auto" | "close" | "street" | "custom";
@@ -387,6 +404,8 @@ export interface RenderSpecV2 {
   climb_callout_duration_s: number;
   climb_callout_scale: number;
   photo_card_style: PhotoCardStyle;
+  photo_card_scale: number;
+  photo_card_position: PhotoCardPosition;
   telemetry_smoothing: number;
 }
 
@@ -1173,6 +1192,8 @@ export function createDefaultRenderSpecV2(): RenderSpecV2 {
     climb_callout_duration_s: 4.0,
     climb_callout_scale: CLIMB_CALLOUT_SCALE_DEFAULT,
     photo_card_style: "corner",
+    photo_card_scale: PHOTO_CARD_SCALE_DEFAULT,
+    photo_card_position: "auto",
     telemetry_smoothing: 5,
   };
 }
@@ -1199,6 +1220,7 @@ const VALID_DIRECTOR_PRESET_SET = new Set<DirectorPreset>([
 ]);
 const VALID_CHAPTER_CARD_POSITION_SET = new Set<ChapterCardPosition>(["top", "bottom"]);
 const VALID_PHOTO_CARD_STYLE_SET = new Set<PhotoCardStyle>(["corner", "polaroid", "cinematic", "cinematic_stop"]);
+const VALID_PHOTO_CARD_POSITION_SET = new Set<PhotoCardPosition>(PHOTO_CARD_POSITIONS);
 const VALID_STATISTIC_METRIC_SET = new Set<StatisticMetric>(ALL_STATISTIC_METRICS);
 const VALID_STAGE_FOCUS_MODE_SET = new Set<StageFocusMode>(["auto", "close", "street", "custom"]);
 
@@ -1218,6 +1240,26 @@ export function resolveClimbCalloutScale(value: unknown): number {
     CLIMB_CALLOUT_SCALE_MAX,
     CLIMB_CALLOUT_SCALE_DEFAULT,
   );
+}
+
+export const PHOTO_CARD_SCALE_MIN = 0.75;
+export const PHOTO_CARD_SCALE_MAX = 1.75;
+export const PHOTO_CARD_SCALE_DEFAULT = 1.0;
+export const PHOTO_CARD_SCALE_STEP = 0.05;
+
+export function resolvePhotoCardScale(value: unknown): number {
+  return clampFinite(
+    value,
+    PHOTO_CARD_SCALE_MIN,
+    PHOTO_CARD_SCALE_MAX,
+    PHOTO_CARD_SCALE_DEFAULT,
+  );
+}
+
+export function resolvePhotoCardPosition(value: unknown): PhotoCardPosition {
+  return typeof value === "string" && VALID_PHOTO_CARD_POSITION_SET.has(value as PhotoCardPosition)
+    ? (value as PhotoCardPosition)
+    : "auto";
 }
 
 function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
@@ -1487,6 +1529,8 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
     defaults.climb_callout_duration_s,
   );
   const climbCalloutScale = resolveClimbCalloutScale(raw.climb_callout_scale);
+  const photoCardScale = resolvePhotoCardScale(raw.photo_card_scale);
+  const photoCardPosition = resolvePhotoCardPosition(raw.photo_card_position);
   const stageCameraOverrides: Record<string, StageCameraOverride> = {};
   if (raw.stage_camera_overrides && typeof raw.stage_camera_overrides === "object") {
     for (const [stageId, rawOverride] of Object.entries(raw.stage_camera_overrides)) {
@@ -1571,6 +1615,8 @@ export function normalizeRenderSpecV2(raw?: LegacyRenderSpecInput | null): Rende
     climb_callout_duration_s: climbCalloutDurationS,
     climb_callout_scale: climbCalloutScale,
     photo_card_style: photoCardStyle,
+    photo_card_scale: photoCardScale,
+    photo_card_position: photoCardPosition,
     telemetry_smoothing: telemetrySmoothing,
     stage_colors: raw.stage_colors ? { ...raw.stage_colors } : {},
     stage_transitions: raw.stage_transitions ? { ...raw.stage_transitions } : {},

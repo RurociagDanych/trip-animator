@@ -40,6 +40,15 @@ LodLevel = Literal["full", "medium", "low"]
 ColorByMode = Literal["stage", "grade", "speed", "hr", "watts"]
 DirectorPreset = Literal["none", "expedition-doc", "climb-spotlight", "social-reel"]
 PhotoCardStyle = Literal["corner", "polaroid", "cinematic", "cinematic_stop"]
+PhotoCardPosition = Literal[
+    "auto",
+    "top-left",
+    "top-center",
+    "top-right",
+    "bottom-left",
+    "bottom-center",
+    "bottom-right",
+]
 ClimbCategory = Literal["HC", "Cat 1", "Cat 2", "Cat 3", "Cat 4"]
 ActivityType = Literal[
     "cycling",
@@ -818,6 +827,8 @@ class RenderSpecV2(BaseModel):
     climb_callout_duration_s: float = Field(default=4.0, ge=0.0, le=30.0)
     climb_callout_scale: float = Field(default=1.0, ge=0.75, le=2.0, allow_inf_nan=False)
     photo_card_style: PhotoCardStyle = "corner"
+    photo_card_scale: float = Field(default=1.0, ge=0.75, le=1.75, allow_inf_nan=False)
+    photo_card_position: PhotoCardPosition = "auto"
     telemetry_smoothing: int = Field(default=5, ge=1, le=31)
 
     @model_validator(mode="before")
@@ -884,6 +895,7 @@ class RenderSpecV2(BaseModel):
             "terrain_exaggeration",
             "climb_callout_duration_s",
             "climb_callout_scale",
+            "photo_card_scale",
         ):
             val = getattr(self, field_name)
             if not isinstance(val, (int, float)) or not math.isfinite(float(val)):

@@ -64,3 +64,49 @@ describe("climb_callout_scale normalization", () => {
     }
   });
 });
+
+describe("photo_card_scale normalization", () => {
+  it("defaults to 1 on a new spec and on a stored spec without the field", () => {
+    expect(createDefaultRenderSpecV2().photo_card_scale).toBe(1);
+    expect(normalizeRenderSpecV2({ show_photos: true }).photo_card_scale).toBe(1);
+  });
+
+  it("keeps values inside 0.75 to 1.75 and clamps out-of-range values", () => {
+    expect(normalizeRenderSpecV2({ photo_card_scale: 1.35 }).photo_card_scale).toBe(1.35);
+    expect(normalizeRenderSpecV2({ photo_card_scale: 0.2 }).photo_card_scale).toBe(0.75);
+    expect(normalizeRenderSpecV2({ photo_card_scale: 3.0 }).photo_card_scale).toBe(1.75);
+  });
+
+  it("falls back to 1 for non-numeric and non-finite values", () => {
+    for (const bad of ["big", null, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(normalizeRenderSpecV2({ photo_card_scale: bad } as never).photo_card_scale).toBe(1);
+    }
+  });
+});
+
+describe("photo_card_position normalization", () => {
+  it("defaults to auto on a new spec and on a stored spec without the field", () => {
+    expect(createDefaultRenderSpecV2().photo_card_position).toBe("auto");
+    expect(normalizeRenderSpecV2({ show_photos: true }).photo_card_position).toBe("auto");
+  });
+
+  it("keeps all valid positions", () => {
+    for (const pos of [
+      "auto",
+      "top-left",
+      "top-center",
+      "top-right",
+      "bottom-left",
+      "bottom-center",
+      "bottom-right",
+    ] as const) {
+      expect(normalizeRenderSpecV2({ photo_card_position: pos }).photo_card_position).toBe(pos);
+    }
+  });
+
+  it("falls back to auto for unknown values", () => {
+    for (const bad of ["center", "top", "", null, 1, "TOP-LEFT"]) {
+      expect(normalizeRenderSpecV2({ photo_card_position: bad } as never).photo_card_position).toBe("auto");
+    }
+  });
+});

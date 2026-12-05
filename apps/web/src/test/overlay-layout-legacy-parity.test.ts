@@ -29,8 +29,6 @@ const PANEL_VARIANTS: PanelVariant[] = ["default", "scaled", "weather"];
 const CHAPTER_CARDS: (number | null)[] = [null, 1, 2];
 const CREDITS = [undefined, SHORT_MAP_CREDITS, LONG_MAP_CREDITS];
 
-// Digest of every layout without a chart that the grid below solves, after the text-width
-// calibration. A change here moves panels in existing projects.
 const LEGACY_LAYOUT_SHA256 = "621f03ef81261f0a7935e8d6a5e4c248bf385e47ac897b77a5c1a72a4bf84e03";
 const LEGACY_SCENARIO_COUNT = 138_240;
 
@@ -87,7 +85,11 @@ function digestGrid(): { sha256: string; scenarios: number } {
                           JSON.stringify([
                             layout.huds,
                             layout.colorLegend,
-                            layout.photoCard,
+                            layout.photoCard && {
+                              corner: layout.photoCard.corner,
+                              rect: layout.photoCard.rect,
+                              style: layout.photoCard.style,
+                            },
                             layout.chapterCard,
                             layout.finalePoster,
                             layout.climbCallouts,
