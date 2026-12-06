@@ -308,7 +308,7 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
         } <= set(insp_reup.get_table_names())
         with engine_reup.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0018_usage_cost_events"
+            assert ver == "0019_silver_replay_dead_letter"
     finally:
         engine_reup.dispose()
 
@@ -1455,3 +1455,65 @@ def test_postgres_backfill_fills_null_stage_boxes_from_the_vault_activity(
     from test_stage_bbox_backfill import assert_backfill_fills_only_null_boxes
 
     assert_backfill_fills_only_null_boxes(pg_temp_db_url)
+
+
+def test_postgres_silver_replay_skips_stage_locked_by_another_runner(
+    pg_temp_db_url: str,
+    tmp_path: Path,
+) -> None:
+    from conftest import SAMPLE_GPX
+    from trip_api.db import Base
+    from trip_api.ingest import replay_outdated_silver_stages
+
+    engine = create_db_engine(pg_temp_db_url)
+    store = LocalObjectStore(tmp_path / "objects")
+    try:
+        Base.metadata.create_all(engine)
+        sf = sessionmaker(engine, expire_on_commit=False)
+        with sf() as db:
+            user = User(
+                email="lock@example.test",
+                display_name="lock",
+                password_hash=hash_password("correct-horse-battery-staple"),
+                is_active=True,
+            )
+            db.add(user)
+            db.flush()
+            project = Project(owner_user_id=user.id, title="lock")
+            db.add(project)
+            db.flush()
+            ids: list[uuid.UUID] = []
+            for order in range(2):
+                stage_id = uuid.uuid4()
+                bronze_key = f"bronze/{stage_id}.gpx"
+                store.put_bytes(bronze_key, SAMPLE_GPX, content_type="application/gpx+xml")
+                db.add(
+                    Stage(
+                        id=stage_id,
+                        project_id=project.id,
+                        source_type="gpx",
+                        source_format="gpx",
+                        name=f"s{order}",
+                        stage_order=order,
+                        bronze_object_key=bronze_key,
+                        silver_object_key=f"silver/{stage_id}.parquet",
+                        etl_version=0,
+                        bronze_sha256="x" * 64,
+                        point_count=0,
+                        distance_m=0.0,
+                    )
+                )
+                ids.append(stage_id)
+            db.commit()
+
+        with sf() as holder, sf() as runner:
+            holder.scalars(select(Stage).where(Stage.id == ids[0]).with_for_update()).one()
+            stats = replay_outdated_silver_stages(runner, store, target_etl_version=50)
+            holder.rollback()
+        assert stats["replayed_count"] == 1
+        assert stats["failed_count"] == 0
+        with sf() as db:
+            versions = {s.id: s.etl_version for s in db.scalars(select(Stage)).all()}
+        assert versions == {ids[0]: 0, ids[1]: 50}
+    finally:
+        engine.dispose()

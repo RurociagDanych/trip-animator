@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping
@@ -13,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from sqlalchemy import case, select
+from sqlalchemy import ColumnElement, case, select
 from sqlalchemy.orm import Session
 from trip_object_store import ObjectStore
 from trip_telemetry import (
@@ -961,6 +962,77 @@ def _rewrite_stage_from_parsed(
     db.flush()
 
 
+# Three tries separate a transient fault (object store blip, timeout) from a corrupt Bronze
+# file, while keeping the work wasted on a poisoned stage to 3 of every 50 batch slots.
+SILVER_REPLAY_MAX_ATTEMPTS = 3
+_ERROR_SUMMARY_MAX_CHARS = 300
+_PATH_RE = re.compile(r"(?<![\w:])/[^\s'\"]+")
+
+
+def silver_replay_eligible_clause(target_etl_version: int) -> ColumnElement[bool]:
+    """Return the filter excluding stages dead-lettered at this or a newer ETL version."""
+    return Stage.silver_replay_dead_lettered_at.is_(None) | (
+        Stage.silver_replay_failed_etl_version < target_etl_version
+    )
+
+
+def summarize_replay_error(exc: BaseException) -> str:
+    """Return a short single-line error summary with filesystem paths redacted."""
+    text = _PATH_RE.sub("<path>", " ".join(f"{type(exc).__name__}: {exc}".split()))
+    return text[:_ERROR_SUMMARY_MAX_CHARS]
+
+
+def clear_silver_replay_failure(stage: Stage) -> None:
+    """Reset the failure bookkeeping of a stage after a successful replay."""
+    stage.silver_replay_attempts = 0
+    stage.silver_replay_last_error = None
+    stage.silver_replay_failed_etl_version = None
+    stage.silver_replay_dead_lettered_at = None
+
+
+def record_silver_replay_failure(
+    db: Session,
+    stage_id: uuid.UUID,
+    exc: BaseException,
+    *,
+    target_etl_version: int,
+) -> bool:
+    """Count a failed replay in its own transaction; return True if the stage was dead-lettered.
+
+    Call after rolling back the failed stage so the attempt survives the failure. A stage that
+    failed under an older target ETL version starts counting from zero again, which is how a
+    new ETL release gives dead-lettered stages one more chance.
+    """
+    stage = db.scalars(select(Stage).where(Stage.id == stage_id).with_for_update()).one_or_none()
+    if stage is None:
+        db.rollback()
+        return False
+    failed_version = stage.silver_replay_failed_etl_version
+    if failed_version is not None and failed_version < target_etl_version:
+        stage.silver_replay_attempts = 0
+        stage.silver_replay_dead_lettered_at = None
+    stage.silver_replay_attempts += 1
+    stage.silver_replay_last_error = summarize_replay_error(exc)
+    stage.silver_replay_failed_etl_version = target_etl_version
+    dead_lettered = stage.silver_replay_attempts >= SILVER_REPLAY_MAX_ATTEMPTS
+    if dead_lettered:
+        stage.silver_replay_dead_lettered_at = datetime.now(UTC)
+        write_audit_event(
+            db,
+            user_id=None,
+            project_id=stage.project_id,
+            event_type="platform.silver_replay_dead_lettered",
+            metadata={
+                "stage_id": str(stage.id),
+                "error_class": type(exc).__name__,
+                "attempts": stage.silver_replay_attempts,
+                "target_etl_version": target_etl_version,
+            },
+        )
+    db.commit()
+    return dead_lettered
+
+
 def replay_outdated_silver_stages(
     db: Session,
     store: ObjectStore,
@@ -969,28 +1041,48 @@ def replay_outdated_silver_stages(
     batch_size: int = 50,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Deterministically replay immutable Bronze -> Silver+caches for outdated `etl_version`."""
-    outdated = list(
+    """Replay immutable Bronze -> Silver+caches for stages below `target_etl_version`.
+
+    Each stage runs in its own transaction: object-store writes first, then one DB commit that
+    moves the stage to the target version. Silver and cache keys are fixed per stage, so they
+    are overwritten in place; if a run dies between the writes and the commit, the stage keeps
+    its old `etl_version`, stays selectable and the idempotent replay repeats on the next run.
+
+    A failed stage is rolled back alone and its attempt is counted. After
+    `SILVER_REPLAY_MAX_ATTEMPTS` failures it is dead-lettered (audit event
+    `platform.silver_replay_dead_lettered`) and no longer selected. Counters reset when a replay
+    succeeds, or when `target_etl_version` exceeds the version the stage failed under.
+    Stages are locked with SKIP LOCKED so concurrent runners never replay the same stage.
+    """
+    eligible = (
+        (Stage.etl_version < target_etl_version) | (Stage.bronze_sha256.is_(None))
+    ) & silver_replay_eligible_clause(target_etl_version)
+    candidate_ids = list(
         db.scalars(
-            select(Stage)
-            .where((Stage.etl_version < target_etl_version) | (Stage.bronze_sha256.is_(None)))
-            .order_by(Stage.created_at.asc())
-            .limit(batch_size)
+            select(Stage.id).where(eligible).order_by(Stage.created_at.asc()).limit(batch_size)
         ).all()
     )
     if dry_run:
         return {
-            "candidate_count": len(outdated),
+            "candidate_count": len(candidate_ids),
             "replayed_count": 0,
             "failed_count": 0,
             "dry_run": 1,
         }
+    db.rollback()
 
     replayed = 0
     failed = 0
+    dead_lettered = 0
     touched_projects: set[uuid.UUID] = set()
 
-    for stage in outdated:
+    for stage_id in candidate_ids:
+        stage = db.scalars(
+            select(Stage).where(Stage.id == stage_id, eligible).with_for_update(skip_locked=True)
+        ).one_or_none()
+        if stage is None:
+            continue
+        project_id = stage.project_id
         try:
             raw_bronze = store.get_bytes(stage.bronze_object_key)
             if stage.source_type == "strava" or stage.source_format == "strava":
@@ -1017,16 +1109,27 @@ def replay_outdated_silver_stages(
                 raw_bronze_bytes=raw_bronze,
                 target_etl_version=target_etl_version,
             )
-            touched_projects.add(stage.project_id)
+            clear_silver_replay_failure(stage)
+            db.commit()
+            touched_projects.add(project_id)
             replayed += 1
         except Exception as exc:
-            logger.warning("Bronze->Silver replay failed for stage %s: %s", stage.id, exc)
+            db.rollback()
+            logger.warning("Bronze->Silver replay failed for stage %s: %s", stage_id, exc)
             failed += 1
+            if record_silver_replay_failure(
+                db, stage_id, exc, target_etl_version=target_etl_version
+            ):
+                dead_lettered += 1
 
     for pid in touched_projects:
-        align_project_photos(db, store, pid)
+        try:
+            align_project_photos(db, store, pid)
+        except Exception:
+            db.rollback()
+            logger.warning("Photo alignment after Silver replay failed for project %s", pid)
 
-    if replayed > 0:
+    if replayed > 0 or dead_lettered > 0:
         write_audit_event(
             db,
             user_id=None,
@@ -1035,11 +1138,12 @@ def replay_outdated_silver_stages(
                 "target_etl_version": target_etl_version,
                 "replayed_count": replayed,
                 "failed_count": failed,
+                "dead_lettered_count": dead_lettered,
             },
         )
-    db.commit()
+        db.commit()
     return {
-        "candidate_count": len(outdated),
+        "candidate_count": len(candidate_ids),
         "replayed_count": replayed,
         "failed_count": failed,
         "dry_run": 0,

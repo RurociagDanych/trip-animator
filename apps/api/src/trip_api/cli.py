@@ -49,8 +49,11 @@ from trip_api.db import (
 )
 from trip_api.deps import ensure_utc
 from trip_api.ingest import (
+    clear_silver_replay_failure,
     count_pending_ingest_jobs,
     process_pending_ingest_jobs,
+    record_silver_replay_failure,
+    silver_replay_eligible_clause,
 )
 from trip_api.reaper import build_object_store, reap_expired, run_reap
 from trip_api.remote_renders import (
@@ -178,7 +181,9 @@ def run_replay_silver(
     failed = 0
     try:
         with sf() as db:
-            stmt = select(Stage).where(Stage.etl_version < target_ver)
+            stmt = select(Stage).where(
+                (Stage.etl_version < target_ver) & silver_replay_eligible_clause(target_ver)
+            )
             if project_id is not None:
                 stmt = stmt.where(Stage.project_id == project_id)
             if stage_id is not None:
@@ -193,7 +198,16 @@ def run_replay_silver(
                     dry_run=True,
                 )
 
-            for stage in stages:
+            for listed in stages:
+                stage_id_val = listed.id
+                stage = db.scalars(
+                    select(Stage)
+                    .where(Stage.id == stage_id_val, silver_replay_eligible_clause(target_ver))
+                    .with_for_update(skip_locked=True)
+                    .execution_options(populate_existing=True)
+                ).one_or_none()
+                if stage is None:
+                    continue
                 try:
                     bronze_bytes = store.get_bytes(stage.bronze_object_key)
                     parsed = _parse_bronze_for_replay(stage, bronze_bytes)
@@ -259,12 +273,16 @@ def run_replay_silver(
                     stage.max_lat = summary.max_lat
                     stage.min_lon = summary.min_lon
                     stage.max_lon = summary.max_lon
+                    clear_silver_replay_failure(stage)
                     db.commit()
                     replayed += 1
                 except Exception as exc:
                     db.rollback()
-                    logger.warning("Replay failed for stage %s: %s", stage.id, exc)
+                    logger.warning("Replay failed for stage %s: %s", stage_id_val, exc)
                     failed += 1
+                    record_silver_replay_failure(
+                        db, stage_id_val, exc, target_etl_version=target_ver
+                    )
 
             return ReplayReport(
                 matched_stages=len(stages),
