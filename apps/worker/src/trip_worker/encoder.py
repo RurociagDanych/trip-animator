@@ -305,23 +305,14 @@ class StreamingVideoEncoder:
             stderr_thread = self._stderr_thread
 
         with self._write_lock:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.flush()
-                except OSError:
-                    pass
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
+            self._close_stdin(proc, flush=True)
 
         try:
             returncode = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired as exc:
             proc.kill()
             proc.wait(timeout=5.0)
-            if stderr_thread is not None:
-                stderr_thread.join(timeout=2.0)
+            self._join_stderr(stderr_thread)
             raise EncoderError(f"FFmpeg encoding exceeded timeout ({timeout_seconds}s)") from exc
 
         if stderr_thread is not None:
@@ -337,29 +328,49 @@ class StreamingVideoEncoder:
 
     def abort(self) -> None:
         with self._state_lock:
-            if self._closed:
-                return
             self._closed = True
             proc = self._proc
             stderr_thread = self._stderr_thread
         if proc is None:
             return
 
-        if proc.poll() is None:
-            proc.terminate()
+        self._terminate(proc)
+
+        with self._write_lock:
+            self._close_stdin(proc, flush=False)
+
+        self._join_stderr(stderr_thread)
+
+    @staticmethod
+    def _close_stdin(proc: subprocess.Popen[bytes], *, flush: bool) -> None:
+        if proc.stdin is None:
+            return
+        if flush:
+            try:
+                proc.stdin.flush()
+            except OSError:
+                pass
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen[bytes]) -> None:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
             try:
                 proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5.0)
+                pass
 
-        with self._write_lock:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
-
+    @staticmethod
+    def _join_stderr(stderr_thread: threading.Thread | None) -> None:
         if stderr_thread is not None:
             stderr_thread.join(timeout=2.0)
 

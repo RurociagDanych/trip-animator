@@ -1,0 +1,55 @@
+from __future__ import annotations
+
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+from trip_worker.encoder import EncoderError, StreamingVideoEncoder
+
+SLEEPER = [sys.executable, "-c", "import time; time.sleep(60)"]
+STDIN_IGNORER_SIGTERM_PROOF = [
+    sys.executable,
+    "-c",
+    "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)",
+]
+
+
+def _encoder(tmp_path: Path, args: list[str]) -> StreamingVideoEncoder:
+    encoder = StreamingVideoEncoder(output_mp4_path=tmp_path / "out.mp4", fps=30, width=64, height=64)
+    encoder.args = args
+    encoder.start()
+    return encoder
+
+
+def _run_in_thread(fn, results: dict[str, object], key: str) -> threading.Thread:
+    def target() -> None:
+        try:
+            results[key] = fn()
+        except BaseException as exc:
+            results[key] = exc
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    return thread
+
+
+def test_abort_during_finish_terminates_ffmpeg(tmp_path: Path) -> None:
+    encoder = _encoder(tmp_path, SLEEPER)
+    proc = encoder._proc
+    assert proc is not None
+    results: dict[str, object] = {}
+    finisher = _run_in_thread(lambda: encoder.finish(timeout_seconds=30.0), results, "finish")
+    time.sleep(0.5)
+    assert proc.poll() is None
+
+    encoder.abort()
+
+    assert proc.poll() is not None
+    finisher.join(timeout=10.0)
+    assert not finisher.is_alive()
+    assert isinstance(results["finish"], EncoderError)
+
+
