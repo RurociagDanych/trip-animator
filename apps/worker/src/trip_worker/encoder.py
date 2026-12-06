@@ -314,14 +314,17 @@ class StreamingVideoEncoder:
             self._terminate(proc)
             self._join_stderr(stderr_thread)
             raise EncoderError(
-                f"Timed out waiting for an in-flight frame write before finishing ({timeout_seconds}s)"
+                f"Timed out waiting for an in-flight frame write ({timeout_seconds}s)"
             )
 
         try:
             returncode = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired as exc:
             proc.kill()
-            proc.wait(timeout=5.0)
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
             self._join_stderr(stderr_thread)
             raise EncoderError(f"FFmpeg encoding exceeded timeout ({timeout_seconds}s)") from exc
 

@@ -18,7 +18,9 @@ STDIN_IGNORER_SIGTERM_PROOF = [
 
 
 def _encoder(tmp_path: Path, args: list[str]) -> StreamingVideoEncoder:
-    encoder = StreamingVideoEncoder(output_mp4_path=tmp_path / "out.mp4", fps=30, width=64, height=64)
+    encoder = StreamingVideoEncoder(
+        output_mp4_path=tmp_path / "out.mp4", fps=30, width=64, height=64
+    )
     encoder.args = args
     encoder.start()
     return encoder
@@ -75,3 +77,26 @@ def test_finish_does_not_block_forever_on_stuck_writer(tmp_path: Path) -> None:
     assert isinstance(results["write"], EncoderError)
 
 
+def test_finish_timeout_still_closes_when_kill_wait_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    encoder = _encoder(tmp_path, STDIN_IGNORER_SIGTERM_PROOF)
+    proc = encoder._proc
+    assert proc is not None
+    real_wait = proc.wait
+    calls = {"n": 0}
+
+    def flaky_wait(timeout: float | None = None) -> int:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise subprocess.TimeoutExpired(cmd="ffmpeg", timeout=timeout or 0)
+        return real_wait(timeout=timeout)
+
+    monkeypatch.setattr(proc, "wait", flaky_wait)
+
+    with pytest.raises(EncoderError, match="timeout"):
+        encoder.finish(timeout_seconds=0.5)
+
+    assert proc.stdin is not None and proc.stdin.closed
+    proc.kill()
+    real_wait(timeout=5.0)
