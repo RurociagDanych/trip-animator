@@ -1,6 +1,8 @@
+import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -9,6 +11,7 @@ import pytest
 from trip_telemetry import (
     LOD_TOLERANCES_DEG,
     VALID_ACTIVITY_TYPES,
+    DbtBuildError,
     ParsedTrack,
     RenderSpecV2,
     TrackPoint,
@@ -849,3 +852,62 @@ def test_dbt_gold_incremental_stage_add_zero_row_edit_and_delete(tmp_path: Path)
         assert career_totals[1] == summary_totals[1]
         assert daily_totals[2] == pytest.approx(summary_totals[2])
         assert career_totals[2] == pytest.approx(summary_totals[2])
+
+
+def _failed_dbt_run_with_results(
+    results: list[dict[str, str]],
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def _run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        target = Path(cmd[cmd.index("--target-path") + 1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "run_results.json").write_text(json.dumps({"results": results}))
+        return subprocess.CompletedProcess(cmd, 1, stdout="dbt stdout", stderr="")
+
+    return _run
+
+
+def test_dbt_build_error_names_the_failed_data_test(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    results = [
+        {"unique_id": "model.p.stg", "status": "success", "message": "OK"},
+        {
+            "unique_id": "test.p.not_null_stg_lat.abc",
+            "status": "fail",
+            "message": "Got 3 results, configured to fail if != 0",
+        },
+    ]
+    monkeypatch.setattr(subprocess, "run", _failed_dbt_run_with_results(results))
+    with caplog.at_level("ERROR"), pytest.raises(DbtBuildError) as err:
+        run_dbt_gold_build(tmp_path / "*.parquet", tmp_path / "gold")
+    assert "test.p.not_null_stg_lat.abc" in str(err.value)
+    assert "test.p.not_null_stg_lat.abc" in caplog.text
+    assert [f.unique_id for f in err.value.failures] == ["test.p.not_null_stg_lat.abc"]
+    assert not err.value.fixable_by_full_refresh
+
+
+@pytest.mark.parametrize(
+    ("results", "fixable"),
+    [
+        ([], True),
+        ([{"unique_id": "model.p.m", "status": "error", "message": "Binder Error: x"}], True),
+        ([{"unique_id": "model.p.m", "status": "error", "message": "Parser Error: x"}], False),
+        (
+            [
+                {"unique_id": "model.p.m", "status": "error", "message": "Catalog Error: x"},
+                {"unique_id": "test.p.t.abc", "status": "error", "message": "Catalog Error: x"},
+            ],
+            False,
+        ),
+    ],
+)
+def test_dbt_build_error_tells_stored_db_problems_from_data_problems(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    results: list[dict[str, str]],
+    fixable: bool,
+) -> None:
+    monkeypatch.setattr(subprocess, "run", _failed_dbt_run_with_results(results))
+    with pytest.raises(DbtBuildError) as err:
+        run_dbt_gold_build(tmp_path / "*.parquet", tmp_path / "gold")
+    assert err.value.fixable_by_full_refresh is fixable
