@@ -485,6 +485,13 @@ def test_dbt_gold_build_accepts_a_stage_without_elevation(tmp_path: Path) -> Non
     try:
         climb_stages = {r[0] for r in con.execute("SELECT stage_id FROM fct_climbs").fetchall()}
         assert climb_stages == {"stage-with-ele"}
+        staged_elevation = dict(
+            con.execute(
+                "SELECT stage_id, count(elev_m) FROM stg_telemetry_points GROUP BY stage_id"
+            ).fetchall()
+        )
+        assert staged_elevation["stage-no-ele"] == 0
+        assert staged_elevation["stage-with-ele"] > 0
         no_ele = con.execute(
             "SELECT elevation_gain_m, elevation_loss_m FROM mart_stage_summary"
             " WHERE stage_id = 'stage-no-ele'"
