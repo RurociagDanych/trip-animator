@@ -200,7 +200,6 @@ def _commit_cas_update(
     new_access_enc: str,
     new_refresh_enc: str,
     new_expires_at: datetime,
-    now: datetime,
 ) -> tuple[bool, _ConnectionSnapshot | None]:
     with _open_isolated_session(db) as iso_db:
         res = cast(
@@ -216,7 +215,7 @@ def _commit_cas_update(
                     access_token_enc=new_access_enc,
                     refresh_token_enc=new_refresh_enc,
                     expires_at=new_expires_at,
-                    updated_at=now,
+                    updated_at=datetime.now(UTC),
                 )
             ),
         )
@@ -510,7 +509,6 @@ def ensure_valid_strava_access_token(
                 new_access_enc=new_access_enc,
                 new_refresh_enc=new_refresh_enc,
                 new_expires_at=new_expires_at,
-                now=current_time,
             )
             if committed:
                 flight.access_token = new_access
@@ -676,7 +674,6 @@ async def aensure_valid_strava_access_token(
                 new_access_enc=new_access_enc,
                 new_refresh_enc=new_refresh_enc,
                 new_expires_at=new_expires_at,
-                now=current_time,
             )
             if committed:
                 flight.access_token = new_access

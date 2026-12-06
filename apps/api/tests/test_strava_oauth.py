@@ -956,3 +956,39 @@ def test_unexpected_leader_error_is_classified_the_same_for_leader_and_waiters(
 def test_singleflight_wait_covers_leader_worst_case() -> None:
     worst_case = strava_oauth._REFRESH_ATTEMPTS * strava_oauth._HTTP_TIMEOUT_CEILING_SECONDS
     assert strava_oauth._SINGLEFLIGHT_WAIT_SECONDS > worst_case
+
+
+def test_refresh_updated_at_uses_wall_clock_not_caller_now(
+    make_harness: HarnessFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_public_getaddrinfo)
+    harness = make_harness()
+    user = harness.create_user("updated-at@example.com")
+    caller_now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    conn_id = _seed_connection(harness, user.id, expires_at=caller_now - timedelta(minutes=5))
+    transport = httpx.MockTransport(
+        lambda _r: httpx.Response(
+            200,
+            json={
+                "access_token": "a",
+                "refresh_token": "r",
+                "expires_at": int((caller_now + timedelta(hours=6)).timestamp()),
+            },
+        )
+    )
+
+    with harness.session_factory() as db:
+        ensure_valid_strava_access_token(
+            db=db,
+            settings=harness.settings,
+            client_factory=lambda: httpx.Client(transport=transport, follow_redirects=False),
+            user_id=user.id,
+            now=caller_now,
+        )
+
+    with harness.session_factory() as db:
+        row = db.get(OAuthConnection, conn_id)
+        assert row is not None
+        updated_at = row.updated_at.replace(tzinfo=row.updated_at.tzinfo or UTC)
+    assert abs((datetime.now(UTC) - updated_at).total_seconds()) < 60
