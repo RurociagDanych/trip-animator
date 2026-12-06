@@ -8,8 +8,8 @@ from trip_object_store.ranges import InvalidRangeError, ObjectStream, parse_byte
 from trip_object_store.s3 import DEFAULT_TRANSFER_CONFIG, S3ObjectStore, is_not_found_error
 
 __all__ = [
-    "GOLD_DUCKDB_KEY",
     "DEFAULT_TRANSFER_CONFIG",
+    "GOLD_DUCKDB_KEY",
     "InvalidRangeError",
     "LocalObjectStore",
     "ObjectInfo",

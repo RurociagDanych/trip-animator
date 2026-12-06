@@ -663,6 +663,13 @@ data "aws_iam_policy_document" "dbt_task_s3" {
   }
 
   statement {
+    sid       = "AbortGoldMultipartUploads"
+    effect    = "Allow"
+    actions   = ["s3:AbortMultipartUpload"]
+    resources = ["${local.objects_bucket_arn}/gold/*"]
+  }
+
+  statement {
     sid    = "UseObjectsKmsViaS3"
     effect = "Allow"
     actions = [
