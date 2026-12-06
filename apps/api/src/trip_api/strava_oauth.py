@@ -29,7 +29,16 @@ from trip_api.security import (
 logger = logging.getLogger(__name__)
 
 TOKEN_REFRESH_LEEWAY = timedelta(seconds=60)
-_SINGLEFLIGHT_WAIT_SECONDS = 20.0
+# Largest httpx timeout among the refresh clients (vault_sync uses 20 s); it applies per phase,
+# so a leader attempt can take longer, hence the DNS and DB allowances on top.
+_HTTP_TIMEOUT_CEILING_SECONDS = 20.0
+_REFRESH_ATTEMPTS = 2
+_DNS_ALLOWANCE_SECONDS = 10.0
+_DB_ALLOWANCE_SECONDS = 10.0
+_SINGLEFLIGHT_WAIT_SECONDS = (
+    _REFRESH_ATTEMPTS * (_HTTP_TIMEOUT_CEILING_SECONDS + _DNS_ALLOWANCE_SECONDS)
+    + _DB_ALLOWANCE_SECONDS
+)
 # Another process may have won the refresh at Strava but not committed yet; Strava then
 # rejects our stale refresh token with 4xx. Bounded so a revoked token still fails fast.
 _ROTATION_POLL_ATTEMPTS = 3
@@ -448,7 +457,7 @@ def ensure_valid_strava_access_token(
         snap = fresh_check
 
         url = _build_token_url(settings)
-        for attempt in range(2):
+        for attempt in range(_REFRESH_ATTEMPTS):
             refresh_token = decrypt_secret(snap.refresh_token_enc, key, aad=aad)
             validate_outbound_url(
                 url,
@@ -602,7 +611,7 @@ async def aensure_valid_strava_access_token(
         snap = fresh_check
 
         url = _build_token_url(settings)
-        for attempt in range(2):
+        for attempt in range(_REFRESH_ATTEMPTS):
             refresh_token = decrypt_secret(snap.refresh_token_enc, key, aad=aad)
             await asyncio.to_thread(
                 validate_outbound_url,

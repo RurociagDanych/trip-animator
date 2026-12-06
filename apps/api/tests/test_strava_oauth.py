@@ -951,3 +951,8 @@ def test_unexpected_leader_error_is_classified_the_same_for_leader_and_waiters(
             chain.append(link)
             link = link.__cause__
         assert any(isinstance(c, OperationalError) for c in chain)
+
+
+def test_singleflight_wait_covers_leader_worst_case() -> None:
+    worst_case = strava_oauth._REFRESH_ATTEMPTS * strava_oauth._HTTP_TIMEOUT_CEILING_SECONDS
+    assert strava_oauth._SINGLEFLIGHT_WAIT_SECONDS > worst_case
