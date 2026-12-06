@@ -171,7 +171,8 @@ async def _handle_track_upload(
             status_code=422,
             detail=f"Maximum of {settings.max_stages_per_project} stages per project reached",
         )
-    check_rate_limit(
+    await asyncio.to_thread(
+        check_rate_limit,
         db,
         bucket_key=f"gpx:{auth.user.id}",
         limit=settings.rate_limit_gpx_max,

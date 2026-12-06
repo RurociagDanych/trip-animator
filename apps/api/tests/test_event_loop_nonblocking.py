@@ -335,3 +335,65 @@ def test_strava_import_rate_limits_run_off_event_loop(make_harness: HarnessFacto
 
     assert len(tids) >= 3
     assert loop_tid not in tids
+
+
+def test_upload_rate_limits_run_off_event_loop(make_harness: HarnessFactory) -> None:
+    h = make_harness()
+    h.create_user("upload-rl-nonblocking@example.com", password="correct-horse-battery-staple")
+    rate_limit_threads: list[int] = []
+
+    def _before_cursor_execute(
+        conn: Any,
+        cursor: Any,
+        statement: Any,
+        parameters: Any,
+        context: Any,
+        executemany: Any,
+    ) -> None:
+        if "rate_limits" in str(statement):
+            rate_limit_threads.append(threading.get_ident())
+
+    event.listen(h.engine, "before_cursor_execute", _before_cursor_execute)
+
+    async def _exercise() -> tuple[int, list[int], list[int]]:
+        loop_tid = threading.get_ident()
+        transport = httpx.ASGITransport(app=h.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            login_resp = await client.post(
+                "/api/v1/auth/login",
+                json={
+                    "email": "upload-rl-nonblocking@example.com",
+                    "password": "correct-horse-battery-staple",
+                },
+            )
+            assert login_resp.status_code == 200
+            headers = {"X-CSRF-Token": str(login_resp.json()["csrf_token"])}
+            project = await client.post("/api/v1/projects", json={"title": "RL"}, headers=headers)
+            project_id = project.json()["id"]
+
+            rate_limit_threads.clear()
+            await client.post(
+                f"/api/v1/projects/{project_id}/photos",
+                files={"file": ("p.jpg", b"not-a-jpeg", "image/jpeg")},
+                headers=headers,
+            )
+            photo_tids = list(rate_limit_threads)
+
+            rate_limit_threads.clear()
+            await client.post(
+                f"/api/v1/projects/{project_id}/gpx",
+                files={"file": ("s.gpx", b"<gpx/>", "application/gpx+xml")},
+                headers=headers,
+            )
+            gpx_tids = list(rate_limit_threads)
+            return loop_tid, photo_tids, gpx_tids
+
+    try:
+        loop_tid, photo_tids, gpx_tids = asyncio.run(_exercise())
+    finally:
+        event.remove(h.engine, "before_cursor_execute", _before_cursor_execute)
+
+    assert photo_tids
+    assert gpx_tids
+    assert loop_tid not in photo_tids
+    assert loop_tid not in gpx_tids
