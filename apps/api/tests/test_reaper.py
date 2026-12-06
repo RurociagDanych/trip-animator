@@ -907,3 +907,95 @@ def test_reap_expired_partial_s3_failure_retries_on_next_pass(harness: AppHarnes
         assert db.scalars(select(RenderJob)).all() == []
         assert db.scalars(select(RenderJobChunk)).all() == []
         assert not harness.store.exists(failing_chunk_key)
+
+
+def _seed_expired_job_with_chunk(
+    harness: AppHarness, email: str, now: datetime
+) -> tuple[uuid.UUID, str]:
+    user, proj = _seed_project(harness, email)
+    job_id = uuid.uuid4()
+    chunk_key = f"outputs/chunks/{job_id}/0.mp4"
+    harness.store.put_bytes(chunk_key, b"chunk-0")
+    with harness.session_factory() as db:
+        db.add(
+            RenderJob(
+                id=job_id,
+                project_id=proj.id,
+                owner_user_id=user.id,
+                idempotency_key=f"scope-{job_id}",
+                idempotency_hash="s" * 64,
+                spec_json={},
+                status="succeeded",
+                progress_pct=100,
+                attempt_count=1,
+                is_chunked=False,
+                expires_at=now - timedelta(hours=1),
+                created_at=now - timedelta(days=2),
+                updated_at=now - timedelta(days=2),
+            )
+        )
+        db.flush()
+        db.add(
+            RenderJobChunk(
+                render_job_id=job_id,
+                chunk_index=0,
+                start_frame=0,
+                end_frame=60,
+                status="succeeded",
+                chunk_object_key=chunk_key,
+            )
+        )
+        db.commit()
+    return job_id, chunk_key
+
+
+def test_reap_keeps_chunks_when_job_status_flips_after_snapshot(harness: AppHarness) -> None:
+    now = datetime.now(UTC)
+    job_id, chunk_key = _seed_expired_job_with_chunk(harness, "flip@example.com", now)
+
+    class FlippingStore(LocalObjectStore):
+        def delete(self, key: str) -> None:
+            super().delete(key)
+            with harness.session_factory() as other:
+                job = other.get(RenderJob, job_id)
+                assert job is not None
+                job.status = "queued"
+                other.commit()
+
+    with harness.session_factory() as db:
+        report = reap_expired(db, FlippingStore(harness.store.root_dir), now=now)
+
+    assert report.render_jobs_deleted == 0
+    with harness.session_factory() as db:
+        assert db.get(RenderJob, job_id) is not None
+        assert len(db.scalars(select(RenderJobChunk)).all()) == 1
+
+
+def test_reap_leaves_chunks_added_after_snapshot(harness: AppHarness) -> None:
+    now = datetime.now(UTC)
+    job_id, _ = _seed_expired_job_with_chunk(harness, "late-chunk@example.com", now)
+
+    class LateChunkStore(LocalObjectStore):
+        def delete(self, key: str) -> None:
+            super().delete(key)
+            with harness.session_factory() as other:
+                other.add(
+                    RenderJobChunk(
+                        render_job_id=job_id,
+                        chunk_index=1,
+                        start_frame=60,
+                        end_frame=120,
+                        status="succeeded",
+                        chunk_object_key=f"outputs/chunks/{job_id}/1.mp4",
+                    )
+                )
+                other.commit()
+
+    with harness.session_factory() as db:
+        report = reap_expired(db, LateChunkStore(harness.store.root_dir), now=now)
+
+    assert report.render_jobs_deleted == 0
+    with harness.session_factory() as db:
+        assert db.get(RenderJob, job_id) is not None
+        remaining = db.scalars(select(RenderJobChunk)).all()
+        assert [c.chunk_index for c in remaining] == [1]

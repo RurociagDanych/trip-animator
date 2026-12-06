@@ -35,6 +35,7 @@ _TERMINAL_RENDER_STATUSES = ("succeeded", "failed", "cancelled")
 class _ExpiredRenderTarget:
     job_id: uuid.UUID
     keys: tuple[str, ...]
+    chunk_indexes: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +179,7 @@ def reap_expired(
                 )
                 if key
             ),
+            chunk_indexes=tuple(ch.chunk_index for ch in chunks_by_job.get(job.id, [])),
         )
         for job in expired_jobs
     ]
@@ -226,15 +228,34 @@ def reap_expired(
                 reaped_job_ids.append(target.job_id)
 
         if reaped_job_ids:
-            db.execute(
-                delete(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(reaped_job_ids))
+            still_terminal = list(
+                db.scalars(
+                    select(RenderJob.id)
+                    .where(
+                        RenderJob.id.in_(reaped_job_ids)
+                        & RenderJob.status.in_(_TERMINAL_RENDER_STATUSES)
+                    )
+                    .with_for_update()
+                ).all()
             )
+            indexes_by_job = {t.job_id: t.chunk_indexes for t in batch}
+            for job_id in still_terminal:
+                if indexes_by_job[job_id]:
+                    db.execute(
+                        delete(RenderJobChunk).where(
+                            RenderJobChunk.render_job_id == job_id,
+                            RenderJobChunk.chunk_index.in_(indexes_by_job[job_id]),
+                        )
+                    )
             job_res = cast(
                 CursorResult[Any],
                 db.execute(
                     delete(RenderJob).where(
-                        RenderJob.id.in_(reaped_job_ids)
+                        RenderJob.id.in_(still_terminal)
                         & RenderJob.status.in_(_TERMINAL_RENDER_STATUSES)
+                        & ~select(RenderJobChunk.id)
+                        .where(RenderJobChunk.render_job_id == RenderJob.id)
+                        .exists()
                     )
                 ),
             )
