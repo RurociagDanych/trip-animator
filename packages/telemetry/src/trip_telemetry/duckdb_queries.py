@@ -28,6 +28,8 @@ from trip_telemetry.pipeline import (
 from trip_telemetry.ref_data import resolve_ref_data_dir
 from trip_telemetry.schemas import LodLevel
 
+logger = logging.getLogger(__name__)
+
 
 def _validate_trim_args(trim_start_s: float | None, trim_end_s: float | None) -> None:
     if trim_start_s is not None:
@@ -758,8 +760,6 @@ def _resolve_dbt_executable() -> str:
         return found
     raise FileNotFoundError("dbt executable not found in active environment or PATH")
 
-
-logger = logging.getLogger(__name__)
 
 _DBT_FAILED_STATUSES = frozenset({"error", "fail"})
 # DuckDB reports an incremental table whose columns no longer match the model as a Binder or
