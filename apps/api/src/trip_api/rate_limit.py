@@ -9,7 +9,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from trip_api.db import RateLimitRecord
+from trip_api.db import RateLimitRecord, get_isolated_engine
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -21,7 +21,9 @@ def _ensure_utc(dt: datetime) -> datetime:
 def _open_rate_limit_session(db: Session) -> Session:
     bind = db.get_bind()
     engine = bind.engine if isinstance(bind, Connection) else bind
-    return Session(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    return Session(
+        bind=get_isolated_engine(engine), autoflush=False, autocommit=False, expire_on_commit=False
+    )
 
 
 def check_rate_limit(

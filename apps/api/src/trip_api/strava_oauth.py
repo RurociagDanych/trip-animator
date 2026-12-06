@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from trip_api.config import Settings
-from trip_api.db import OAuthConnection
+from trip_api.db import OAuthConnection, get_isolated_engine
 from trip_api.deps import ensure_utc
 from trip_api.security import (
     SsrfBlockedError,
@@ -116,7 +116,9 @@ def oauth_aad(user_id: uuid.UUID) -> bytes:
 def _open_isolated_session(db: Session) -> Session:
     bind = db.get_bind()
     engine = bind.engine if isinstance(bind, Connection) else bind
-    return Session(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+    return Session(
+        bind=get_isolated_engine(engine), autoflush=False, autocommit=False, expire_on_commit=False
+    )
 
 
 def _load_snapshot(
@@ -144,6 +146,42 @@ def _load_snapshot(
             refresh_token_enc=row.refresh_token_enc,
             expires_at=ensure_utc(row.expires_at),
         )
+
+
+def _peek_snapshot(
+    db: Session,
+    *,
+    conn_id: uuid.UUID | None,
+    user_id: uuid.UUID | None,
+) -> _ConnectionSnapshot | None:
+    began_tx = not db.in_transaction()
+    try:
+        stmt = select(
+            OAuthConnection.id,
+            OAuthConnection.user_id,
+            OAuthConnection.access_token_enc,
+            OAuthConnection.refresh_token_enc,
+            OAuthConnection.expires_at,
+        )
+        if conn_id is not None:
+            stmt = stmt.where(OAuthConnection.id == conn_id)
+        else:
+            stmt = stmt.where(
+                OAuthConnection.user_id == user_id, OAuthConnection.provider == "strava"
+            )
+        row = db.execute(stmt).first()
+    finally:
+        if began_tx and db.in_transaction():
+            db.rollback()
+    if row is None:
+        return None
+    return _ConnectionSnapshot(
+        conn_id=row.id,
+        user_id=row.user_id,
+        access_token_enc=row.access_token_enc,
+        refresh_token_enc=row.refresh_token_enc,
+        expires_at=ensure_utc(row.expires_at),
+    )
 
 
 def _commit_cas_update(
@@ -365,7 +403,7 @@ def ensure_valid_strava_access_token(
         raise ValueError("Either user_id or conn must be provided")
 
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
-    snap = _load_snapshot(db, conn_id=conn_id, user_id=user_id)
+    snap = _peek_snapshot(db, conn_id=conn_id, user_id=user_id)
     if snap is None:
         raise StravaNotConnectedError("Strava account is not connected")
 
@@ -505,7 +543,7 @@ async def aensure_valid_strava_access_token(
 
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     snap = await asyncio.to_thread(
-        _load_snapshot,
+        _peek_snapshot,
         db,
         conn_id=conn_id,
         user_id=user_id,

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import threading
 import uuid
+import weakref
 from datetime import date, datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any
@@ -23,6 +25,7 @@ from sqlalchemy import (
     UniqueConstraint,
     Uuid,
     create_engine,
+    event,
     func,
     text,
 )
@@ -1048,6 +1051,14 @@ class UsageCostEvent(Base):
     )
 
 
+_DEFAULT_ISOLATED_POOL_CONFIG = (4, 4, 30, 1800)
+_ISOLATED_LOCK = threading.Lock()
+_ISOLATED_ENGINES: weakref.WeakKeyDictionary[Engine, Engine] = weakref.WeakKeyDictionary()
+_ISOLATED_POOL_CONFIG: weakref.WeakKeyDictionary[Engine, tuple[int, int, int, int]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
 def create_db_engine(database_url: str, *, settings: Settings | None = None) -> Engine:
     is_sqlite = database_url.startswith("sqlite")
     connect_args: dict[str, object] = {}
@@ -1063,8 +1074,52 @@ def create_db_engine(database_url: str, *, settings: Settings | None = None) -> 
         engine_kwargs["max_overflow"] = settings.db_max_overflow if settings is not None else 20
         engine_kwargs["pool_timeout"] = settings.db_pool_timeout_s if settings is not None else 30
         engine_kwargs["pool_recycle"] = settings.db_pool_recycle_s if settings is not None else 1800
-    return create_engine(database_url, **engine_kwargs)
+    engine = create_engine(database_url, **engine_kwargs)
+    if settings is not None:
+        _ISOLATED_POOL_CONFIG[engine] = (
+            settings.db_isolated_pool_size,
+            settings.db_isolated_max_overflow,
+            settings.db_pool_timeout_s,
+            settings.db_pool_recycle_s,
+        )
+    return engine
 
 
 def create_session_factory(engine: Engine) -> sessionmaker[Session]:
     return sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def get_isolated_engine(engine: Engine) -> Engine:
+    """Return the small dedicated engine used for writes that must commit independently.
+
+    Checking these out from the request pool would nest a second connection under the one the
+    request session already holds and can deadlock the pool. SQLite engines are returned as is.
+    """
+    if engine.dialect.name == "sqlite":
+        return engine
+    with _ISOLATED_LOCK:
+        isolated = _ISOLATED_ENGINES.get(engine)
+        if isolated is None:
+            pool_size, max_overflow, timeout, recycle = _ISOLATED_POOL_CONFIG.get(
+                engine, _DEFAULT_ISOLATED_POOL_CONFIG
+            )
+            isolated = create_engine(
+                engine.url,
+                pool_pre_ping=True,
+                future=True,
+                pool_size=pool_size,
+                max_overflow=max_overflow,
+                pool_timeout=timeout,
+                pool_recycle=recycle,
+            )
+            _ISOLATED_ENGINES[engine] = isolated
+            event.listen(engine, "engine_disposed", lambda _e: dispose_isolated_engine(engine))
+        return isolated
+
+
+def dispose_isolated_engine(engine: Engine) -> None:
+    """Dispose the dedicated engine paired with a request engine, if one was created."""
+    with _ISOLATED_LOCK:
+        isolated = _ISOLATED_ENGINES.pop(engine, None)
+    if isolated is not None:
+        isolated.dispose()

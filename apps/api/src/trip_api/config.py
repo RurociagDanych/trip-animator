@@ -54,6 +54,8 @@ class Settings(BaseSettings):
     )
     db_pool_size: int = Field(default=10, ge=1, le=100)
     db_max_overflow: int = Field(default=20, ge=0, le=200)
+    db_isolated_pool_size: int = Field(default=4, ge=1, le=50)
+    db_isolated_max_overflow: int = Field(default=4, ge=0, le=50)
     db_pool_timeout_s: int = Field(default=30, ge=1, le=300)
     db_pool_recycle_s: int = Field(default=1800, ge=60, le=86400)
 

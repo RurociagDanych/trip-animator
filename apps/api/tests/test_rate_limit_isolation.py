@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import os
+import socket
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -8,6 +10,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit, urlunsplit
 
+import httpx
 import psycopg
 import pytest
 import trip_api.rate_limit as rate_limit_module
@@ -15,15 +18,20 @@ from alembic import command
 from alembic.config import Config
 from fastapi import HTTPException
 from psycopg import sql
-from sqlalchemy import select
+from sqlalchemy import create_engine, select, text
 from sqlalchemy.exc import IntegrityError
+from trip_api.config import Settings
 from trip_api.db import (
+    OAuthConnection,
     RateLimitRecord,
     User,
     create_db_engine,
     create_session_factory,
+    dispose_isolated_engine,
 )
 from trip_api.rate_limit import check_rate_limit
+from trip_api.security import encrypt_secret
+from trip_api.strava_oauth import ensure_valid_strava_access_token, oauth_aad
 
 if TYPE_CHECKING:
     from conftest import HarnessFactory
@@ -326,4 +334,98 @@ def test_postgres_rate_limit_429_releases_row_lock_while_caller_session_open(
             )
             caller_db.rollback()
     finally:
+        engine.dispose()
+
+
+@pytest.mark.postgres
+def test_postgres_rate_limit_does_not_nest_checkout_on_single_connection_pool(
+    pg_temp_db_url: str,
+) -> None:
+    command.upgrade(_make_alembic_config(pg_temp_db_url), "head")
+    engine = create_engine(pg_temp_db_url, pool_size=1, max_overflow=0, pool_timeout=2)
+    session_factory = create_session_factory(engine)
+
+    try:
+        with session_factory() as caller_db:
+            caller_db.execute(text("SELECT 1"))
+            check_rate_limit(caller_db, bucket_key="pg-pool-one", limit=5, window_seconds=60)
+            caller_db.rollback()
+        with session_factory() as verify_db:
+            row = verify_db.scalar(
+                select(RateLimitRecord).where(RateLimitRecord.bucket_key == "pg-pool-one")
+            )
+            assert row is not None
+            assert row.request_count == 1
+    finally:
+        dispose_isolated_engine(engine)
+        engine.dispose()
+
+
+@pytest.mark.postgres
+@pytest.mark.parametrize("expired", [False, True])
+def test_postgres_strava_token_does_not_nest_checkout_on_single_connection_pool(
+    pg_temp_db_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    expired: bool,
+) -> None:
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda *_a, **_k: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    command.upgrade(_make_alembic_config(pg_temp_db_url), "head")
+    engine = create_engine(pg_temp_db_url, pool_size=1, max_overflow=0, pool_timeout=2)
+    session_factory = create_session_factory(engine)
+    settings = Settings(
+        database_url=pg_temp_db_url,
+        token_encryption_key=base64.urlsafe_b64encode(b"k" * 32).decode(),
+        strava_client_id="cid",
+        strava_client_secret="secret",  # noqa: S106
+    )
+    key = settings.decoded_encryption_key
+    now = datetime.now(UTC)
+    expires_at = now - timedelta(minutes=5) if expired else now + timedelta(hours=1)
+
+    try:
+        with session_factory() as seed_db:
+            user = User(email="pg-strava-pool@example.com", display_name="P", is_active=True)
+            seed_db.add(user)
+            seed_db.flush()
+            aad = oauth_aad(user.id)
+            seed_db.add(
+                OAuthConnection(
+                    user_id=user.id,
+                    provider="strava",
+                    external_athlete_id="1",
+                    access_token_enc=encrypt_secret("old-access", key, aad=aad),
+                    refresh_token_enc=encrypt_secret("old-refresh", key, aad=aad),
+                    expires_at=expires_at,
+                    scope="read",
+                )
+            )
+            seed_db.commit()
+            user_id = user.id
+
+        transport = httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "expires_at": int((now + timedelta(hours=6)).timestamp()),
+                },
+            )
+        )
+        with session_factory() as caller_db:
+            caller_db.execute(text("SELECT 1"))
+            token = ensure_valid_strava_access_token(
+                db=caller_db,
+                settings=settings,
+                client_factory=lambda: httpx.Client(transport=transport, follow_redirects=False),
+                user_id=user_id,
+                now=now,
+            )
+        assert token == ("new-access" if expired else "old-access")
+    finally:
+        dispose_isolated_engine(engine)
         engine.dispose()
