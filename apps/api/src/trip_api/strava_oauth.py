@@ -349,7 +349,12 @@ def _clone_flight_error(exc: Exception) -> Exception:
         return StravaCredentialsUnsetError(message)
     if isinstance(exc, StravaOAuthError):
         return StravaOAuthError(message)
-    return StravaTransientError(message or "In-flight Strava token refresh failed")
+    return _unexpected_flight_error(exc)
+
+
+def _unexpected_flight_error(exc: Exception) -> StravaTransientError:
+    # Only the type name: str() of DB and crypto errors can carry SQL text and bound parameters.
+    return StravaTransientError(f"Strava token refresh failed unexpectedly ({type(exc).__name__})")
 
 
 async def _await_flight(flight: _RefreshFlight) -> bool:
@@ -372,7 +377,7 @@ def _resolve_waiter_result(
 ) -> tuple[str, _ConnectionSnapshot | None]:
     if finished:
         if flight.error is not None:
-            raise _clone_flight_error(flight.error)
+            raise _clone_flight_error(flight.error) from flight.error
         if flight.access_token is not None:
             return flight.access_token, flight.snapshot
 
@@ -518,9 +523,13 @@ def ensure_valid_strava_access_token(
             raise StravaRefreshError("Concurrent Strava token refresh conflict")
 
         raise StravaRefreshError("Concurrent Strava token refresh conflict")
-    except Exception as exc:
+    except (StravaOAuthError, SsrfBlockedError) as exc:
         flight.error = exc
         raise
+    except Exception as exc:
+        wrapped = _unexpected_flight_error(exc)
+        flight.error = wrapped
+        raise wrapped from exc
     except BaseException:
         flight.error = StravaTransientError("In-flight Strava token refresh was interrupted")
         raise
@@ -680,9 +689,13 @@ async def aensure_valid_strava_access_token(
             raise StravaRefreshError("Concurrent Strava token refresh conflict")
 
         raise StravaRefreshError("Concurrent Strava token refresh conflict")
-    except Exception as exc:
+    except (StravaOAuthError, SsrfBlockedError) as exc:
         flight.error = exc
         raise
+    except Exception as exc:
+        wrapped = _unexpected_flight_error(exc)
+        flight.error = wrapped
+        raise wrapped from exc
     except BaseException:
         flight.error = StravaTransientError("In-flight Strava token refresh was interrupted")
         raise

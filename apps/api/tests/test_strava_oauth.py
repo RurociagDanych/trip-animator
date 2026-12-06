@@ -13,6 +13,7 @@ import httpx
 import pytest
 import trip_api.strava_oauth as strava_oauth
 from sqlalchemy import event
+from sqlalchemy.exc import OperationalError
 
 if TYPE_CHECKING:
     from conftest import AppHarness, HarnessFactory
@@ -884,3 +885,69 @@ def test_4xx_with_unchanged_row_stays_permanent_after_polling(
             )
 
     assert exc_info.value.status_code == 400
+
+
+def test_unexpected_leader_error_is_classified_the_same_for_leader_and_waiters(
+    make_harness: HarnessFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_public_getaddrinfo)
+    harness = make_harness()
+    user = harness.create_user("unexpected-error@example.com")
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    _seed_connection(harness, user.id, expires_at=now - timedelta(minutes=5))
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise OperationalError("UPDATE oauth SET secret=:p", {"p": "s3cr3t-param"}, Exception("x"))
+
+    monkeypatch.setattr(strava_oauth, "_commit_cas_update", _boom)
+
+    async def _run() -> list[BaseException]:
+        leader_entered = asyncio.Event()
+
+        async def _handler(_request: httpx.Request) -> httpx.Response:
+            leader_entered.set()
+            await asyncio.sleep(0.3)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "a",
+                    "refresh_token": "r",
+                    "expires_at": int((now + timedelta(hours=6)).timestamp()),
+                },
+            )
+
+        transport = httpx.MockTransport(_handler)
+        factory = lambda: httpx.AsyncClient(  # noqa: E731
+            transport=transport, follow_redirects=False
+        )
+
+        async def _call() -> str:
+            with harness.session_factory() as db:
+                return await aensure_valid_strava_access_token(
+                    db=db,
+                    settings=harness.settings,
+                    client_factory=factory,
+                    user_id=user.id,
+                    now=now,
+                )
+
+        leader = asyncio.create_task(_call())
+        await asyncio.wait_for(leader_entered.wait(), timeout=5.0)
+        waiter = asyncio.create_task(_call())
+        results = await asyncio.gather(leader, waiter, return_exceptions=True)
+        return [r for r in results if isinstance(r, BaseException)]
+
+    errors = asyncio.run(_run())
+
+    assert len(errors) == 2
+    for err in errors:
+        assert isinstance(err, StravaTransientError)
+        assert "UPDATE" not in str(err)
+        assert "s3cr3t-param" not in str(err)
+        chain: list[BaseException] = []
+        link: BaseException | None = err.__cause__
+        while link is not None:
+            chain.append(link)
+            link = link.__cause__
+        assert any(isinstance(c, OperationalError) for c in chain)
