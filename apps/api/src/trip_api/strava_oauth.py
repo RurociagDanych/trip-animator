@@ -31,14 +31,17 @@ from trip_api.security import (
 logger = logging.getLogger(__name__)
 
 TOKEN_REFRESH_LEEWAY = timedelta(seconds=60)
-# Largest httpx timeout among the refresh clients (vault_sync uses 20 s); it applies per phase,
-# so a leader attempt can take longer, hence the DNS and DB allowances on top.
+# Largest httpx timeout among the refresh clients (vault_sync uses 20 s). A scalar httpx
+# timeout applies separately to the connect, write, read and pool phases, so one leader
+# attempt can take up to four times that, plus DNS resolution and the DB writes.
 _HTTP_TIMEOUT_CEILING_SECONDS = 20.0
+_HTTPX_TIMEOUT_PHASES = 4
 _REFRESH_ATTEMPTS = 2
 _DNS_ALLOWANCE_SECONDS = 10.0
 _DB_ALLOWANCE_SECONDS = 10.0
 _SINGLEFLIGHT_WAIT_SECONDS = (
-    _REFRESH_ATTEMPTS * (_HTTP_TIMEOUT_CEILING_SECONDS + _DNS_ALLOWANCE_SECONDS)
+    _REFRESH_ATTEMPTS
+    * (_HTTPX_TIMEOUT_PHASES * _HTTP_TIMEOUT_CEILING_SECONDS + _DNS_ALLOWANCE_SECONDS)
     + _DB_ALLOWANCE_SECONDS
 )
 # Another process may have won the refresh at Strava but not committed yet; Strava then
@@ -186,7 +189,7 @@ def _peek_snapshot(
         row = db.execute(stmt).first()
     finally:
         if began_tx and db.in_transaction():
-            db.rollback()
+            db.commit()
     if row is None:
         return None
     return _ConnectionSnapshot(
