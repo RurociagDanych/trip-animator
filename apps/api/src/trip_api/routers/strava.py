@@ -1,3 +1,5 @@
+"""Strava OAuth2 PKCE + state integration, webhook, activity listing, and stream import."""
+
 from __future__ import annotations
 
 import asyncio

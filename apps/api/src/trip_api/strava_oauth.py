@@ -1,3 +1,5 @@
+"""Strava OAuth token access with in-process singleflight refresh and CAS persistence."""
+
 from __future__ import annotations
 
 import asyncio
@@ -46,22 +48,24 @@ _ROTATION_POLL_INTERVAL_SECONDS = 0.3
 
 
 class StravaOAuthError(RuntimeError):
-    pass
+    """Base error for Strava OAuth token handling."""
 
 
 class StravaNotConnectedError(StravaOAuthError):
-    pass
+    """Raised when the user has no Strava connection (or it vanished mid-refresh)."""
 
 
 class StravaCredentialsUnsetError(StravaOAuthError):
-    pass
+    """Raised when a refresh is needed but the Strava client credentials are not configured."""
 
 
 class StravaTransientError(StravaOAuthError):
-    pass
+    """A retryable failure: upstream 408/429/5xx, transport errors, or an unexpected local error."""
 
 
 class StravaRefreshError(StravaOAuthError):
+    """A permanent refresh failure, carrying the upstream HTTP status when there is one."""
+
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
@@ -119,6 +123,7 @@ _INFLIGHT: dict[uuid.UUID, _RefreshFlight] = {}
 
 
 def oauth_aad(user_id: uuid.UUID) -> bytes:
+    """Return the AEAD associated data that binds Strava tokens to their owning user."""
     return f"oauth:{user_id}:strava".encode()
 
 
@@ -411,6 +416,11 @@ def ensure_valid_strava_access_token(
     conn: OAuthConnection | None = None,
     now: datetime | None = None,
 ) -> str:
+    """Return a valid Strava access token, refreshing it at most once per connection at a time.
+
+    No database transaction is held across the HTTP call; the rotated token is persisted with a
+    compare-and-swap so concurrent refreshers cannot overwrite each other.
+    """
     conn_id = conn.id if conn is not None else None
     if conn_id is None and user_id is None:
         raise ValueError("Either user_id or conn must be provided")
@@ -553,6 +563,7 @@ async def aensure_valid_strava_access_token(
     conn: OAuthConnection | None = None,
     now: datetime | None = None,
 ) -> str:
+    """Async variant of `ensure_valid_strava_access_token`; blocking work runs in worker threads."""
     conn_id = conn.id if conn is not None else None
     if conn_id is None and user_id is None:
         raise ValueError("Either user_id or conn must be provided")

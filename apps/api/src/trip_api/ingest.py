@@ -1,3 +1,5 @@
+"""Strava webhook IngestJob queue processor and deterministic Bronze -> Silver replay."""
+
 from __future__ import annotations
 
 import hashlib
@@ -68,7 +70,7 @@ _RATE_LIMIT_BACKOFF_SECONDS = 60
 
 
 class StravaUpstreamError(RuntimeError):
-    pass
+    """Raised when Strava upstream returns an unexpected status or redirect."""
 
 
 def _default_sync_http_client() -> httpx.Client:
@@ -206,6 +208,7 @@ def _refresh_access_token_if_needed(
 
 
 def _is_rate_limited(headers: Mapping[str, str]) -> bool:
+    """Inspect Strava X-ReadRateLimit-* or X-RateLimit-* headers for backpressure."""
     lower = {k.lower(): v for k, v in headers.items()}
     usage_raw = lower.get("x-readratelimit-usage") or lower.get("x-ratelimit-usage")
     limit_raw = lower.get("x-readratelimit-limit") or lower.get("x-ratelimit-limit")
@@ -226,6 +229,7 @@ def cluster_activity_day_index(
     project_id: uuid.UUID,
     started_at: datetime | None,
 ) -> int:
+    """Assign a multi-day `day_index` (1..365) by clustering stage start calendar dates."""
     if started_at is None:
         return 1
     target_date = ensure_utc(started_at).date()
@@ -272,6 +276,7 @@ def reap_exhausted_ingest_jobs(
     max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
     now: datetime | None = None,
 ) -> int:
+    """Transition eligible poison IngestJobs at or above `max_attempts` to `failed`."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     stmt = select(IngestJob).where(
         _eligible_ingest_condition(current_time),
@@ -299,6 +304,7 @@ def count_pending_ingest_jobs(
     max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
     now: datetime | None = None,
 ) -> int:
+    """Count eligible IngestJobs for dry-run reporting without mutating state."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     stmt = (
         select(IngestJob.id)
@@ -422,6 +428,7 @@ def process_pending_ingest_jobs(
     http_client_factory: Callable[[], httpx.Client] | None = None,
     now: datetime | None = None,
 ) -> dict[str, int]:
+    """Drain queued Strava webhook `ingest_jobs` honoring rate limits and multi-day clustering."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     client_factory = http_client_factory or _default_sync_http_client
 
@@ -775,6 +782,8 @@ def process_pending_ingest_jobs(
                 continue
 
             if existing_stage is not None:
+                # Refresh the canonical Strava record, never the project stage:
+                # that stage may have been renamed, trimmed, or split locally.
                 mirror_stage_to_vault(
                     db,
                     user_id=conn.user_id,
@@ -960,6 +969,7 @@ def replay_outdated_silver_stages(
     batch_size: int = 50,
     dry_run: bool = False,
 ) -> dict[str, int]:
+    """Deterministically replay immutable Bronze -> Silver+caches for outdated `etl_version`."""
     outdated = list(
         db.scalars(
             select(Stage)

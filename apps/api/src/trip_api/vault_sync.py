@@ -1,3 +1,5 @@
+"""Resumable Strava Activity Vault sync engine, Z14 tile indexing, and Stage mirroring."""
+
 from __future__ import annotations
 
 import logging
@@ -90,11 +92,11 @@ _INDOOR_VIRTUAL_SPORT_TYPES: frozenset[str] = frozenset(
 
 
 class VaultSyncUpstreamError(RuntimeError):
-    pass
+    """Raised when Strava returns an unexpected error or redirect during Vault sync."""
 
 
 class VaultSyncTransientError(VaultSyncUpstreamError):
-    pass
+    """A provider or transport failure eligible for bounded durable retries."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +109,8 @@ class RateLimitInfo:
 
 @dataclass(frozen=True, slots=True)
 class PreparedStageVaultGeometry:
+    """Pure CPU-computed polyline, Z14 tiles, bounds, and telemetry stats for a Stage."""
+
     summary_polyline: str | None
     tiles_z14: frozenset[tuple[int, int]]
     start_lat: float | None = None
@@ -194,6 +198,7 @@ def _parse_latlng_pair(raw: object) -> tuple[float, float] | None:
 
 
 def parse_filter_epoch(raw_value: str, *, end_of_day: bool) -> int:
+    """Parse YYYY-MM-DD, ISO-8601 timestamp, or UNIX epoch seconds into non-negative epoch."""
     cleaned = raw_value.strip()
     if not cleaned:
         raise ValueError("Empty date filter value")
@@ -215,6 +220,7 @@ def parse_filter_epoch(raw_value: str, *, end_of_day: bool) -> int:
 
 
 def parse_strava_rate_limit_headers(headers: Mapping[str, str]) -> RateLimitInfo:
+    """Parse Strava X-ReadRateLimit-* (preferred) or X-RateLimit-* headers."""
     lower = {k.lower(): v for k, v in headers.items()}
     usage_raw = lower.get("x-readratelimit-usage") or lower.get("x-ratelimit-usage")
     limit_raw = lower.get("x-readratelimit-limit") or lower.get("x-ratelimit-limit")
@@ -238,6 +244,7 @@ def compute_rate_limit_pause(
     status_code: int,
     now: datetime,
 ) -> tuple[bool, datetime | None, RateLimitInfo]:
+    """Return `(should_pause, next_retry_at, rate_limit_info)` for a Strava HTTP response."""
     now_utc = ensure_utc(now)
     rl = parse_strava_rate_limit_headers(headers)
 
@@ -286,6 +293,7 @@ def _strava_vault_request(
     path: str,
     **kwargs: Any,
 ) -> httpx.Response:
+    """Execute an SSRF-validated, redirect-disabled Strava HTTP request."""
     base = settings.strava_api_base_url.rstrip("/")
     url = f"{base}{path}"
     validate_outbound_url(
@@ -315,6 +323,7 @@ def _get_valid_access_token_unlocked(
     client_factory: Callable[[], httpx.Client],
     now: datetime,
 ) -> str:
+    """Return a valid Strava access token; a refresh holds no row locks across HTTP I/O."""
     try:
         return ensure_valid_strava_access_token(
             db=db,
@@ -334,6 +343,7 @@ def parse_strava_timestamps(
     *,
     fallback_now: datetime,
 ) -> tuple[datetime, datetime | None, date, str | None, int]:
+    """Parse Strava UTC start_date and fake-Z start_date_local into exact temporal columns."""
     started_at: datetime | None = None
     raw_utc = _opt_str(item.get("start_date"))
     if raw_utc:
@@ -398,6 +408,7 @@ def recompute_user_chronological_new_tiles(
     db: Session,
     user_id: uuid.UUID,
 ) -> int:
+    """Recompute chronological first-visit `new_tiles_z14_count` ordered by (started_at, id)."""
     db.flush()
     activities = list(
         db.scalars(
@@ -453,6 +464,7 @@ def get_or_create_vault_sync_state(
 
 
 def bump_user_vault_version(db: Session, user_id: uuid.UUID, *, provider: str = "strava") -> int:
+    """Increment the user's VaultSyncState.vault_version and return the new version."""
     state = get_or_create_vault_sync_state(db, user_id, provider=provider)
     state.vault_version = int(state.vault_version or 1) + 1
     db.flush()
@@ -466,6 +478,7 @@ def upsert_strava_gears(
     athlete_payload: Mapping[str, Any],
     now: datetime,
 ) -> dict[str, str]:
+    """Upsert bikes and shoes from Strava `/api/v3/athlete` into `vault_gears`."""
     existing_rows = list(
         db.scalars(
             select(VaultGear).where(
@@ -524,6 +537,7 @@ def upsert_strava_activity_to_vault(
     gear_names_by_id: Mapping[str, str] | None = None,
     existing_by_ext_id: Mapping[str, VaultActivity] | None = None,
 ) -> UpsertActivityResult:
+    """Upsert a single Strava Summary/Detail activity into `vault_activities` and Z14 tiles."""
     raw_id = item.get("id")
     if not isinstance(raw_id, int) or isinstance(raw_id, bool) or raw_id <= 0:
         raise ValueError("Strava activity missing valid integer id")
@@ -620,6 +634,8 @@ def upsert_strava_activity_to_vault(
         return UpsertActivityResult(existing, False, existing.has_gps, False)
 
     raw_meta: dict[str, object] = {}
+    # Preserve measurement presence separately from legacy non-null columns.
+    # Missing provider fields are unknown; an explicitly reported zero is known.
     for metric_key in ("distance", "total_elevation_gain", "moving_time", "elapsed_time"):
         metric_value = _opt_float(item.get(metric_key))
         if metric_value is not None:
@@ -744,6 +760,7 @@ def upsert_strava_activity_to_vault(
 
     tiles_computed = False
     if act.tile_precision == "full_stream":
+        # Never downgrade an activity already upgraded from full telemetry streams.
         tiles_computed = False
     elif has_gps and decoded_points:
         z14_tiles = rasterize_polyline_tiles(decoded_points, zoom=VAULT_EXPLORER_ZOOM)
@@ -797,6 +814,7 @@ def delete_strava_vault_activity(
     user_id: uuid.UUID,
     strava_activity_id: int,
 ) -> int:
+    """Delete matching Strava VaultActivity rows, cascade tiles cleanly, and recompute new tiles."""
     matching = list(
         db.scalars(
             select(VaultActivity).where(
@@ -927,6 +945,7 @@ def run_vault_sync_steps(
     now: datetime | None = None,
     propagate_ssrf: bool = False,
 ) -> VaultSyncState:
+    """Execute discovery + paginated resumable Strava sync commits with zero locks across HTTP."""
     client_factory = http_client_factory or _default_http_client
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
 
@@ -1137,6 +1156,7 @@ def run_vault_sync_steps(
                 db.commit()
                 return state
 
+        # Inline page cap reached with more pages still remaining: hand off to background worker.
         state.status = "queued"
         state.phase = "importing_activities"
         state.lease_expires_at = None
@@ -1180,6 +1200,7 @@ def start_or_resume_strava_vault_sync(
     http_client_factory: Callable[[], httpx.Client] | None = None,
     now: datetime | None = None,
 ) -> VaultSyncState:
+    """Durably enqueue a Strava sync; provider requests belong to the worker only."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     resolved_mode: VaultSyncMode = (
         "full_backfill" if mode in {"full", "full_backfill"} else "incremental"
@@ -1200,9 +1221,12 @@ def start_or_resume_strava_vault_sync(
         raise LookupError("Strava account is not connected")
 
     state = get_or_create_vault_sync_state(db, user_id, provider="strava")
+    # Active/waiting work is authoritative: repeated requests must not erase its
+    # cursor, progress, retry deadline, or lease.
     if state.status in {"queued", "running", "rate_limited"}:
         return state
 
+    # Start a fresh run only after the previous run reached a terminal state.
     state.mode = resolved_mode
     state.status = "queued"
     state.phase = "discovering_pages"
@@ -1274,6 +1298,7 @@ def count_pending_vault_syncs(
     batch_size: int = 5,
     now: datetime | None = None,
 ) -> int:
+    """Count eligible `VaultSyncState` rows ready for worker execution."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     stmt = (
         select(VaultSyncState.id)
@@ -1293,6 +1318,7 @@ def process_pending_vault_syncs(
     http_client_factory: Callable[[], httpx.Client] | None = None,
     now: datetime | None = None,
 ) -> dict[str, int]:
+    """Claim and continue eligible queued/stale/rate-limited Vault sync states."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     lease_until = current_time + timedelta(seconds=VAULT_SYNC_LEASE_SECONDS)
 
@@ -1314,6 +1340,7 @@ def process_pending_vault_syncs(
         if row.phase == "rate_limit_paused":
             row.phase = "discovering_pages" if row.current_page == 0 else "importing_activities"
         claimed_ids.append(row.id)
+    # CRITICAL INVARIANT: Release FOR UPDATE SKIP LOCKED immediately before any HTTP calls.
     if claimed_rows:
         db.commit()
 
@@ -1445,6 +1472,7 @@ def build_vault_sync_status(
     user_id: uuid.UUID,
     now: datetime | None = None,
 ) -> VaultSyncStatusOut:
+    """Assemble the full live transparent `VaultSyncStatusOut` snapshot for a user."""
     now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
 
     conn = db.scalar(
@@ -1627,6 +1655,7 @@ def _prepare_geometry_from_tuples(
 
 
 def prepare_vault_geometry_from_parsed_track(parsed: ParsedTrack) -> PreparedStageVaultGeometry:
+    """Compute summary polyline and Z14 tiles from a `ParsedTrack` (pure CPU, no DB locks)."""
     pts: list[tuple[float, float, int]] = []
     elevs: list[float] = []
     hrs: list[float] = []
@@ -1649,6 +1678,7 @@ def apply_strava_track_geometry(
     *,
     now: datetime,
 ) -> None:
+    """Replace canonical geometry from original provider streams without touching project stages."""
     if activity.source_provider != "strava":
         raise ValueError("Original Strava geometry requires a Strava catalog activity")
     for field in (
@@ -1677,6 +1707,7 @@ def apply_strava_track_geometry(
 
 
 def prepare_vault_geometry_from_dataframe(df: pl.DataFrame) -> PreparedStageVaultGeometry:
+    """Compute summary polyline and Z14 tiles from a Silver Polars DataFrame (pure CPU)."""
     active = df.filter(~df.get_column("is_trimmed")) if "is_trimmed" in df.columns else df
     if active.height == 0:
         return PreparedStageVaultGeometry(summary_polyline=None, tiles_z14=frozenset())
@@ -1734,6 +1765,7 @@ def mirror_stage_to_vault(
     recompute_new_tiles: bool = True,
     now: datetime | None = None,
 ) -> VaultActivity:
+    """Mirror or upgrade a `Stage` into `vault_activities` and link `stage.vault_activity_id`."""
     now_utc = ensure_utc(now) if now is not None else datetime.now(UTC)
 
     vault_act: VaultActivity | None = None
@@ -1769,6 +1801,7 @@ def mirror_stage_to_vault(
         )
 
     activity_existed = vault_act is not None
+    # If Strava activity JSON is supplied, upsert metadata first (preserves local_date/gear).
     if strava_activity_json is not None and stage.strava_activity_id is not None:
         upsert_res = upsert_strava_activity_to_vault(
             db,
@@ -1783,6 +1816,10 @@ def mirror_stage_to_vault(
         return vault_act
 
     geom = geometry or PreparedStageVaultGeometry(summary_polyline=None, tiles_z14=frozenset())
+    # An already existing library activity is canonical source data. A project
+    # stage may be trimmed, renamed, or split, so never mirror its metrics or
+    # geometry back over that canonical record. A supplied provider track is
+    # trusted source data and may upgrade canonical geometry independently.
     if activity_existed and vault_act is not None:
         if (trusted_provider_geometry or strava_activity_json is not None) and geom.tiles_z14:
             vault_act.has_gps = True
@@ -1997,6 +2034,7 @@ def backfill_user_stages_to_vault(
     store: ObjectStore,
     user_id: uuid.UUID,
 ) -> dict[str, int]:
+    """Idempotently mirror unlinked user `Stage` rows into `vault_activities` lock-free."""
     stages = list(
         db.scalars(
             select(Stage)

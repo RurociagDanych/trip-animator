@@ -1,3 +1,5 @@
+"""Pure-Python Strava incremental Bronze -> Silver synchronization tasks."""
+
 from __future__ import annotations
 
 import json
@@ -27,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 class StravaUpstreamError(RuntimeError):
-    pass
+    """Raised when Strava upstream returns an unexpected status or redirect."""
 
 
 def _default_sync_http_client() -> httpx.Client:
@@ -77,6 +79,7 @@ def _coerce_utc_datetime(value: datetime | str | None) -> datetime | None:
 
 
 def discover_active_strava_connections(db: Session) -> list[dict[str, str]]:
+    """Return active Strava OAuth connection IDs + user IDs only (zero secrets in XCom)."""
     stmt = (
         select(OAuthConnection.id, OAuthConnection.user_id)
         .join(User, OAuthConnection.user_id == User.id)
@@ -160,6 +163,7 @@ def sync_strava_connection(
     max_pages: int = 5,
     per_page: int = 50,
 ) -> dict[str, Any]:
+    """Incrementally sync new Strava GPS activities for one active user connection."""
     conn_uuid = uuid.UUID(str(connection_id))
     user_uuid = uuid.UUID(str(user_id))
     client_factory = http_client_factory or _default_sync_http_client
@@ -402,6 +406,7 @@ def sync_strava_connection(
 
 
 def summarize_strava_sync(results: Iterable[Mapping[str, Any]]) -> dict[str, int]:
+    """Aggregate per-connection Strava sync metrics into a single sanitized XCom summary."""
     connections_processed = 0
     fetched = 0
     skipped_duplicate = 0

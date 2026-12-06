@@ -1,3 +1,5 @@
+"""Database-backed fixed-window rate limiter."""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -34,6 +36,10 @@ def check_rate_limit(
     window_seconds: int,
     cost: int = 1,
 ) -> None:
+    """Enforce a persistent database-backed rate limit for a bucket key.
+
+    The counter is written through a separate session so the caller's transaction is untouched.
+    """
     if cost < 1:
         raise ValueError("cost must be >= 1")
     if limit <= 0 or window_seconds <= 0:
