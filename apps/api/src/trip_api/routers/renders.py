@@ -146,16 +146,24 @@ def _compute_content_hash(
         "photos": photo_payload,
     }
     if spec.marked_trail_types:
+        # The film shows the pinned build from the configured base, so a render of another build
+        # or of another store must not be reused.
+        # Specs without trails keep their hash.
         payload["marked_trails"] = (
             {"build_id": pin.build_id, "pmtiles_key": pin.pmtiles_key} if pin is not None else None
         )
         payload["marked_trails_base_url"] = trails_base_url
     if spec.show_climb_callouts and summit_pin is not None:
+        # The film names climbs from the pinned build, so a new build must not reuse an old
+        # film. Specs without climb callouts, and projects before the first build, keep their hash.
         payload["summit_names"] = {
             "build_id": summit_pin.build_id,
             "sha256": summit_pin.sha256,
         }
     if spec_uses_weather_metric(spec):
+        # A later sync can change the weather of the same spec, so a film with weather is only
+        # reused for the same pinned samples. The stage state depends on the clock and is left
+        # out. Specs without a weather metric keep their hash.
         payload["activity_weather"] = _pinned_samples(activity_weather)
     canonical = json.dumps(
         payload,
@@ -346,12 +354,16 @@ def create_render_job(
     _enforce_server_render_caps(spec, settings)
 
     photos = get_project_photos(db, project.id, only_enabled=True)
+    # Network read before the content hash and before any row lock (see AGENTS.md code
+    # invariants). The hash includes the pinned build, so the reuse lookup needs it first.
     pin = get_marked_trails_pin(settings) if spec.marked_trail_types else None
     summit_pin = current_summit_names_pin(settings) if spec.show_climb_callouts else None
     if spec_uses_weather_metric(spec):
         reject_enqueue_during_weather_sync(db, project.id)
     weather_pin = resolve_weather_pin(db, project.id, stages, spec, enforce_cap=True)
     if weather_pin is not None:
+        # A sync queued while the weather was read could leave partial hours in the pin;
+        # each query sees fresh data under READ COMMITTED, so checking again narrows the window.
         reject_enqueue_during_weather_sync(db, project.id)
     content_hash = _compute_content_hash(
         spec, stages, photos, pin, configured_base(settings), weather_pin, summit_pin

@@ -1,3 +1,5 @@
+"""Constant-argument FFmpeg and ffprobe command builders, pipe encoder, and validation."""
+
 from __future__ import annotations
 
 import json
@@ -12,11 +14,13 @@ from typing import Literal
 
 
 class EncoderError(RuntimeError):
-    pass
+    """Raised when FFmpeg encoding, thumbnail extraction, or ffprobe verification fails."""
 
 
 @dataclass(frozen=True)
 class ProbeResult:
+    """Validated metadata for a rendered MP4 video stream."""
+
     codec_name: str
     pix_fmt: str
     width: int
@@ -50,6 +54,7 @@ def build_ffmpeg_encode_args(
     height: int,
     gop_aligned: bool = False,
 ) -> list[str]:
+    """Return fixed argument list for H.264/YUV420p silent MP4 encoding from frame pattern."""
     _validate_video_params(fps=fps, width=width, height=height)
     pattern_arg = _validate_safe_path(frame_pattern_path)
     out_arg = _validate_safe_path(output_mp4_path)
@@ -91,6 +96,7 @@ def build_ffmpeg_pipe_encode_args(
     frame_format: Literal["png", "jpeg"] = "png",
     gop_aligned: bool = False,
 ) -> list[str]:
+    """Return fixed argument list for image2pipe stdin -> H.264/YUV420p silent MP4 encoding."""
     _validate_video_params(fps=fps, width=width, height=height)
     out_arg = _validate_safe_path(output_mp4_path)
     vcodec = "png" if frame_format == "png" else "mjpeg"
@@ -132,6 +138,7 @@ def build_ffmpeg_concat_args(
     concat_list_path: Path,
     output_mp4_path: Path,
 ) -> list[str]:
+    """Return fixed argument list for lossless concat demuxer MP4 assembly."""
     list_arg = _validate_safe_path(concat_list_path)
     out_arg = _validate_safe_path(output_mp4_path)
     return [
@@ -152,6 +159,7 @@ def build_ffmpeg_concat_args(
 
 
 def build_ffprobe_args(output_mp4_path: Path) -> list[str]:
+    """Return fixed argument list for ffprobe stream and container duration verification."""
     out_arg = _validate_safe_path(output_mp4_path)
     return [
         "ffprobe",
@@ -174,6 +182,7 @@ def build_ffmpeg_thumbnail_args(
     seek_seconds: float = 0.0,
     width: int = 640,
 ) -> list[str]:
+    """Return fixed argument list for extracting a single WebP/PNG thumbnail frame."""
     if not math.isfinite(seek_seconds) or seek_seconds < 0.0:
         raise ValueError(f"seek_seconds must be finite and >= 0: {seek_seconds}")
     if width <= 0 or width > 3840 or width % 2 != 0:
@@ -206,6 +215,13 @@ def build_ffmpeg_thumbnail_args(
 
 
 class StreamingVideoEncoder:
+    """Streams captured PNG/JPEG frames directly into FFmpeg stdin (`image2pipe`).
+
+    `_state_lock` guards process and closed-flag state and is never held across blocking I/O.
+    `_write_lock` serializes writers and stdin closing; a writer blocked on a full pipe holds it,
+    so any path that must wait for it terminates ffmpeg first to turn the block into a broken pipe.
+    """
+
     def __init__(
         self,
         *,
@@ -295,6 +311,10 @@ class StreamingVideoEncoder:
                 ) from exc
 
     def finish(self, *, timeout_seconds: float = 300.0) -> Path:
+        """Close stdin, wait for ffmpeg, and return the verified output path.
+
+        The timeout bounds both the wait for an in-flight frame write and the ffmpeg exit.
+        """
         with self._state_lock:
             if self._proc is None:
                 raise EncoderError("StreamingVideoEncoder was never started")
@@ -340,6 +360,7 @@ class StreamingVideoEncoder:
         return self.output_mp4_path
 
     def abort(self) -> None:
+        """Terminate ffmpeg and release the pipes, also while `finish` is waiting on the process."""
         with self._state_lock:
             self._closed = True
             proc = self._proc
@@ -389,6 +410,7 @@ class StreamingVideoEncoder:
 
 
 def probe_video(output_mp4_path: Path, *, timeout_seconds: float = 30.0) -> ProbeResult:
+    """Run ffprobe on output_mp4_path and return structured video stream metadata."""
     args = build_ffprobe_args(output_mp4_path)
     try:
         proc = subprocess.run(  # noqa: S603
@@ -457,6 +479,7 @@ def verify_mp4_output(
     duration_tolerance_s: float = 1.5,
     timeout_seconds: float = 30.0,
 ) -> ProbeResult:
+    """Verify rendered MP4 stream codec (`h264`), pixel format (`yuv420p`), size, and duration."""
     result = probe_video(output_mp4_path, timeout_seconds=timeout_seconds)
     if result.codec_name != "h264":
         raise EncoderError(f"Expected h264 video stream, got {result.codec_name!r}")
@@ -487,6 +510,7 @@ def extract_thumbnail(
     width: int = 640,
     timeout_seconds: float = 30.0,
 ) -> Path:
+    """Extract a thumbnail frame (WebP or PNG) from input_mp4_path via constant-argv ffmpeg."""
     output_thumb_path.parent.mkdir(parents=True, exist_ok=True)
     attempts = [seek_seconds] if seek_seconds == 0.0 else [seek_seconds, 0.0]
 
@@ -527,6 +551,7 @@ def concat_mp4_chunks(
     *,
     timeout_seconds: float = 300.0,
 ) -> Path:
+    """Losslessly concatenate GOP-aligned MP4 chunks using the FFmpeg concat demuxer."""
     if not chunk_paths:
         raise ValueError("concat_mp4_chunks requires at least one chunk path")
 

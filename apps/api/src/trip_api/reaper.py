@@ -1,3 +1,5 @@
+"""Retention reaper for expired sessions, OAuth states, rate limits, and render artifacts."""
+
 from __future__ import annotations
 
 import logging
@@ -41,6 +43,8 @@ class _ExpiredRenderTarget:
 
 @dataclass(frozen=True, slots=True)
 class ReapReport:
+    """Summary counts produced by a retention reap pass."""
+
     sessions_deleted: int
     oauth_states_deleted: int
     rate_limits_deleted: int
@@ -52,6 +56,7 @@ class ReapReport:
 
 
 def build_object_store(cfg: Settings) -> ObjectStore:
+    """Construct the configured ObjectStore backend."""
     return build_store_from_config(object_store_config(cfg))
 
 
@@ -78,6 +83,16 @@ def reap_expired(
     dry_run: bool = False,
     render_delete_batch_size: int = 50,
 ) -> ReapReport:
+    """Delete expired sessions, OAuth states, stale rate limits, and expired render artifacts.
+
+    Runs in phases so no database transaction stays open across object store I/O: a bounded
+    snapshot of expired terminal render jobs is read first, small expired rows are deleted and
+    committed, then each batch deletes blobs without a transaction and finally removes the
+    snapshotted chunks and the jobs in one short transaction. That last step locks the job rows
+    and re-checks the terminal status, so a job that was requeued or gained chunks after the
+    snapshot is kept. A job whose blob delete failed is kept and retried on the next pass, as is
+    any backlog beyond the per-pass cap.
+    """
     if render_retention_days < 1:
         raise ValueError("render_retention_days must be >= 1")
     if rate_limit_retention_hours < 1:
@@ -292,6 +307,7 @@ def run_reap(
     rate_limit_retention_hours: int | None = None,
     database_url: str | None = None,
 ) -> ReapReport:
+    """Execute a retention reap pass using application settings and ObjectStore."""
     cfg = settings or Settings()
     resolved_url = database_url or cfg.database_url
     days = render_retention_days if render_retention_days is not None else cfg.render_retention_days
