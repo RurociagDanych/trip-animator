@@ -923,7 +923,6 @@ def test_postgres_concurrent_strava_token_refresh_for_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
-    from threading import Lock
 
     from trip_api.routers.strava import _get_valid_access_token, _oauth_aad
     from trip_api.security import encrypt_secret
@@ -950,11 +949,15 @@ def test_postgres_concurrent_strava_token_refresh_for_update(
 
     refresh_lock = Lock()
     refresh_calls = {"n": 0}
+    http_entered = Event()
+    http_release = Event()
 
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/oauth/token":
             with refresh_lock:
                 refresh_calls["n"] += 1
+            http_entered.set()
+            assert http_release.wait(timeout=10.0)
             return httpx.Response(
                 200,
                 json={
@@ -985,7 +988,21 @@ def test_postgres_concurrent_strava_token_refresh_for_update(
             )
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        tokens = list(pool.map(_refresh, range(workers)))
+        futures = [pool.submit(_refresh, i) for i in range(workers)]
+        assert http_entered.wait(timeout=10.0)
+        with sf() as probe_db:
+            locked_id = probe_db.scalar(
+                select(OAuthConnection.id)
+                .where(
+                    OAuthConnection.user_id == user.id,
+                    OAuthConnection.provider == "strava",
+                )
+                .with_for_update(nowait=True)
+            )
+            assert locked_id is not None
+            probe_db.rollback()
+        http_release.set()
+        tokens = [f.result(timeout=15.0) for f in futures]
 
     assert tokens == ["fresh-pg-access"] * workers
     assert refresh_calls["n"] == 1

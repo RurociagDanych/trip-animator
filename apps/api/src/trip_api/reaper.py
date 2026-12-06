@@ -1,8 +1,7 @@
-"""Retention reaper for expired sessions, OAuth states, rate limits, and render artifacts."""
-
 from __future__ import annotations
 
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -33,9 +32,13 @@ _TERMINAL_RENDER_STATUSES = ("succeeded", "failed", "cancelled")
 
 
 @dataclass(frozen=True, slots=True)
-class ReapReport:
-    """Summary counts produced by a retention reap pass."""
+class _ExpiredRenderTarget:
+    job_id: uuid.UUID
+    keys: tuple[str, ...]
 
+
+@dataclass(frozen=True, slots=True)
+class ReapReport:
     sessions_deleted: int
     oauth_states_deleted: int
     rate_limits_deleted: int
@@ -47,7 +50,6 @@ class ReapReport:
 
 
 def build_object_store(cfg: Settings) -> ObjectStore:
-    """Construct the configured ObjectStore backend."""
     return build_store_from_config(object_store_config(cfg))
 
 
@@ -72,8 +74,8 @@ def reap_expired(
     render_retention_days: int = 7,
     rate_limit_retention_hours: int = 24,
     dry_run: bool = False,
+    render_delete_batch_size: int = 50,
 ) -> ReapReport:
-    """Delete expired sessions, OAuth states, stale rate limits, and expired render artifacts."""
     if render_retention_days < 1:
         raise ValueError("render_retention_days must be >= 1")
     if rate_limit_retention_hours < 1:
@@ -102,7 +104,7 @@ def reap_expired(
 
     expired_jobs = list(db.scalars(select(RenderJob).where(expired_render_cond)).all())
     expired_job_ids = [job.id for job in expired_jobs]
-    chunks_by_job: dict[Any, list[RenderJobChunk]] = {}
+    chunks_by_job: dict[uuid.UUID, list[RenderJobChunk]] = {}
     if expired_job_ids:
         expired_chunks = list(
             db.scalars(
@@ -159,6 +161,27 @@ def reap_expired(
             password_reset_tokens_deleted=password_reset_count,
         )
 
+    expired_targets = [
+        _ExpiredRenderTarget(
+            job_id=job.id,
+            keys=tuple(
+                key
+                for key in (
+                    job.output_object_key,
+                    job.thumbnail_key,
+                    f"outputs/manifests/{job.id}.json" if job.is_chunked else None,
+                    *(
+                        ch.chunk_object_key
+                        for ch in chunks_by_job.get(job.id, [])
+                        if ch.chunk_object_key
+                    ),
+                )
+                if key
+            ),
+        )
+        for job in expired_jobs
+    ]
+
     oauth_res = cast(CursorResult[Any], db.execute(delete(OAuthState).where(expired_oauth_cond)))
     verification_res = cast(
         CursorResult[Any],
@@ -175,49 +198,58 @@ def reap_expired(
         CursorResult[Any], db.execute(delete(RateLimitRecord).where(stale_rate_limit_cond))
     )
 
-    blobs_deleted = 0
-    reaped_job_ids = []
-    for job in expired_jobs:
-        blob_ok = True
-        chunk_keys = [
-            ch.chunk_object_key for ch in chunks_by_job.get(job.id, []) if ch.chunk_object_key
-        ]
-        for key in (
-            job.output_object_key,
-            job.thumbnail_key,
-            f"outputs/manifests/{job.id}.json" if job.is_chunked else None,
-            *chunk_keys,
-        ):
-            if not key:
-                continue
-            ok, deleted = _delete_blob_safe(store, key)
-            if not ok:
-                blob_ok = False
-            elif deleted:
-                blobs_deleted += 1
-        if blob_ok:
-            reaped_job_ids.append(job.id)
-
-    jobs_deleted = 0
-    if reaped_job_ids:
-        db.execute(delete(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(reaped_job_ids)))
-        job_res = cast(
-            CursorResult[Any],
-            db.execute(delete(RenderJob).where(RenderJob.id.in_(reaped_job_ids))),
-        )
-        jobs_deleted = max(0, int(job_res.rowcount or 0))
+    sessions_deleted = max(0, int(session_res.rowcount or 0))
+    oauth_states_deleted = max(0, int(oauth_res.rowcount or 0))
+    rate_limits_deleted = max(0, int(rate_res.rowcount or 0))
+    verification_tokens_deleted = max(0, int(verification_res.rowcount or 0))
+    password_reset_tokens_deleted = max(0, int(password_reset_res.rowcount or 0))
 
     db.commit()
 
+    batch_size = max(1, render_delete_batch_size)
+    blobs_deleted = 0
+    jobs_deleted = 0
+
+    for start in range(0, len(expired_targets), batch_size):
+        batch = expired_targets[start : start + batch_size]
+        reaped_job_ids: list[uuid.UUID] = []
+
+        for target in batch:
+            blob_ok = True
+            for key in target.keys:
+                ok, deleted = _delete_blob_safe(store, key)
+                if not ok:
+                    blob_ok = False
+                elif deleted:
+                    blobs_deleted += 1
+            if blob_ok:
+                reaped_job_ids.append(target.job_id)
+
+        if reaped_job_ids:
+            db.execute(
+                delete(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(reaped_job_ids))
+            )
+            job_res = cast(
+                CursorResult[Any],
+                db.execute(
+                    delete(RenderJob).where(
+                        RenderJob.id.in_(reaped_job_ids)
+                        & RenderJob.status.in_(_TERMINAL_RENDER_STATUSES)
+                    )
+                ),
+            )
+            jobs_deleted += max(0, int(job_res.rowcount or 0))
+            db.commit()
+
     return ReapReport(
-        sessions_deleted=max(0, int(session_res.rowcount or 0)),
-        oauth_states_deleted=max(0, int(oauth_res.rowcount or 0)),
-        rate_limits_deleted=max(0, int(rate_res.rowcount or 0)),
+        sessions_deleted=sessions_deleted,
+        oauth_states_deleted=oauth_states_deleted,
+        rate_limits_deleted=rate_limits_deleted,
         render_jobs_deleted=jobs_deleted,
         blobs_deleted=blobs_deleted,
         dry_run=False,
-        verification_tokens_deleted=max(0, int(verification_res.rowcount or 0)),
-        password_reset_tokens_deleted=max(0, int(password_reset_res.rowcount or 0)),
+        verification_tokens_deleted=verification_tokens_deleted,
+        password_reset_tokens_deleted=password_reset_tokens_deleted,
     )
 
 
@@ -229,7 +261,6 @@ def run_reap(
     rate_limit_retention_hours: int | None = None,
     database_url: str | None = None,
 ) -> ReapReport:
-    """Execute a retention reap pass using application settings and ObjectStore."""
     cfg = settings or Settings()
     resolved_url = database_url or cfg.database_url
     days = render_retention_days if render_retention_days is not None else cfg.render_retention_days

@@ -686,6 +686,15 @@ async def probe_manifest_frame_count(
             await launched.close()
 
 
+def _write_frame_repeats(
+    encoder: StreamingVideoEncoder,
+    frame_bytes: bytes,
+    count: int,
+) -> None:
+    for _ in range(count):
+        encoder.write_frame(frame_bytes)
+
+
 async def render_manifest_with_page(
     page: Page,
     manifest: RenderManifest,
@@ -754,14 +763,13 @@ async def render_manifest_with_page(
         chunk_frame_count = eff_end - eff_start
 
         capture_started = time.monotonic()
-        encoder.start()
         frames_written = 0
         try:
+            await asyncio.to_thread(encoder.start)
             preroll_start = max(0, eff_start - max(0, preroll_frames))
             for pre_idx in range(preroll_start, eff_start):
                 if pre_idx == preroll_start or pre_idx % settings.lease_renew_interval_frames == 0:
                     if is_cancelled is not None and await asyncio.to_thread(is_cancelled):
-                        encoder.abort()
                         raise RenderCancelledError(
                             f"Render job {manifest.job_id} cancelled during preroll at {pre_idx}"
                         )
@@ -773,6 +781,7 @@ async def render_manifest_with_page(
             last_cancel_check_at = -settings.lease_renew_interval_frames
             last_progress_at = 0
             last_logged_at = 0
+            write_chunk_size = max(1, settings.lease_renew_interval_frames)
             for span in spans:
                 if (
                     frames_written == 0
@@ -781,7 +790,6 @@ async def render_manifest_with_page(
                 ):
                     last_cancel_check_at = frames_written
                     if is_cancelled is not None and await asyncio.to_thread(is_cancelled):
-                        encoder.abort()
                         raise RenderCancelledError(
                             f"Render job {manifest.job_id} cancelled at frame "
                             f"{span.frame_idx}/{total_frames}"
@@ -806,9 +814,19 @@ async def render_manifest_with_page(
                         animations="disabled",
                     )
 
-                for _ in range(span.repeat_count):
-                    encoder.write_frame(frame_bytes)
-                    frames_written += 1
+                remaining_repeats = span.repeat_count
+                while remaining_repeats > 0:
+                    batch_size = min(remaining_repeats, write_chunk_size)
+                    await asyncio.to_thread(_write_frame_repeats, encoder, frame_bytes, batch_size)
+                    frames_written += batch_size
+                    remaining_repeats -= batch_size
+                    if remaining_repeats > 0 and is_cancelled is not None:
+                        last_cancel_check_at = frames_written
+                        if await asyncio.to_thread(is_cancelled):
+                            raise RenderCancelledError(
+                                f"Render job {manifest.job_id} cancelled at frame "
+                                f"{span.frame_idx}/{total_frames}"
+                            )
 
                 if frames_written - last_logged_at >= PROGRESS_LOG_EVERY_FRAMES:
                     last_logged_at = frames_written
@@ -833,7 +851,6 @@ async def render_manifest_with_page(
                         on_progress, frames_written, chunk_frame_count
                     )
                     if not still_running:
-                        encoder.abort()
                         raise RenderCancelledError(
                             f"Render job {manifest.job_id} cancelled during frame {frames_written}"
                         )
@@ -860,10 +877,13 @@ async def render_manifest_with_page(
                 },
             )
         except RenderCancelledError:
-            encoder.abort()
+            await asyncio.to_thread(encoder.abort)
+            raise
+        except asyncio.CancelledError:
+            await asyncio.shield(asyncio.to_thread(encoder.abort))
             raise
         except Exception as exc:
-            encoder.abort()
+            await asyncio.to_thread(encoder.abort)
             err_suffix = f" (pageerror: {page_errors[0]})" if page_errors else ""
             raise RenderError(f"Frame capture failed: {exc}{err_suffix}") from exc
 

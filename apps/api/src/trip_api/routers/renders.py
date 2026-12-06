@@ -29,6 +29,7 @@ from trip_api.activity_weather import (
     resolve_weather_pin,
     spec_json_with_weather_pin,
 )
+from trip_api.config import Settings
 from trip_api.costs import (
     CostRateCard,
     RemoteExecutionUsage,
@@ -145,24 +146,16 @@ def _compute_content_hash(
         "photos": photo_payload,
     }
     if spec.marked_trail_types:
-        # The film shows the pinned build from the configured base, so a render of another build
-        # or of another store must not be reused.
-        # Specs without trails keep their hash.
         payload["marked_trails"] = (
             {"build_id": pin.build_id, "pmtiles_key": pin.pmtiles_key} if pin is not None else None
         )
         payload["marked_trails_base_url"] = trails_base_url
     if spec.show_climb_callouts and summit_pin is not None:
-        # The film names climbs from the pinned build, so a new build must not reuse an old
-        # film. Specs without climb callouts, and projects before the first build, keep their hash.
         payload["summit_names"] = {
             "build_id": summit_pin.build_id,
             "sha256": summit_pin.sha256,
         }
     if spec_uses_weather_metric(spec):
-        # A later sync can change the weather of the same spec, so a film with weather is only
-        # reused for the same pinned samples. The stage state depends on the clock and is left
-        # out. Specs without a weather metric keep their hash.
         payload["activity_weather"] = _pinned_samples(activity_weather)
     canonical = json.dumps(
         payload,
@@ -353,16 +346,12 @@ def create_render_job(
     _enforce_server_render_caps(spec, settings)
 
     photos = get_project_photos(db, project.id, only_enabled=True)
-    # Network read before the content hash and before any row lock (see AGENTS.md code
-    # invariants). The hash includes the pinned build, so the reuse lookup needs it first.
     pin = get_marked_trails_pin(settings) if spec.marked_trail_types else None
     summit_pin = current_summit_names_pin(settings) if spec.show_climb_callouts else None
     if spec_uses_weather_metric(spec):
         reject_enqueue_during_weather_sync(db, project.id)
     weather_pin = resolve_weather_pin(db, project.id, stages, spec, enforce_cap=True)
     if weather_pin is not None:
-        # A sync queued while the weather was read could leave partial hours in the pin;
-        # each query sees fresh data under READ COMMITTED, so checking again narrows the window.
         reject_enqueue_during_weather_sync(db, project.id)
     content_hash = _compute_content_hash(
         spec, stages, photos, pin, configured_base(settings), weather_pin, summit_pin
@@ -600,13 +589,12 @@ def _fetch_job_snapshot(
         )
 
 
-@router.get("/api/v1/renders/{job_id}/events")
-async def stream_render_events(
-    job_id: uuid.UUID,
+def _prepare_render_event_stream(
+    session_factory: sessionmaker[Session],
     request: Request,
-    settings: AppSettings,
-) -> StreamingResponse:
-    session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
+    settings: Settings,
+    job_id: uuid.UUID,
+) -> tuple[uuid.UUID, float]:
     with session_factory() as db:
         auth = authenticate_request(request, db, settings)
         initial_job = _get_owned_job(db, job_id, auth.user.id)
@@ -623,6 +611,19 @@ async def stream_render_events(
             or 0
         )
         deadline_s = _sse_deadline_seconds(initial_job.spec_json, photo_count)
+    return user_id, deadline_s
+
+
+@router.get("/api/v1/renders/{job_id}/events")
+async def stream_render_events(
+    job_id: uuid.UUID,
+    request: Request,
+    settings: AppSettings,
+) -> StreamingResponse:
+    session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
+    user_id, deadline_s = await asyncio.to_thread(
+        _prepare_render_event_stream, session_factory, request, settings, job_id
+    )
 
     has_test_poll_cap = hasattr(request.app.state, "sse_max_polls")
     use_pg_listen = settings.database_url.startswith("postgresql") and not has_test_poll_cap

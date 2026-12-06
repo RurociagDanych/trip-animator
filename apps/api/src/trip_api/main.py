@@ -247,7 +247,7 @@ def create_app(
         return {"status": "ok", "service": "trip-api", "env": cfg.app_env}
 
     @application.get("/ready")
-    async def ready() -> JSONResponse:
+    def ready() -> JSONResponse:
         try:
             with db_engine.connect() as conn:
                 conn.execute(text("SELECT 1"))
@@ -267,7 +267,7 @@ def create_app(
         )
 
     @application.get("/metrics")
-    async def metrics(request: Request) -> PlainTextResponse:
+    def metrics(request: Request) -> PlainTextResponse:
         auth_header = request.headers.get("Authorization", "")
         provided_token: str | None = None
         if auth_header.lower().startswith("bearer "):

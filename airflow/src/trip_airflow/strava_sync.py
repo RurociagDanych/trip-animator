@@ -1,5 +1,3 @@
-"""Pure-Python Strava incremental Bronze -> Silver synchronization tasks."""
-
 from __future__ import annotations
 
 import json
@@ -15,12 +13,13 @@ from sqlalchemy.orm import Session
 from trip_api.config import Settings
 from trip_api.db import OAuthConnection, Project, Stage, User
 from trip_api.deps import ensure_utc
-from trip_api.security import (
-    decrypt_secret,
-    encrypt_secret,
-    validate_outbound_url,
-)
+from trip_api.security import validate_outbound_url
 from trip_api.services import ingest_parsed_track, write_audit_event
+from trip_api.strava_oauth import (
+    StravaCredentialsUnsetError,
+    StravaOAuthError,
+    ensure_valid_strava_access_token,
+)
 from trip_object_store import ObjectStore
 from trip_telemetry import infer_activity_type_from_strava, parse_strava_streams
 
@@ -28,11 +27,7 @@ logger = logging.getLogger(__name__)
 
 
 class StravaUpstreamError(RuntimeError):
-    """Raised when Strava upstream returns an unexpected status or redirect."""
-
-
-def _oauth_aad(user_id: uuid.UUID) -> bytes:
-    return f"oauth:{user_id}:strava".encode()
+    pass
 
 
 def _default_sync_http_client() -> httpx.Client:
@@ -82,7 +77,6 @@ def _coerce_utc_datetime(value: datetime | str | None) -> datetime | None:
 
 
 def discover_active_strava_connections(db: Session) -> list[dict[str, str]]:
-    """Return active Strava OAuth connection IDs + user IDs only (zero secrets in XCom)."""
     stmt = (
         select(OAuthConnection.id, OAuthConnection.user_id)
         .join(User, OAuthConnection.user_id == User.id)
@@ -134,55 +128,23 @@ def _refresh_access_token_if_needed(
     client_factory: Callable[[], httpx.Client],
     current_time: datetime,
 ) -> str | None:
-    key = settings.decoded_encryption_key
-    aad = _oauth_aad(user_id)
-    access_token: str = decrypt_secret(conn.access_token_enc, key, aad=aad)
-    refresh_token: str = decrypt_secret(conn.refresh_token_enc, key, aad=aad)
-
-    if ensure_utc(conn.expires_at) > current_time + timedelta(seconds=60):
-        return access_token
-
-    if not settings.strava_client_id or not settings.strava_client_secret:
+    try:
+        return ensure_valid_strava_access_token(
+            db=db,
+            conn=conn,
+            user_id=user_id,
+            settings=settings,
+            client_factory=client_factory,
+            now=current_time,
+        )
+    except StravaCredentialsUnsetError:
         logger.warning(
             "Skipping Strava token refresh for connection %s: client credentials unset",
             conn.id,
         )
         return None
-
-    resp = _strava_sync_request(
-        client_factory,
-        settings,
-        "POST",
-        "/oauth/token",
-        data={
-            "client_id": settings.strava_client_id,
-            "client_secret": settings.strava_client_secret,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        },
-    )
-    if resp.status_code != 200:
-        raise StravaUpstreamError(
-            f"Failed to refresh Strava access token (status={resp.status_code})"
-        )
-
-    payload = resp.json()
-    if (
-        not isinstance(payload, dict)
-        or "access_token" not in payload
-        or "expires_at" not in payload
-    ):
-        raise StravaUpstreamError("Malformed Strava token refresh response")
-
-    new_access = str(payload["access_token"])
-    new_refresh = str(payload.get("refresh_token") or refresh_token)
-    expires_epoch = int(payload["expires_at"])
-
-    conn.access_token_enc = encrypt_secret(new_access, key, aad=aad)
-    conn.refresh_token_enc = encrypt_secret(new_refresh, key, aad=aad)
-    conn.expires_at = datetime.fromtimestamp(expires_epoch, tz=UTC)
-    db.commit()
-    return new_access
+    except StravaOAuthError as exc:
+        raise StravaUpstreamError(str(exc)) from exc
 
 
 def sync_strava_connection(
@@ -198,7 +160,6 @@ def sync_strava_connection(
     max_pages: int = 5,
     per_page: int = 50,
 ) -> dict[str, Any]:
-    """Incrementally sync new Strava GPS activities for one active user connection."""
     conn_uuid = uuid.UUID(str(connection_id))
     user_uuid = uuid.UUID(str(user_id))
     client_factory = http_client_factory or _default_sync_http_client
@@ -441,7 +402,6 @@ def sync_strava_connection(
 
 
 def summarize_strava_sync(results: Iterable[Mapping[str, Any]]) -> dict[str, int]:
-    """Aggregate per-connection Strava sync metrics into a single sanitized XCom summary."""
     connections_processed = 0
     fetched = 0
     skipped_duplicate = 0

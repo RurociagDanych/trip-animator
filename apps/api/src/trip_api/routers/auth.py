@@ -6,6 +6,7 @@ import hmac
 import logging
 import uuid
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any, cast
 
@@ -14,7 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, Body, HTTPException, Request, Re
 from sqlalchemy import case, delete, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from trip_api.config import Settings
 from trip_api.db import (
@@ -44,6 +45,7 @@ from trip_api.deps import (
     CurrentAuth,
     DbSession,
     StoreDep,
+    authenticate_request,
     ensure_utc,
     get_client_ip,
 )
@@ -57,6 +59,7 @@ from trip_api.google_oidc import (
     GOOGLE_OIDC_COOKIE_NAME,
     GOOGLE_OIDC_COOKIE_PATH,
     GOOGLE_OIDC_STATE_TTL_SECONDS,
+    GoogleIdentityClaims,
     GoogleOidcState,
     build_google_authorize_url,
     decode_oidc_state_cookie,
@@ -94,6 +97,7 @@ from trip_api.security import (
     hash_password,
     hash_session_token,
     validate_outbound_url,
+    verify_csrf_token,
     verify_password,
 )
 from trip_api.services import (
@@ -129,13 +133,12 @@ def _send_email_safe(
         logger.error("Failed to send %s email: %s", kind, type(exc).__name__)
 
 
-def _issue_session(
+def _create_session_record(
     *,
     db: Session,
-    response: Response,
     settings: Settings,
     user: User,
-) -> SessionInfoOut:
+) -> tuple[SessionInfoOut, str]:
     raw_token = generate_opaque_token(32)
     csrf_token = generate_opaque_token(32)
     expires_at = datetime.now(UTC) + timedelta(hours=settings.session_ttl_hours)
@@ -149,6 +152,21 @@ def _issue_session(
     db.add(session_row)
     db.commit()
 
+    session_info = SessionInfoOut(
+        user=user_to_out(db, user),
+        csrf_token=csrf_token,
+        dev_auth_enabled=settings.dev_auth_enabled and settings.app_env != "production",
+    )
+    return session_info, raw_token
+
+
+def _apply_session_cookie(
+    *,
+    response: Response,
+    settings: Settings,
+    raw_token: str,
+    csrf_token: str,
+) -> None:
     response.set_cookie(
         key=settings.session_cookie_name,
         value=raw_token,
@@ -159,11 +177,23 @@ def _issue_session(
         max_age=settings.session_ttl_hours * 3600,
     )
     response.headers["X-CSRF-Token"] = csrf_token
-    return SessionInfoOut(
-        user=user_to_out(db, user),
-        csrf_token=csrf_token,
-        dev_auth_enabled=settings.dev_auth_enabled and settings.app_env != "production",
+
+
+def _issue_session(
+    *,
+    db: Session,
+    response: Response,
+    settings: Settings,
+    user: User,
+) -> SessionInfoOut:
+    session_info, raw_token = _create_session_record(db=db, settings=settings, user=user)
+    _apply_session_cookie(
+        response=response,
+        settings=settings,
+        raw_token=raw_token,
+        csrf_token=session_info.csrf_token,
     )
+    return session_info
 
 
 def _hash_token(raw_token: str) -> str:
@@ -256,29 +286,117 @@ def login(
     return _issue_session(db=db, response=response, settings=settings, user=user)
 
 
+def _check_register_rate_limits(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    client_ip: str,
+    email_hash: str,
+) -> None:
+    with session_factory() as db:
+        check_rate_limit(
+            db,
+            bucket_key=f"register:ip:{client_ip}",
+            limit=settings.rate_limit_register_max,
+            window_seconds=settings.rate_limit_register_window_s,
+        )
+        check_rate_limit(
+            db,
+            bucket_key=f"register:acct:{email_hash}",
+            limit=settings.rate_limit_register_account_max,
+            window_seconds=settings.rate_limit_register_window_s,
+        )
+
+
+def _user_exists_by_email(
+    session_factory: sessionmaker[Session],
+    email: str,
+) -> bool:
+    with session_factory() as db:
+        return db.scalar(select(User.id).where(User.email == email)) is not None
+
+
+def _handle_existing_registration(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    email: str,
+) -> tuple[str, str, str] | None:
+    with session_factory() as db:
+        existing = db.scalar(select(User).where(User.email == email))
+        if existing is None:
+            return None
+        if existing.is_active and existing.email_verified_at is None:
+            raw_token = _issue_verification_token(db, settings, existing)
+            db.add(
+                AuditEvent(
+                    user_id=existing.id,
+                    event_type="auth.register_unverified_resend",
+                    metadata_json={},
+                )
+            )
+            db.commit()
+            return existing.email, existing.display_name, raw_token
+        db.add(
+            AuditEvent(
+                user_id=existing.id,
+                event_type="auth.register_existing_ignored",
+                metadata_json={},
+            )
+        )
+        db.commit()
+        return None
+
+
+def _create_registered_user(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    email: str,
+    display_name: str,
+    pw_hash: str,
+) -> tuple[str, str, str] | None:
+    with session_factory() as db:
+        user = User(
+            email=email,
+            display_name=display_name,
+            password_hash=pw_hash,
+            is_active=True,
+            email_verified_at=None,
+        )
+        db.add(user)
+        try:
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            return None
+        raw_token = _issue_verification_token(db, settings, user)
+        db.add(
+            AuditEvent(
+                user_id=user.id,
+                event_type="auth.register",
+                metadata_json={"verification_required": True},
+            )
+        )
+        db.commit()
+        return user.email, user.display_name, raw_token
+
+
 @router.post("/register", response_model=RegisterResponse, status_code=202)
 async def register(
     body: RegisterRequest,
     request: Request,
     background_tasks: BackgroundTasks,
-    db: DbSession,
     settings: AppSettings,
 ) -> RegisterResponse:
+    session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
     client_ip = get_client_ip(request)
     email = body.email.strip().lower()
     email_hash = hashlib.sha256(email.encode("utf-8")).hexdigest()[:32]
 
-    check_rate_limit(
-        db,
-        bucket_key=f"register:ip:{client_ip}",
-        limit=settings.rate_limit_register_max,
-        window_seconds=settings.rate_limit_register_window_s,
-    )
-    check_rate_limit(
-        db,
-        bucket_key=f"register:acct:{email_hash}",
-        limit=settings.rate_limit_register_account_max,
-        window_seconds=settings.rate_limit_register_window_s,
+    await asyncio.to_thread(
+        _check_register_rate_limits,
+        session_factory,
+        settings,
+        client_ip,
+        email_hash,
     )
 
     if not settings.registration_enabled:
@@ -294,38 +412,27 @@ async def register(
     if "@" not in email or email.startswith("@") or email.endswith("@"):
         raise HTTPException(status_code=422, detail="Invalid email address")
 
-    existing = db.scalar(select(User).where(User.email == email))
-    if existing is not None:
+    user_exists = await asyncio.to_thread(_user_exists_by_email, session_factory, email)
+    if user_exists:
         await asyncio.to_thread(verify_password, _DUMMY_ARGON2_HASH, body.password)
-        if existing.is_active and existing.email_verified_at is None:
-            raw_token = _issue_verification_token(db, settings, existing)
-            db.add(
-                AuditEvent(
-                    user_id=existing.id,
-                    event_type="auth.register_unverified_resend",
-                    metadata_json={},
-                )
-            )
-            db.commit()
+        resend_info = await asyncio.to_thread(
+            _handle_existing_registration,
+            session_factory,
+            settings,
+            email,
+        )
+        if resend_info is not None:
+            recipient_email, display_name, raw_token = resend_info
             verify_url = build_verification_url(settings.public_base_url, raw_token)
             background_tasks.add_task(
                 _send_email_safe,
                 "verification",
                 send_verification_email,
                 settings,
-                existing.email,
-                existing.display_name,
+                recipient_email,
+                display_name,
                 verify_url,
             )
-        else:
-            db.add(
-                AuditEvent(
-                    user_id=existing.id,
-                    event_type="auth.register_existing_ignored",
-                    metadata_json={},
-                )
-            )
-            db.commit()
 
         return RegisterResponse(
             status="verification_required",
@@ -334,48 +441,36 @@ async def register(
         )
 
     pw_hash = await asyncio.to_thread(hash_password, body.password)
-    user = User(
-        email=email,
-        display_name=body.display_name.strip()[:120],
-        password_hash=pw_hash,
-        is_active=True,
-        email_verified_at=None,
+    created_info = await asyncio.to_thread(
+        _create_registered_user,
+        session_factory,
+        settings,
+        email,
+        body.display_name.strip()[:120],
+        pw_hash,
     )
-    db.add(user)
-    try:
-        db.flush()
-    except IntegrityError:
-        db.rollback()
+    if created_info is None:
         return RegisterResponse(
             status="verification_required",
             email=email,
             message=_REGISTER_GENERIC_MESSAGE,
         )
 
-    raw_token = _issue_verification_token(db, settings, user)
-    db.add(
-        AuditEvent(
-            user_id=user.id,
-            event_type="auth.register",
-            metadata_json={"verification_required": True},
-        )
-    )
-    db.commit()
-
+    created_email, created_display_name, raw_token = created_info
     verify_url = build_verification_url(settings.public_base_url, raw_token)
     background_tasks.add_task(
         _send_email_safe,
         "verification",
         send_verification_email,
         settings,
-        user.email,
-        user.display_name,
+        created_email,
+        created_display_name,
         verify_url,
     )
 
     return RegisterResponse(
         status="verification_required",
-        email=user.email,
+        email=created_email,
         message=_REGISTER_GENERIC_MESSAGE,
     )
 
@@ -523,29 +618,60 @@ def logout(
     return {"ok": True}
 
 
+def _check_forgot_password_rate_limits(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    client_ip: str,
+    email_hash: str,
+) -> None:
+    with session_factory() as db:
+        check_rate_limit(
+            db,
+            bucket_key=f"forgot_password:ip:{client_ip}",
+            limit=settings.rate_limit_forgot_password_max,
+            window_seconds=settings.rate_limit_forgot_password_window_s,
+        )
+        check_rate_limit(
+            db,
+            bucket_key=f"forgot_password:acct:{email_hash}",
+            limit=settings.rate_limit_forgot_password_account_max,
+            window_seconds=settings.rate_limit_forgot_password_window_s,
+        )
+
+
+def _create_password_reset_for_email(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    email: str,
+) -> tuple[str, str, str] | None:
+    with session_factory() as db:
+        user = db.scalar(select(User).where(User.email == email))
+        if user is None or not user.is_active:
+            return None
+        raw_token = _issue_password_reset_token(db, settings, user)
+        db.add(AuditEvent(user_id=user.id, event_type="auth.forgot_password", metadata_json={}))
+        db.commit()
+        return user.email, user.display_name, raw_token
+
+
 @router.post("/forgot-password", response_model=ForgotPasswordResponse, status_code=202)
 async def forgot_password(
     body: ForgotPasswordRequest,
     request: Request,
     background_tasks: BackgroundTasks,
-    db: DbSession,
     settings: AppSettings,
 ) -> ForgotPasswordResponse:
+    session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
     client_ip = get_client_ip(request)
     email = body.email.strip().lower()
     email_hash = hashlib.sha256(email.encode("utf-8")).hexdigest()[:32]
 
-    check_rate_limit(
-        db,
-        bucket_key=f"forgot_password:ip:{client_ip}",
-        limit=settings.rate_limit_forgot_password_max,
-        window_seconds=settings.rate_limit_forgot_password_window_s,
-    )
-    check_rate_limit(
-        db,
-        bucket_key=f"forgot_password:acct:{email_hash}",
-        limit=settings.rate_limit_forgot_password_account_max,
-        window_seconds=settings.rate_limit_forgot_password_window_s,
+    await asyncio.to_thread(
+        _check_forgot_password_rate_limits,
+        session_factory,
+        settings,
+        client_ip,
+        email_hash,
     )
 
     await verify_turnstile_token(
@@ -558,19 +684,22 @@ async def forgot_password(
     generic_msg = (
         "If an active account exists for that email address, a password reset link has been sent."
     )
-    user = db.scalar(select(User).where(User.email == email))
-    if user is not None and user.is_active:
-        raw_token = _issue_password_reset_token(db, settings, user)
-        db.add(AuditEvent(user_id=user.id, event_type="auth.forgot_password", metadata_json={}))
-        db.commit()
+    reset_info = await asyncio.to_thread(
+        _create_password_reset_for_email,
+        session_factory,
+        settings,
+        email,
+    )
+    if reset_info is not None:
+        recipient_email, display_name, raw_token = reset_info
         reset_url = build_password_reset_url(settings.public_base_url, raw_token)
         background_tasks.add_task(
             _send_email_safe,
             "password reset",
             send_password_reset_email,
             settings,
-            user.email,
-            user.display_name,
+            recipient_email,
+            display_name,
             reset_url,
         )
 
@@ -787,20 +916,144 @@ def google_auth_start(
     )
 
 
+def _check_google_auth_rate_limit(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    client_ip: str,
+) -> None:
+    with session_factory() as db:
+        check_rate_limit(
+            db,
+            bucket_key=f"google_auth:ip:{client_ip}",
+            limit=settings.rate_limit_google_auth_max,
+            window_seconds=settings.rate_limit_google_auth_window_s,
+        )
+
+
+def _complete_google_auth_callback(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    claims: GoogleIdentityClaims,
+    clear_headers: dict[str, str],
+) -> tuple[SessionInfoOut, str]:
+    with session_factory() as db:
+        identity = db.scalar(
+            select(UserIdentity).where(
+                UserIdentity.provider == "google",
+                UserIdentity.provider_subject == claims.subject,
+            )
+        )
+        if identity is not None:
+            user = db.get(User, identity.user_id)
+            if user is None or not user.is_active:
+                raise HTTPException(
+                    status_code=401, detail="Account inactive", headers=clear_headers
+                )
+            if identity.email != claims.email:
+                identity.email = claims.email
+            db.add(AuditEvent(user_id=user.id, event_type="auth.google_login", metadata_json={}))
+            return _create_session_record(db=db, settings=settings, user=user)
+
+        existing_user = db.scalar(select(User).where(User.email == claims.email))
+        if existing_user is None:
+            if not settings.registration_enabled:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Account registration is disabled",
+                    headers=clear_headers,
+                )
+            now = datetime.now(UTC)
+            new_user = User(
+                email=claims.email,
+                display_name=claims.display_name,
+                password_hash=None,
+                is_active=True,
+                email_verified_at=now,
+            )
+            db.add(new_user)
+            try:
+                db.flush()
+                db.add(
+                    UserIdentity(
+                        user_id=new_user.id,
+                        provider="google",
+                        provider_subject=claims.subject,
+                        email=claims.email,
+                    )
+                )
+                db.add(
+                    AuditEvent(
+                        user_id=new_user.id, event_type="auth.google_register", metadata_json={}
+                    )
+                )
+                return _create_session_record(db=db, settings=settings, user=new_user)
+            except IntegrityError as exc:
+                db.rollback()
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Account creation conflicted with an existing sign-in. Please try again."
+                    ),
+                    headers=clear_headers,
+                ) from exc
+
+        if not existing_user.is_active:
+            raise HTTPException(status_code=401, detail="Account inactive", headers=clear_headers)
+
+        if existing_user.email_verified_at is None:
+            db.add(
+                AuditEvent(
+                    user_id=existing_user.id,
+                    event_type="auth.google_link_blocked_unverified",
+                    metadata_json={},
+                )
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "An unverified account with this email already exists. "
+                    "Please verify your email or reset your password before signing in with Google."
+                ),
+                headers=clear_headers,
+            )
+
+        db.add(
+            UserIdentity(
+                user_id=existing_user.id,
+                provider="google",
+                provider_subject=claims.subject,
+                email=claims.email,
+            )
+        )
+        db.add(
+            AuditEvent(user_id=existing_user.id, event_type="auth.google_linked", metadata_json={})
+        )
+        try:
+            return _create_session_record(db=db, settings=settings, user=existing_user)
+        except IntegrityError as exc:
+            db.rollback()
+            raise HTTPException(
+                status_code=409,
+                detail="Google account linking conflicted with another request. Please try again.",
+                headers=clear_headers,
+            ) from exc
+
+
 @router.post("/google/callback", response_model=SessionInfoOut)
 async def google_auth_callback(
     body: GoogleAuthCallbackRequest,
     request: Request,
     response: Response,
-    db: DbSession,
     settings: AppSettings,
 ) -> SessionInfoOut:
+    session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
     client_ip = get_client_ip(request)
-    check_rate_limit(
-        db,
-        bucket_key=f"google_auth:ip:{client_ip}",
-        limit=settings.rate_limit_google_auth_max,
-        window_seconds=settings.rate_limit_google_auth_window_s,
+    await asyncio.to_thread(
+        _check_google_auth_rate_limit,
+        session_factory,
+        settings,
+        client_ip,
     )
 
     clear_headers = _clear_google_oidc_cookie_headers(settings)
@@ -839,120 +1092,27 @@ async def google_auth_callback(
             headers=clear_headers,
         ) from exc
 
-    identity = db.scalar(
-        select(UserIdentity).where(
-            UserIdentity.provider == "google",
-            UserIdentity.provider_subject == claims.subject,
-        )
+    session_info, raw_token = await asyncio.to_thread(
+        _complete_google_auth_callback,
+        session_factory,
+        settings,
+        claims,
+        clear_headers,
     )
-    if identity is not None:
-        user = db.get(User, identity.user_id)
-        if user is None or not user.is_active:
-            raise HTTPException(status_code=401, detail="Account inactive", headers=clear_headers)
-        if identity.email != claims.email:
-            identity.email = claims.email
-        db.add(AuditEvent(user_id=user.id, event_type="auth.google_login", metadata_json={}))
-        response.delete_cookie(
-            key=GOOGLE_OIDC_COOKIE_NAME,
-            path=GOOGLE_OIDC_COOKIE_PATH,
-            httponly=True,
-            samesite="lax",
-            secure=settings.app_env == "production",
-        )
-        return _issue_session(db=db, response=response, settings=settings, user=user)
-
-    existing_user = db.scalar(select(User).where(User.email == claims.email))
-    if existing_user is None:
-        if not settings.registration_enabled:
-            raise HTTPException(
-                status_code=403,
-                detail="Account registration is disabled",
-                headers=clear_headers,
-            )
-        now = datetime.now(UTC)
-        new_user = User(
-            email=claims.email,
-            display_name=claims.display_name,
-            password_hash=None,
-            is_active=True,
-            email_verified_at=now,
-        )
-        db.add(new_user)
-        try:
-            db.flush()
-            db.add(
-                UserIdentity(
-                    user_id=new_user.id,
-                    provider="google",
-                    provider_subject=claims.subject,
-                    email=claims.email,
-                )
-            )
-            db.add(
-                AuditEvent(user_id=new_user.id, event_type="auth.google_register", metadata_json={})
-            )
-            response.delete_cookie(
-                key=GOOGLE_OIDC_COOKIE_NAME,
-                path=GOOGLE_OIDC_COOKIE_PATH,
-                httponly=True,
-                samesite="lax",
-                secure=settings.app_env == "production",
-            )
-            return _issue_session(db=db, response=response, settings=settings, user=new_user)
-        except IntegrityError as exc:
-            db.rollback()
-            raise HTTPException(
-                status_code=409,
-                detail="Account creation conflicted with an existing sign-in. Please try again.",
-                headers=clear_headers,
-            ) from exc
-
-    if not existing_user.is_active:
-        raise HTTPException(status_code=401, detail="Account inactive", headers=clear_headers)
-
-    if existing_user.email_verified_at is None:
-        db.add(
-            AuditEvent(
-                user_id=existing_user.id,
-                event_type="auth.google_link_blocked_unverified",
-                metadata_json={},
-            )
-        )
-        db.commit()
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "An unverified account with this email already exists. "
-                "Please verify your email or reset your password before signing in with Google."
-            ),
-            headers=clear_headers,
-        )
-
-    db.add(
-        UserIdentity(
-            user_id=existing_user.id,
-            provider="google",
-            provider_subject=claims.subject,
-            email=claims.email,
-        )
+    response.delete_cookie(
+        key=GOOGLE_OIDC_COOKIE_NAME,
+        path=GOOGLE_OIDC_COOKIE_PATH,
+        httponly=True,
+        samesite="lax",
+        secure=settings.app_env == "production",
     )
-    db.add(AuditEvent(user_id=existing_user.id, event_type="auth.google_linked", metadata_json={}))
-    try:
-        response.delete_cookie(
-            key=GOOGLE_OIDC_COOKIE_NAME,
-            path=GOOGLE_OIDC_COOKIE_PATH,
-            httponly=True,
-            samesite="lax",
-            secure=settings.app_env == "production",
-        )
-        return _issue_session(db=db, response=response, settings=settings, user=existing_user)
-    except IntegrityError as exc:
-        db.rollback()
-        raise HTTPException(
-            status_code=409,
-            detail="Google account linking conflicted with another request. Please try again.",
-            headers=clear_headers,
-        ) from exc
+    _apply_session_cookie(
+        response=response,
+        settings=settings,
+        raw_token=raw_token,
+        csrf_token=session_info.csrf_token,
+    )
+    return session_info
 
 
 @router.get("/sessions", response_model=list[AuthSessionOut])
@@ -1059,7 +1219,8 @@ async def _deauthorize_strava_best_effort(
     custom_factory = getattr(request.app.state, "http_client_factory", None)
     url = f"{settings.strava_api_base_url.rstrip('/')}/oauth/deauthorize"
     try:
-        validate_outbound_url(
+        await asyncio.to_thread(
+            validate_outbound_url,
             url,
             allowed_hosts=settings.strava_allowed_hosts,
             resolve_dns=(custom_factory is None),
@@ -1084,20 +1245,188 @@ async def _deauthorize_strava_best_effort(
         logger.warning("Best-effort Strava deauthorization failed during account deletion")
 
 
+@dataclass(frozen=True, slots=True)
+class _AccountCleanupPlan:
+    strava_access_token: str | None
+    keys_to_delete: list[str]
+    remote_executions_to_cancel: list[str]
+    remote_jobs_to_cleanup: list[uuid.UUID]
+
+
+def _authenticate_delete_account(
+    session_factory: sessionmaker[Session],
+    request: Request,
+    settings: Settings,
+) -> tuple[uuid.UUID, str | None]:
+    with session_factory() as db:
+        auth = authenticate_request(request, db, settings)
+        provided_csrf = request.headers.get("X-CSRF-Token")
+        if not verify_csrf_token(auth.session.csrf_token, provided_csrf):
+            raise HTTPException(status_code=403, detail="CSRF token missing or invalid")
+        return auth.user.id, auth.user.password_hash
+
+
+def _delete_account_records(
+    session_factory: sessionmaker[Session],
+    settings: Settings,
+    user_id: uuid.UUID,
+) -> _AccountCleanupPlan:
+    with session_factory() as db:
+        user = db.get(User, user_id)
+        if user is None:
+            raise HTTPException(status_code=401, detail="Account inactive or missing")
+
+        strava_access_token: str | None = None
+        strava_conn = db.scalar(
+            select(OAuthConnection).where(
+                OAuthConnection.user_id == user_id,
+                OAuthConnection.provider == "strava",
+            )
+        )
+        if strava_conn is not None:
+            try:
+                strava_access_token = decrypt_secret(
+                    strava_conn.access_token_enc,
+                    settings.decoded_encryption_key,
+                    aad=f"oauth:{user_id}:strava".encode(),
+                )
+            except Exception:
+                logger.warning("Could not decrypt Strava access token during account deletion")
+
+        project_ids = list(
+            db.scalars(select(Project.id).where(Project.owner_user_id == user_id)).all()
+        )
+        stages = (
+            list(db.scalars(select(Stage).where(Stage.project_id.in_(project_ids))).all())
+            if project_ids
+            else []
+        )
+        photos = (
+            list(
+                db.scalars(
+                    select(ProjectPhoto).where(ProjectPhoto.project_id.in_(project_ids))
+                ).all()
+            )
+            if project_ids
+            else []
+        )
+        render_jobs = list(
+            db.scalars(
+                select(RenderJob).where(
+                    (RenderJob.owner_user_id == user_id)
+                    | (RenderJob.project_id.in_(project_ids) if project_ids else False)
+                )
+            ).all()
+        )
+        render_job_ids = [job.id for job in render_jobs]
+        render_chunks = (
+            list(
+                db.scalars(
+                    select(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(render_job_ids))
+                ).all()
+            )
+            if render_job_ids
+            else []
+        )
+        vault_activities = list(
+            db.scalars(select(VaultActivity).where(VaultActivity.user_id == user_id)).all()
+        )
+
+        keys_to_delete: list[str] = []
+        for stage in stages:
+            keys_to_delete.extend(
+                [
+                    stage.bronze_object_key,
+                    stage.silver_object_key,
+                    stage_lod_cache_key(stage.project_id, stage.id),
+                    stage_chart_cache_key(stage.project_id, stage.id),
+                    stage_timeline_cache_key(stage.project_id, stage.id),
+                    stage_events_cache_key(stage.project_id, stage.id),
+                ]
+            )
+        for photo in photos:
+            keys_to_delete.extend([photo.object_key, photo.thumb_object_key])
+        remote_executions_to_cancel: list[str] = []
+        remote_jobs_to_cleanup: list[uuid.UUID] = []
+        for job in render_jobs:
+            if job.output_object_key:
+                keys_to_delete.append(job.output_object_key)
+            if job.thumbnail_key:
+                keys_to_delete.append(job.thumbnail_key)
+            if job.is_chunked:
+                keys_to_delete.append(f"outputs/manifests/{job.id}.json")
+            if job.render_backend == "aws_sfn_lambda":
+                remote_jobs_to_cleanup.append(job.id)
+                if job.external_execution_id and job.status in ("queued", "running"):
+                    remote_executions_to_cancel.append(job.external_execution_id)
+        for chunk in render_chunks:
+            if chunk.chunk_object_key:
+                keys_to_delete.append(chunk.chunk_object_key)
+        for activity in vault_activities:
+            if activity.bronze_object_key:
+                keys_to_delete.append(activity.bronze_object_key)
+            if activity.silver_object_key:
+                keys_to_delete.append(activity.silver_object_key)
+
+        db.execute(delete(CreditLedgerEntry).where(CreditLedgerEntry.user_id == user_id))
+        db.execute(
+            delete(CreditVoucherRedemption).where(CreditVoucherRedemption.user_id == user_id)
+        )
+        db.execute(delete(LibraryView).where(LibraryView.user_id == user_id))
+        db.execute(delete(VaultActivityTile).where(VaultActivityTile.user_id == user_id))
+        db.execute(delete(VaultActivity).where(VaultActivity.user_id == user_id))
+        db.execute(delete(VaultSyncState).where(VaultSyncState.user_id == user_id))
+        db.execute(delete(VaultGear).where(VaultGear.user_id == user_id))
+        if render_job_ids:
+            db.execute(
+                delete(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(render_job_ids))
+            )
+            db.execute(delete(RenderJob).where(RenderJob.id.in_(render_job_ids)))
+        if project_ids:
+            db.execute(delete(ProjectPhoto).where(ProjectPhoto.project_id.in_(project_ids)))
+            db.execute(delete(Stage).where(Stage.project_id.in_(project_ids)))
+            db.execute(delete(Project).where(Project.id.in_(project_ids)))
+        db.execute(delete(OAuthState).where(OAuthState.user_id == user_id))
+        db.execute(delete(OAuthConnection).where(OAuthConnection.user_id == user_id))
+        db.execute(delete(UserIdentity).where(UserIdentity.user_id == user_id))
+        db.execute(delete(EmailVerificationToken).where(EmailVerificationToken.user_id == user_id))
+        db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user_id))
+        db.execute(delete(SessionRecord).where(SessionRecord.user_id == user_id))
+        db.execute(
+            update(AuditEvent)
+            .where(AuditEvent.user_id == user_id)
+            .values(user_id=None, project_id=None)
+        )
+        db.add(AuditEvent(user_id=None, event_type="auth.account_deleted", metadata_json={}))
+        db.delete(user)
+        db.commit()
+
+        return _AccountCleanupPlan(
+            strava_access_token=strava_access_token,
+            keys_to_delete=keys_to_delete,
+            remote_executions_to_cancel=remote_executions_to_cancel,
+            remote_jobs_to_cleanup=remote_jobs_to_cleanup,
+        )
+
+
 @router.delete("/me", status_code=204)
 async def delete_account(
     request: Request,
-    auth: CsrfAuth,
-    db: DbSession,
     settings: AppSettings,
     store: StoreDep,
     body: Annotated[DeleteAccountRequest | None, Body()] = None,
 ) -> Response:
-    user = auth.user
-    if user.password_hash is not None:
+    session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
+    user_id, password_hash = await asyncio.to_thread(
+        _authenticate_delete_account,
+        session_factory,
+        request,
+        settings,
+    )
+    if password_hash is not None:
         provided_password = body.current_password if body is not None else None
         if not provided_password or not await asyncio.to_thread(
-            verify_password, user.password_hash, provided_password
+            verify_password, password_hash, provided_password
         ):
             raise HTTPException(status_code=400, detail="Current password is incorrect")
     else:
@@ -1108,139 +1437,30 @@ async def delete_account(
                 detail='Type "DELETE" to confirm permanent account deletion',
             )
 
-    user_id = user.id
-    strava_access_token: str | None = None
-    strava_conn = db.scalar(
-        select(OAuthConnection).where(
-            OAuthConnection.user_id == user_id,
-            OAuthConnection.provider == "strava",
-        )
-    )
-    if strava_conn is not None:
-        try:
-            strava_access_token = decrypt_secret(
-                strava_conn.access_token_enc,
-                settings.decoded_encryption_key,
-                aad=f"oauth:{user_id}:strava".encode(),
-            )
-        except Exception:
-            logger.warning("Could not decrypt Strava access token during account deletion")
-
-    project_ids = list(db.scalars(select(Project.id).where(Project.owner_user_id == user_id)).all())
-    stages = (
-        list(db.scalars(select(Stage).where(Stage.project_id.in_(project_ids))).all())
-        if project_ids
-        else []
-    )
-    photos = (
-        list(db.scalars(select(ProjectPhoto).where(ProjectPhoto.project_id.in_(project_ids))).all())
-        if project_ids
-        else []
-    )
-    render_jobs = list(
-        db.scalars(
-            select(RenderJob).where(
-                (RenderJob.owner_user_id == user_id)
-                | (RenderJob.project_id.in_(project_ids) if project_ids else False)
-            )
-        ).all()
-    )
-    render_job_ids = [job.id for job in render_jobs]
-    render_chunks = (
-        list(
-            db.scalars(
-                select(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(render_job_ids))
-            ).all()
-        )
-        if render_job_ids
-        else []
-    )
-    vault_activities = list(
-        db.scalars(select(VaultActivity).where(VaultActivity.user_id == user_id)).all()
+    cleanup = await asyncio.to_thread(
+        _delete_account_records,
+        session_factory,
+        settings,
+        user_id,
     )
 
-    keys_to_delete: list[str] = []
-    for stage in stages:
-        keys_to_delete.extend(
-            [
-                stage.bronze_object_key,
-                stage.silver_object_key,
-                stage_lod_cache_key(stage.project_id, stage.id),
-                stage_chart_cache_key(stage.project_id, stage.id),
-                stage_timeline_cache_key(stage.project_id, stage.id),
-                stage_events_cache_key(stage.project_id, stage.id),
-            ]
-        )
-    for photo in photos:
-        keys_to_delete.extend([photo.object_key, photo.thumb_object_key])
-    remote_executions_to_cancel: list[str] = []
-    remote_jobs_to_cleanup: list[uuid.UUID] = []
-    for job in render_jobs:
-        if job.output_object_key:
-            keys_to_delete.append(job.output_object_key)
-        if job.thumbnail_key:
-            keys_to_delete.append(job.thumbnail_key)
-        if job.is_chunked:
-            keys_to_delete.append(f"outputs/manifests/{job.id}.json")
-        if job.render_backend == "aws_sfn_lambda":
-            remote_jobs_to_cleanup.append(job.id)
-            if job.external_execution_id and job.status in ("queued", "running"):
-                remote_executions_to_cancel.append(job.external_execution_id)
-    for chunk in render_chunks:
-        if chunk.chunk_object_key:
-            keys_to_delete.append(chunk.chunk_object_key)
-    for activity in vault_activities:
-        if activity.bronze_object_key:
-            keys_to_delete.append(activity.bronze_object_key)
-        if activity.silver_object_key:
-            keys_to_delete.append(activity.silver_object_key)
-
-    db.execute(delete(CreditLedgerEntry).where(CreditLedgerEntry.user_id == user_id))
-    db.execute(delete(CreditVoucherRedemption).where(CreditVoucherRedemption.user_id == user_id))
-    db.execute(delete(LibraryView).where(LibraryView.user_id == user_id))
-    db.execute(delete(VaultActivityTile).where(VaultActivityTile.user_id == user_id))
-    db.execute(delete(VaultActivity).where(VaultActivity.user_id == user_id))
-    db.execute(delete(VaultSyncState).where(VaultSyncState.user_id == user_id))
-    db.execute(delete(VaultGear).where(VaultGear.user_id == user_id))
-    if render_job_ids:
-        db.execute(delete(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(render_job_ids)))
-        db.execute(delete(RenderJob).where(RenderJob.id.in_(render_job_ids)))
-    if project_ids:
-        db.execute(delete(ProjectPhoto).where(ProjectPhoto.project_id.in_(project_ids)))
-        db.execute(delete(Stage).where(Stage.project_id.in_(project_ids)))
-        db.execute(delete(Project).where(Project.id.in_(project_ids)))
-    db.execute(delete(OAuthState).where(OAuthState.user_id == user_id))
-    db.execute(delete(OAuthConnection).where(OAuthConnection.user_id == user_id))
-    db.execute(delete(UserIdentity).where(UserIdentity.user_id == user_id))
-    db.execute(delete(EmailVerificationToken).where(EmailVerificationToken.user_id == user_id))
-    db.execute(delete(PasswordResetToken).where(PasswordResetToken.user_id == user_id))
-    db.execute(delete(SessionRecord).where(SessionRecord.user_id == user_id))
-    db.execute(
-        update(AuditEvent)
-        .where(AuditEvent.user_id == user_id)
-        .values(user_id=None, project_id=None)
-    )
-    db.add(AuditEvent(user_id=None, event_type="auth.account_deleted", metadata_json={}))
-    db.delete(user)
-    db.commit()
-
-    if strava_access_token is not None:
-        await _deauthorize_strava_best_effort(request, settings, strava_access_token)
+    if cleanup.strava_access_token is not None:
+        await _deauthorize_strava_best_effort(request, settings, cleanup.strava_access_token)
 
     render_backend = getattr(request.app.state, "render_backend", None)
     if render_backend is not None:
-        for exec_id in remote_executions_to_cancel:
+        for exec_id in cleanup.remote_executions_to_cancel:
             try:
                 await asyncio.to_thread(render_backend.cancel, exec_id)
             except Exception:
                 logger.warning("Failed to cancel remote render execution during account deletion")
-        for job_id in remote_jobs_to_cleanup:
+        for job_id in cleanup.remote_jobs_to_cleanup:
             try:
                 await asyncio.to_thread(render_backend.cleanup_staging, job_id)
             except Exception:
                 logger.warning("Failed to clean up remote render staging during account deletion")
 
-    for obj_key in dict.fromkeys(keys_to_delete):
+    for obj_key in dict.fromkeys(cleanup.keys_to_delete):
         try:
             await asyncio.to_thread(store.delete, obj_key)
         except Exception:

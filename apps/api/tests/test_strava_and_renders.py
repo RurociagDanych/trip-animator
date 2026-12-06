@@ -604,7 +604,6 @@ def test_render_sse_deleted_job_and_idempotency_integrity_race(
 
     def _delete_after_auth(db: Any, jid: uuid.UUID, uid: uuid.UUID) -> RenderJob:
         found = orig_get_owned_job(db, jid, uid)
-        # Only delete during SSE pre-check by inspecting call stack or deleting on second check
         return found
 
     orig_sf = h.session_factory
@@ -746,7 +745,6 @@ def test_strava_webhook_subscription_id_fail_closed_and_rate_limit(
             == 200
         )
 
-    # 3. Both subscription_id and verify_token configured -> BOTH must match (no token bypass)
     sub_h = make_harness(
         strava_verify_token="verify-secret",
         strava_webhook_subscription_id=778899,
@@ -1433,6 +1431,7 @@ def test_stream_render_events_offloads_snapshot_fetch(
         body = "".join(sse.iter_text())
         assert '"status": "succeeded"' in body
 
+    assert renders_router._prepare_render_event_stream in offloaded_fns
     assert renders_router._fetch_job_snapshot in offloaded_fns
 
 
@@ -1634,7 +1633,6 @@ def test_strava_import_all_pagination_dedup_gps_bola_and_autosync(
     )
     assert bad_dates.status_code == 422
 
-    # Empty response without project_id must NOT create an empty Strava Auto-Sync project
     empty_resp = client.post(
         "/api/v1/strava/import-all",
         json={},
@@ -1703,8 +1701,6 @@ def test_strava_import_all_pagination_dedup_gps_bola_and_autosync(
         )
         db.commit()
 
-    # Build 105 activities across two Strava pages (page 1 = 100, page 2 = 5)
-    # cap max_activities = 103 so page 2 requests per_page=3 and stops at 103 scanned.
     page1_items = []
     for idx in range(1, 101):
         act_id = 10000 + idx

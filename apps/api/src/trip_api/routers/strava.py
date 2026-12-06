@@ -1,5 +1,3 @@
-"""Strava OAuth2 PKCE + state integration, webhook, activity listing, and stream import."""
-
 from __future__ import annotations
 
 import hmac
@@ -27,7 +25,6 @@ from trip_api.deps import (
     CurrentAuth,
     DbSession,
     StoreDep,
-    ensure_utc,
     get_client_ip,
 )
 from trip_api.ingest import (
@@ -65,6 +62,12 @@ from trip_api.services import (
     stage_to_out,
     write_audit_event,
 )
+from trip_api.strava_oauth import (
+    StravaNotConnectedError,
+    StravaOAuthError,
+    aensure_valid_strava_access_token,
+    oauth_aad,
+)
 from trip_api.vault_sync import (
     mirror_stage_to_vault,
     prepare_vault_geometry_from_parsed_track,
@@ -75,7 +78,7 @@ logger = logging.getLogger(__name__)
 
 
 def _oauth_aad(user_id: uuid.UUID) -> bytes:
-    return f"oauth:{user_id}:strava".encode()
+    return oauth_aad(user_id)
 
 
 def _pkce_aad(user_id: uuid.UUID, session_id: uuid.UUID) -> bytes:
@@ -123,62 +126,22 @@ async def _get_valid_access_token(
     user_id: uuid.UUID,
     client_factory: Callable[[], httpx.AsyncClient],
 ) -> str:
-    conn = db.scalar(
-        select(OAuthConnection).where(
-            OAuthConnection.user_id == user_id,
-            OAuthConnection.provider == "strava",
+    try:
+        return await aensure_valid_strava_access_token(
+            db=db,
+            settings=settings,
+            user_id=user_id,
+            client_factory=client_factory,
         )
-    )
-    if conn is None:
-        raise HTTPException(status_code=400, detail="Strava account is not connected")
-
-    key = settings.decoded_encryption_key
-    aad = _oauth_aad(user_id)
-
-    if ensure_utc(conn.expires_at) > datetime.now(UTC) + timedelta(seconds=60):
-        return decrypt_secret(conn.access_token_enc, key, aad=aad)
-
-    is_postgres = db.get_bind().dialect.name == "postgresql"
-    stmt = (
-        select(OAuthConnection)
-        .where(OAuthConnection.id == conn.id)
-        .execution_options(populate_existing=True)
-    )
-    if is_postgres:
-        stmt = stmt.with_for_update()
-    locked_conn = db.scalar(stmt)
-    if locked_conn is None:
-        raise HTTPException(status_code=400, detail="Strava account is not connected")
-
-    if ensure_utc(locked_conn.expires_at) > datetime.now(UTC) + timedelta(seconds=60):
-        return decrypt_secret(locked_conn.access_token_enc, key, aad=aad)
-
-    refresh_token = decrypt_secret(locked_conn.refresh_token_enc, key, aad=aad)
-    resp = await _strava_request(
-        client_factory,
-        settings,
-        "POST",
-        "/oauth/token",
-        data={
-            "client_id": settings.strava_client_id,
-            "client_secret": settings.strava_client_secret,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        },
-    )
-    if resp.status_code != 200:
-        raise HTTPException(status_code=502, detail="Failed to refresh Strava access token")
-
-    payload = resp.json()
-    new_access = str(payload["access_token"])
-    new_refresh = str(payload.get("refresh_token") or refresh_token)
-    expires_epoch = int(payload["expires_at"])
-
-    locked_conn.access_token_enc = encrypt_secret(new_access, key, aad=aad)
-    locked_conn.refresh_token_enc = encrypt_secret(new_refresh, key, aad=aad)
-    locked_conn.expires_at = datetime.fromtimestamp(expires_epoch, tz=UTC)
-    db.commit()
-    return new_access
+    except StravaNotConnectedError as exc:
+        raise HTTPException(status_code=400, detail="Strava account is not connected") from exc
+    except SsrfBlockedError as exc:
+        logger.warning("Blocked outbound Strava token refresh URL: %s", exc)
+        raise HTTPException(status_code=502, detail="Blocked outbound integration URL") from exc
+    except StravaOAuthError as exc:
+        raise HTTPException(
+            status_code=502, detail="Failed to refresh Strava access token"
+        ) from exc
 
 
 @router.get("/api/v1/strava/connect", response_model=StravaConnectOut)

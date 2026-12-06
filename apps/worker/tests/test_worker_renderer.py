@@ -1,9 +1,8 @@
-"""Regression tests for worker browser rendering and request routing."""
-
 from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -12,6 +11,7 @@ import httpx
 import pytest
 from trip_telemetry import RenderSpecV2
 from trip_worker import (
+    EncoderError,
     ManifestPoint,
     ManifestStage,
     RenderCancelledError,
@@ -274,14 +274,20 @@ async def test_ssrf_route_handler_blocks_unexpected_origins_and_caddy_api(
 
 
 async def test_render_manifest_with_page_offloads_callbacks_and_finish_from_event_loop() -> None:
-    import threading
-
     loop_thread_id = threading.get_ident()
-    callback_threads: list[int] = []
+    callback_threads: list[tuple[str, int]] = []
 
     class ThreadTrackingEncoder(FakeEncoder):
+        def start(self) -> None:
+            callback_threads.append(("start", threading.get_ident()))
+            super().start()
+
+        def write_frame(self, frame_bytes: bytes) -> None:
+            callback_threads.append(("write_frame", threading.get_ident()))
+            super().write_frame(frame_bytes)
+
         def finish(self, *, timeout_seconds: float = 300.0) -> Path:
-            callback_threads.append(threading.get_ident())
+            callback_threads.append(("finish", threading.get_ident()))
             return super().finish(timeout_seconds=timeout_seconds)
 
     manifest = _sample_manifest(total_frames=2)
@@ -290,11 +296,11 @@ async def test_render_manifest_with_page_offloads_callbacks_and_finish_from_even
     encoder = ThreadTrackingEncoder()
 
     def _on_progress(_done: int, _total: int) -> bool:
-        callback_threads.append(threading.get_ident())
+        callback_threads.append(("on_progress", threading.get_ident()))
         return True
 
     def _is_cancelled() -> bool:
-        callback_threads.append(threading.get_ident())
+        callback_threads.append(("is_cancelled", threading.get_ident()))
         return False
 
     await render_manifest_with_page(
@@ -306,8 +312,9 @@ async def test_render_manifest_with_page_offloads_callbacks_and_finish_from_even
         is_cancelled=_is_cancelled,
         resolve_dns=False,
     )
-    assert callback_threads
-    assert all(tid != loop_thread_id for tid in callback_threads)
+    recorded_names = {name for name, _tid in callback_threads}
+    assert {"start", "write_frame", "finish", "on_progress", "is_cancelled"} <= recorded_names
+    assert all(tid != loop_thread_id for _name, tid in callback_threads)
 
 
 async def test_render_manifest_with_page_streams_frames_to_encoder() -> None:
@@ -494,7 +501,6 @@ class _FakeLavapipeBrowser:
 
 @pytest.fixture
 def lavapipe_icd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Provide a fake driver manifest without requiring Mesa in unit tests."""
     from trip_worker import renderer
 
     icd = tmp_path / "lvp_icd.x86_64.json"
@@ -678,7 +684,6 @@ async def test_virtual_photo_route_and_ssrf_first_tile_cache(
         assert off_origin_photo.fulfilled is None
         assert off_origin_photo.aborted_reason == "blockedbyclient"
 
-        # SSRF runs BEFORE tile_cache: pre-seed cache for rebind host and verify block
         cache.put("https://rebind.openfreemap.org/tile.pbf", b"secret", "application/octet-stream")
         rebind_route = FakeRoute("https://rebind.openfreemap.org/tile.pbf")
         await handler(rebind_route)  # type: ignore[arg-type]
@@ -697,7 +702,6 @@ async def test_virtual_photo_route_and_ssrf_first_tile_cache(
         assert r2.fulfilled["body"] == b'{"ok":1}'
         assert len(fetch_calls) == 1
 
-        # Redirect response is aborted and never cached
         redir = FakeRoute("https://tiles.openfreemap.org/redirect")
         await handler(redir)  # type: ignore[arg-type]
         assert redir.aborted_reason == "blockedbyclient"
@@ -923,7 +927,6 @@ async def test_ssrf_route_handler_external_without_tile_cache_blocks_redirects_a
     async def fake_getaddrinfo(*_args: Any, **_kwargs: Any) -> list[Any]:
         dns_round["n"] += 1
         if dns_round["n"] == 3:
-            # 3rd request simulates DNS rebinding to link-local metadata IP
             return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 443))]
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
 
@@ -1037,8 +1040,6 @@ async def test_ssrf_route_handler_does_not_raise_when_abort_raises_on_closed_pag
 
 
 class _BlockingTransport(httpx.AsyncBaseTransport):
-    """Holds an external request open until released, then fails it like a torn-down connection."""
-
     def __init__(self) -> None:
         self.release = asyncio.Event()
         self.closed = False
@@ -1290,3 +1291,159 @@ async def test_render_navigation_retry_stops_on_non_transient_cancel_or_budget(
             resolve_dns=False,
         )
     assert len(page_503.visited_urls) == 1
+
+
+async def test_render_manifest_with_page_keeps_event_loop_responsive_under_write_backpressure() -> (
+    None
+):
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    class BlockingPipeEncoder(FakeEncoder):
+        def write_frame(self, frame_bytes: bytes) -> None:
+            if not write_started.is_set():
+                write_started.set()
+                assert release_write.wait(timeout=5.0)
+            super().write_frame(frame_bytes)
+
+    manifest = _sample_manifest(total_frames=2)
+    settings = WorkerSettings(render_base_url="http://web:8080", lease_renew_interval_frames=1)
+    page = FakePage(js_frame_count=2)
+    encoder = BlockingPipeEncoder()
+
+    render_task = asyncio.create_task(
+        render_manifest_with_page(
+            page,  # type: ignore[arg-type]
+            manifest,
+            encoder,  # type: ignore[arg-type]
+            settings,
+            is_cancelled=lambda: False,
+            resolve_dns=False,
+        )
+    )
+
+    assert await asyncio.to_thread(write_started.wait, 5.0)
+    assert not render_task.done()
+
+    ticks = 0
+    for _ in range(5):
+        await asyncio.sleep(0.01)
+        ticks += 1
+
+    assert ticks == 5
+    assert not render_task.done()
+
+    release_write.set()
+    written = await render_task
+    assert written == 2
+    assert encoder.finished is True
+
+
+async def test_render_manifest_with_page_propagates_encoder_error_and_aborts_off_loop() -> None:
+    loop_thread_id = threading.get_ident()
+    abort_threads: list[int] = []
+
+    class FailingWriteEncoder(FakeEncoder):
+        def write_frame(self, frame_bytes: bytes) -> None:
+            _ = frame_bytes
+            raise EncoderError("FFmpeg pipe closed while writing frame: broken pipe")
+
+        def abort(self) -> None:
+            abort_threads.append(threading.get_ident())
+            super().abort()
+
+    manifest = _sample_manifest(total_frames=2)
+    settings = WorkerSettings(render_base_url="http://web:8080", lease_renew_interval_frames=1)
+    page = FakePage(js_frame_count=2)
+    encoder = FailingWriteEncoder()
+
+    with pytest.raises(RenderError, match="FFmpeg pipe closed") as exc_info:
+        await render_manifest_with_page(
+            page,  # type: ignore[arg-type]
+            manifest,
+            encoder,  # type: ignore[arg-type]
+            settings,
+            is_cancelled=lambda: False,
+            resolve_dns=False,
+        )
+
+    assert isinstance(exc_info.value.__cause__, EncoderError)
+    assert encoder.aborted is True
+    assert encoder.finished is False
+    assert abort_threads
+    assert all(tid != loop_thread_id for tid in abort_threads)
+
+
+async def test_render_manifest_with_page_aborts_encoder_on_asyncio_cancelled_error() -> None:
+    loop_thread_id = threading.get_ident()
+    write_started = threading.Event()
+    write_unblocked = threading.Event()
+    abort_threads: list[int] = []
+
+    class CancellableBlockingEncoder(FakeEncoder):
+        def write_frame(self, frame_bytes: bytes) -> None:
+            write_started.set()
+            assert write_unblocked.wait(timeout=5.0)
+            raise EncoderError("FFmpeg pipe closed while writing frame: aborted")
+
+        def abort(self) -> None:
+            abort_threads.append(threading.get_ident())
+            super().abort()
+            write_unblocked.set()
+
+    manifest = _sample_manifest(total_frames=2)
+    settings = WorkerSettings(render_base_url="http://web:8080", lease_renew_interval_frames=1)
+    page = FakePage(js_frame_count=2)
+    encoder = CancellableBlockingEncoder()
+
+    render_task = asyncio.create_task(
+        render_manifest_with_page(
+            page,  # type: ignore[arg-type]
+            manifest,
+            encoder,  # type: ignore[arg-type]
+            settings,
+            is_cancelled=lambda: False,
+            resolve_dns=False,
+        )
+    )
+
+    assert await asyncio.to_thread(write_started.wait, 5.0)
+    render_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await render_task
+
+    assert encoder.aborted is True
+    assert encoder.finished is False
+    assert abort_threads
+    assert all(tid != loop_thread_id for tid in abort_threads)
+
+
+async def test_render_manifest_with_page_checks_cancellation_between_hold_span_chunks() -> None:
+    manifest = _sample_manifest(
+        total_frames=20,
+        intro_hold_seconds=1.0,
+        outro_hold_seconds=0.0,
+    )
+    settings = WorkerSettings(render_base_url="http://web:8080", lease_renew_interval_frames=4)
+    page = FakePage(js_frame_count=20)
+    encoder = FakeEncoder()
+    cancel_checks = 0
+
+    def _cancel_after_first_chunk() -> bool:
+        nonlocal cancel_checks
+        cancel_checks += 1
+        return cancel_checks >= 3
+
+    with pytest.raises(RenderCancelledError):
+        await render_manifest_with_page(
+            page,  # type: ignore[arg-type]
+            manifest,
+            encoder,  # type: ignore[arg-type]
+            settings,
+            is_cancelled=_cancel_after_first_chunk,
+            resolve_dns=False,
+        )
+
+    assert encoder.aborted is True
+    assert len(encoder.frames) == 4

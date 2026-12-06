@@ -1,5 +1,3 @@
-"""Constant-argument FFmpeg and ffprobe command builders, pipe encoder, and validation."""
-
 from __future__ import annotations
 
 import json
@@ -14,13 +12,11 @@ from typing import Literal
 
 
 class EncoderError(RuntimeError):
-    """Raised when FFmpeg encoding, thumbnail extraction, or ffprobe verification fails."""
+    pass
 
 
 @dataclass(frozen=True)
 class ProbeResult:
-    """Validated metadata for a rendered MP4 video stream."""
-
     codec_name: str
     pix_fmt: str
     width: int
@@ -54,7 +50,6 @@ def build_ffmpeg_encode_args(
     height: int,
     gop_aligned: bool = False,
 ) -> list[str]:
-    """Return fixed argument list for H.264/YUV420p silent MP4 encoding from frame pattern."""
     _validate_video_params(fps=fps, width=width, height=height)
     pattern_arg = _validate_safe_path(frame_pattern_path)
     out_arg = _validate_safe_path(output_mp4_path)
@@ -96,7 +91,6 @@ def build_ffmpeg_pipe_encode_args(
     frame_format: Literal["png", "jpeg"] = "png",
     gop_aligned: bool = False,
 ) -> list[str]:
-    """Return fixed argument list for image2pipe stdin -> H.264/YUV420p silent MP4 encoding."""
     _validate_video_params(fps=fps, width=width, height=height)
     out_arg = _validate_safe_path(output_mp4_path)
     vcodec = "png" if frame_format == "png" else "mjpeg"
@@ -138,7 +132,6 @@ def build_ffmpeg_concat_args(
     concat_list_path: Path,
     output_mp4_path: Path,
 ) -> list[str]:
-    """Return fixed argument list for lossless concat demuxer MP4 assembly."""
     list_arg = _validate_safe_path(concat_list_path)
     out_arg = _validate_safe_path(output_mp4_path)
     return [
@@ -159,7 +152,6 @@ def build_ffmpeg_concat_args(
 
 
 def build_ffprobe_args(output_mp4_path: Path) -> list[str]:
-    """Return fixed argument list for ffprobe stream and container duration verification."""
     out_arg = _validate_safe_path(output_mp4_path)
     return [
         "ffprobe",
@@ -182,7 +174,6 @@ def build_ffmpeg_thumbnail_args(
     seek_seconds: float = 0.0,
     width: int = 640,
 ) -> list[str]:
-    """Return fixed argument list for extracting a single WebP/PNG thumbnail frame."""
     if not math.isfinite(seek_seconds) or seek_seconds < 0.0:
         raise ValueError(f"seek_seconds must be finite and >= 0: {seek_seconds}")
     if width <= 0 or width > 3840 or width % 2 != 0:
@@ -215,8 +206,6 @@ def build_ffmpeg_thumbnail_args(
 
 
 class StreamingVideoEncoder:
-    """Streams captured PNG/JPEG frames directly into FFmpeg stdin (`image2pipe`)."""
-
     def __init__(
         self,
         *,
@@ -241,82 +230,102 @@ class StreamingVideoEncoder:
         self._proc: subprocess.Popen[bytes] | None = None
         self._frames_written = 0
         self._closed = False
+        self._state_lock = threading.Lock()
+        self._write_lock = threading.Lock()
 
     def start(self) -> None:
-        if self._proc is not None:
-            return
-        self.output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self._proc = subprocess.Popen(  # noqa: S603
-                self.args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                shell=False,
-            )
-        except OSError as exc:
-            raise EncoderError(f"Failed to launch ffmpeg: {exc}") from exc
+        with self._state_lock:
+            if self._proc is not None:
+                return
+            if self._closed:
+                raise EncoderError("FFmpeg encoder was aborted")
+            self.output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self._proc = subprocess.Popen(  # noqa: S603
+                    self.args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    shell=False,
+                )
+            except OSError as exc:
+                raise EncoderError(f"Failed to launch ffmpeg: {exc}") from exc
 
-        if self._proc.stderr is not None:
-            stderr_pipe = self._proc.stderr
+            if self._proc.stderr is not None:
+                stderr_pipe = self._proc.stderr
 
-            def _drain_stderr() -> None:
-                try:
-                    for raw_line in stderr_pipe:
-                        self._stderr_lines.append(
-                            raw_line.decode("utf-8", errors="replace").rstrip()
-                        )
-                finally:
-                    stderr_pipe.close()
+                def _drain_stderr() -> None:
+                    try:
+                        for raw_line in stderr_pipe:
+                            self._stderr_lines.append(
+                                raw_line.decode("utf-8", errors="replace").rstrip()
+                            )
+                    finally:
+                        stderr_pipe.close()
 
-            self._stderr_thread = threading.Thread(
-                target=_drain_stderr, name="ffmpeg-stderr-drain", daemon=True
-            )
-            self._stderr_thread.start()
+                self._stderr_thread = threading.Thread(
+                    target=_drain_stderr, name="ffmpeg-stderr-drain", daemon=True
+                )
+                self._stderr_thread.start()
 
     def write_frame(self, frame_bytes: bytes) -> None:
-        if self._proc is None:
-            self.start()
-        assert self._proc is not None
-        if self._proc.stdin is None:
-            raise EncoderError("FFmpeg stdin pipe is unavailable")
         if not frame_bytes:
             raise EncoderError("Cannot write empty frame buffer to FFmpeg")
-        try:
-            self._proc.stdin.write(frame_bytes)
-            self._frames_written += 1
-        except (BrokenPipeError, OSError) as exc:
-            tail = "\n".join(self._stderr_lines)
-            raise EncoderError(f"FFmpeg pipe closed while writing frame: {exc}\n{tail}") from exc
+        with self._write_lock:
+            with self._state_lock:
+                if self._closed:
+                    raise EncoderError("FFmpeg encoder was aborted")
+                proc = self._proc
+            if proc is None:
+                self.start()
+                with self._state_lock:
+                    if self._closed:
+                        raise EncoderError("FFmpeg encoder was aborted")
+                    proc = self._proc
+            assert proc is not None
+            if proc.stdin is None:
+                raise EncoderError("FFmpeg stdin pipe is unavailable")
+            try:
+                proc.stdin.write(frame_bytes)
+                self._frames_written += 1
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                tail = "\n".join(self._stderr_lines)
+                raise EncoderError(
+                    f"FFmpeg pipe closed while writing frame: {exc}\n{tail}"
+                ) from exc
 
     def finish(self, *, timeout_seconds: float = 300.0) -> Path:
-        if self._proc is None:
-            raise EncoderError("StreamingVideoEncoder was never started")
-        if self._closed:
-            return self.output_mp4_path
-        self._closed = True
+        with self._state_lock:
+            if self._proc is None:
+                raise EncoderError("StreamingVideoEncoder was never started")
+            if self._closed:
+                return self.output_mp4_path
+            self._closed = True
+            proc = self._proc
+            stderr_thread = self._stderr_thread
 
-        if self._proc.stdin is not None:
-            try:
-                self._proc.stdin.flush()
-            except OSError:
-                pass
-            try:
-                self._proc.stdin.close()
-            except OSError:
-                pass
+        with self._write_lock:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.flush()
+                except OSError:
+                    pass
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
 
         try:
-            returncode = self._proc.wait(timeout=timeout_seconds)
+            returncode = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired as exc:
-            self._proc.kill()
-            self._proc.wait(timeout=5.0)
-            if self._stderr_thread is not None:
-                self._stderr_thread.join(timeout=2.0)
+            proc.kill()
+            proc.wait(timeout=5.0)
+            if stderr_thread is not None:
+                stderr_thread.join(timeout=2.0)
             raise EncoderError(f"FFmpeg encoding exceeded timeout ({timeout_seconds}s)") from exc
 
-        if self._stderr_thread is not None:
-            self._stderr_thread.join(timeout=5.0)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=5.0)
 
         if returncode != 0:
             tail = "\n".join(self._stderr_lines)
@@ -327,27 +336,35 @@ class StreamingVideoEncoder:
         return self.output_mp4_path
 
     def abort(self) -> None:
-        if self._proc is None or self._closed:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            proc = self._proc
+            stderr_thread = self._stderr_thread
+        if proc is None:
             return
-        self._closed = True
-        if self._proc.stdin is not None:
+
+        if proc.poll() is None:
+            proc.terminate()
             try:
-                self._proc.stdin.close()
-            except OSError:
-                pass
-        if self._proc.poll() is None:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=5.0)
+                proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=5.0)
-        if self._stderr_thread is not None:
-            self._stderr_thread.join(timeout=2.0)
+                proc.kill()
+                proc.wait(timeout=5.0)
+
+        with self._write_lock:
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2.0)
 
 
 def probe_video(output_mp4_path: Path, *, timeout_seconds: float = 30.0) -> ProbeResult:
-    """Run ffprobe on output_mp4_path and return structured video stream metadata."""
     args = build_ffprobe_args(output_mp4_path)
     try:
         proc = subprocess.run(  # noqa: S603
@@ -416,7 +433,6 @@ def verify_mp4_output(
     duration_tolerance_s: float = 1.5,
     timeout_seconds: float = 30.0,
 ) -> ProbeResult:
-    """Verify rendered MP4 stream codec (`h264`), pixel format (`yuv420p`), size, and duration."""
     result = probe_video(output_mp4_path, timeout_seconds=timeout_seconds)
     if result.codec_name != "h264":
         raise EncoderError(f"Expected h264 video stream, got {result.codec_name!r}")
@@ -447,7 +463,6 @@ def extract_thumbnail(
     width: int = 640,
     timeout_seconds: float = 30.0,
 ) -> Path:
-    """Extract a thumbnail frame (WebP or PNG) from input_mp4_path via constant-argv ffmpeg."""
     output_thumb_path.parent.mkdir(parents=True, exist_ok=True)
     attempts = [seek_seconds] if seek_seconds == 0.0 else [seek_seconds, 0.0]
 
@@ -488,7 +503,6 @@ def concat_mp4_chunks(
     *,
     timeout_seconds: float = 300.0,
 ) -> Path:
-    """Losslessly concatenate GOP-aligned MP4 chunks using the FFmpeg concat demuxer."""
     if not chunk_paths:
         raise ValueError("concat_mp4_chunks requires at least one chunk path")
 

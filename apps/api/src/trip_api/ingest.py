@@ -1,5 +1,3 @@
-"""Strava webhook IngestJob queue processor and deterministic Bronze -> Silver replay."""
-
 from __future__ import annotations
 
 import hashlib
@@ -30,7 +28,7 @@ from trip_telemetry import (
 from trip_api.config import Settings
 from trip_api.db import IngestJob, OAuthConnection, Project, Stage, User, VaultActivity
 from trip_api.deps import ensure_utc
-from trip_api.security import decrypt_secret, encrypt_secret, validate_outbound_url
+from trip_api.security import validate_outbound_url
 from trip_api.services import (
     align_project_photos,
     build_stage_chart_cache_bytes,
@@ -44,6 +42,11 @@ from trip_api.services import (
     stage_timeline_cache_key,
     store_stage_events,
     write_audit_event,
+)
+from trip_api.strava_oauth import (
+    StravaCredentialsUnsetError,
+    StravaOAuthError,
+    ensure_valid_strava_access_token,
 )
 from trip_api.summit_names import current_summit_names
 from trip_api.vault_sync import (
@@ -65,11 +68,7 @@ _RATE_LIMIT_BACKOFF_SECONDS = 60
 
 
 class StravaUpstreamError(RuntimeError):
-    """Raised when Strava upstream returns an unexpected status or redirect."""
-
-
-def _oauth_aad(user_id: uuid.UUID) -> bytes:
-    return f"oauth:{user_id}:strava".encode()
+    pass
 
 
 def _default_sync_http_client() -> httpx.Client:
@@ -187,72 +186,26 @@ def _refresh_access_token_if_needed(
     client_factory: Callable[[], httpx.Client],
     current_time: datetime,
 ) -> str | None:
-    key = settings.decoded_encryption_key
-    aad = _oauth_aad(user_id)
-    access_token: str = decrypt_secret(conn.access_token_enc, key, aad=aad)
-
-    if ensure_utc(conn.expires_at) > current_time + timedelta(seconds=60):
-        return access_token
-
-    if not settings.strava_client_id or not settings.strava_client_secret:
+    try:
+        return ensure_valid_strava_access_token(
+            db=db,
+            conn=conn,
+            user_id=user_id,
+            settings=settings,
+            client_factory=client_factory,
+            now=current_time,
+        )
+    except StravaCredentialsUnsetError:
         logger.warning(
             "Skipping Strava token refresh for connection %s: client credentials unset",
             conn.id,
         )
         return None
-
-    dialect = db.get_bind().dialect.name
-    stmt = (
-        select(OAuthConnection)
-        .where(OAuthConnection.id == conn.id)
-        .execution_options(populate_existing=True)
-    )
-    if dialect == "postgresql":
-        stmt = stmt.with_for_update()
-    locked_conn = db.scalar(stmt) or conn
-
-    if ensure_utc(locked_conn.expires_at) > current_time + timedelta(seconds=60):
-        return str(decrypt_secret(locked_conn.access_token_enc, key, aad=aad))
-
-    refresh_token: str = decrypt_secret(locked_conn.refresh_token_enc, key, aad=aad)
-    resp = _strava_sync_request(
-        client_factory,
-        settings,
-        "POST",
-        "/oauth/token",
-        data={
-            "client_id": settings.strava_client_id,
-            "client_secret": settings.strava_client_secret,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        },
-    )
-    if resp.status_code != 200:
-        raise StravaUpstreamError(
-            f"Failed to refresh Strava access token (status={resp.status_code})"
-        )
-
-    payload = resp.json()
-    if (
-        not isinstance(payload, dict)
-        or "access_token" not in payload
-        or "expires_at" not in payload
-    ):
-        raise StravaUpstreamError("Malformed Strava token refresh response")
-
-    new_access = str(payload["access_token"])
-    new_refresh = str(payload.get("refresh_token") or refresh_token)
-    expires_epoch = int(payload["expires_at"])
-
-    locked_conn.access_token_enc = encrypt_secret(new_access, key, aad=aad)
-    locked_conn.refresh_token_enc = encrypt_secret(new_refresh, key, aad=aad)
-    locked_conn.expires_at = datetime.fromtimestamp(expires_epoch, tz=UTC)
-    db.commit()
-    return new_access
+    except StravaOAuthError as exc:
+        raise StravaUpstreamError(str(exc)) from exc
 
 
 def _is_rate_limited(headers: Mapping[str, str]) -> bool:
-    """Inspect Strava X-ReadRateLimit-* or X-RateLimit-* headers for backpressure."""
     lower = {k.lower(): v for k, v in headers.items()}
     usage_raw = lower.get("x-readratelimit-usage") or lower.get("x-ratelimit-usage")
     limit_raw = lower.get("x-readratelimit-limit") or lower.get("x-ratelimit-limit")
@@ -273,7 +226,6 @@ def cluster_activity_day_index(
     project_id: uuid.UUID,
     started_at: datetime | None,
 ) -> int:
-    """Assign a multi-day `day_index` (1..365) by clustering stage start calendar dates."""
     if started_at is None:
         return 1
     target_date = ensure_utc(started_at).date()
@@ -320,7 +272,6 @@ def reap_exhausted_ingest_jobs(
     max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
     now: datetime | None = None,
 ) -> int:
-    """Transition eligible poison IngestJobs at or above `max_attempts` to `failed`."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     stmt = select(IngestJob).where(
         _eligible_ingest_condition(current_time),
@@ -348,7 +299,6 @@ def count_pending_ingest_jobs(
     max_attempts: int = _DEFAULT_MAX_ATTEMPTS,
     now: datetime | None = None,
 ) -> int:
-    """Count eligible IngestJobs for dry-run reporting without mutating state."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     stmt = (
         select(IngestJob.id)
@@ -472,7 +422,6 @@ def process_pending_ingest_jobs(
     http_client_factory: Callable[[], httpx.Client] | None = None,
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """Drain queued Strava webhook `ingest_jobs` honoring rate limits and multi-day clustering."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     client_factory = http_client_factory or _default_sync_http_client
 
@@ -826,8 +775,6 @@ def process_pending_ingest_jobs(
                 continue
 
             if existing_stage is not None:
-                # Refresh the canonical Strava record, never the project stage:
-                # that stage may have been renamed, trimmed, or split locally.
                 mirror_stage_to_vault(
                     db,
                     user_id=conn.user_id,
@@ -1013,7 +960,6 @@ def replay_outdated_silver_stages(
     batch_size: int = 50,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Deterministically replay immutable Bronze -> Silver+caches for outdated `etl_version`."""
     outdated = list(
         db.scalars(
             select(Stage)
