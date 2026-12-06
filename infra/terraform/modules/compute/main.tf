@@ -1040,7 +1040,7 @@ resource "aws_ecs_task_definition" "dbt" {
       command = [
         "python",
         "-c",
-        "from pathlib import Path; from trip_airflow.dbt_gold import discover_silver_parquets, materialize_gold_marts, validate_gold_marts; from trip_airflow.runtime import open_runtime; rt = open_runtime().__enter__(); disc = discover_silver_parquets(rt.store); res = materialize_gold_marts(rt.store) if disc.get('silver_count', 0) > 0 else None; validate_gold_marts(expected_stage_count=res['silver_count']) if res else None; rt.store.put_bytes('gold/trip_analytics.duckdb', Path('/tmp/gold/trip_analytics.duckdb').read_bytes(), content_type='application/octet-stream') if res else None",
+        "from trip_airflow.dbt_gold import discover_silver_parquets, materialize_gold_marts, validate_gold_marts; from trip_airflow.runtime import open_runtime; rt = open_runtime().__enter__(); disc = discover_silver_parquets(rt.store); res = materialize_gold_marts(rt.store) if disc.get('silver_count', 0) > 0 else None; validate_gold_marts(expected_stage_count=res['silver_count']) if res else None",
       ]
 
       linuxParameters = {

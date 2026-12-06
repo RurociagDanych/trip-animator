@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from trip_object_store import ObjectStore, S3ObjectStore
+from trip_object_store import GOLD_DUCKDB_KEY, ObjectStore, S3ObjectStore
 from trip_telemetry import SummitNamesLoader, run_dbt_gold_build, summit_names_loader
 
 from trip_airflow.runtime import resolve_gold_output_dir
@@ -147,6 +147,8 @@ def materialize_gold_marts(
 ) -> dict[str, Any]:
     """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and atomically swap DB.
 
+    With an S3 store the swapped DB is then uploaded to `GOLD_DUCKDB_KEY` by streaming upload.
+
     The Climb models read the Summit Names file of the current Marked Trails build; the task
     waits for the loader to download it once into its local cache. Without
     `MARKED_TRAILS_BASE_URL`, a published build or a file in it, Climbs get no Summit Names and
@@ -178,7 +180,7 @@ def materialize_gold_marts(
                 seeded_existing = False
         elif isinstance(store, S3ObjectStore):
             try:
-                seed_bytes = store.get_bytes("gold/trip_analytics.duckdb")
+                seed_bytes = store.get_bytes(GOLD_DUCKDB_KEY)
                 (tmp_gold_dir / "trip_analytics.duckdb").write_bytes(seed_bytes)
                 seeded_existing = True
             except FileNotFoundError:
@@ -241,6 +243,11 @@ def materialize_gold_marts(
             if staged_swap.exists():
                 staged_swap.unlink(missing_ok=True)
             raise
+
+    # Without a shared volume the API reads Gold only from S3, so a build that is not
+    # uploaded would leave it serving a stale DB. Upload failures must fail the task.
+    if isinstance(store, S3ObjectStore):
+        store.put_file(GOLD_DUCKDB_KEY, target_db)
 
     return {
         "status": "success",

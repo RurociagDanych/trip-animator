@@ -88,6 +88,7 @@ def test_incremental_dbt_gold_delta_cache_and_new_marts(
     run2 = materialize_gold_marts(airflow_harness.store, gold_dir=airflow_harness.gold_dir)
     assert run2["downloaded_count"] == 0
     assert run2["cached_count"] == 1
+    assert not object_exists(airflow_harness.store, "gold/trip_analytics.duckdb")
 
     validated = validate_gold_marts(gold_dir=airflow_harness.gold_dir, expected_stage_count=1)
     assert validated["validated"] is True
@@ -398,6 +399,19 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
         def __init__(self) -> None:
             self.objects: dict[str, bytes] = {stage1.silver_object_key: silver_bytes}
             self.gold_get_calls = 0
+            self.uploads: list[tuple[str, str, bytes]] = []
+            self.upload_error: Exception | None = None
+
+        def upload_file(
+            self,
+            Filename: str,
+            Bucket: str,
+            Key: str,
+            **_: Any,  # noqa: N803
+        ) -> None:
+            if self.upload_error is not None:
+                raise self.upload_error
+            self.uploads.append((Bucket, Key, Path(Filename).read_bytes()))
 
         def get_paginator(self, op_name: str) -> _FakePaginator:
             assert op_name == "list_objects_v2"
@@ -424,13 +438,19 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
     res1 = materialize_gold_marts(s3_store, gold_dir=ephemeral_gold_1)
     assert res1["silver_count"] == 1
     assert fake_client.gold_get_calls == 1
+    built_1 = (ephemeral_gold_1 / "trip_analytics.duckdb").read_bytes()
+    assert fake_client.uploads == [("trip-test", "gold/trip_analytics.duckdb", built_1)]
 
-    fake_client.objects["gold/trip_analytics.duckdb"] = (
-        ephemeral_gold_1 / "trip_analytics.duckdb"
-    ).read_bytes()
+    fake_client.objects["gold/trip_analytics.duckdb"] = built_1
+    fake_client.uploads.clear()
     ephemeral_gold_2 = tmp_path / "ephemeral_run_2"
     res2 = materialize_gold_marts(s3_store, gold_dir=ephemeral_gold_2)
     assert res2["silver_count"] == 1
     assert fake_client.gold_get_calls == 2
     validated = validate_gold_marts(gold_dir=ephemeral_gold_2, expected_stage_count=1)
     assert validated["validated"] is True
+    assert len(fake_client.uploads) == 1
+
+    fake_client.upload_error = OSError("upload refused")
+    with pytest.raises(OSError, match="upload refused"):
+        materialize_gold_marts(s3_store, gold_dir=tmp_path / "ephemeral_run_3")
