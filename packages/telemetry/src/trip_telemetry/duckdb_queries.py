@@ -810,6 +810,11 @@ class DbtBuildError(RuntimeError):
         or in a test of a column the model added; a rebuild from scratch fixes that. Without any
         failed node dbt did not get to run the project (compile error, crash), which a rebuild
         does not change.
+
+        The match on the message is a trade-off, as dbt gives no structured code. It is too
+        broad for a SQL bug that DuckDB reports as a Binder error (one pointless rebuild, which
+        fails the same way), and too narrow for drift that DuckDB reports otherwise, such as a
+        Conversion Error after a column type change, which then fails the task.
         """
         return bool(self.failures) and all(
             f.status == "error" and _DBT_SCHEMA_DRIFT_RE.search(f.message) is not None
