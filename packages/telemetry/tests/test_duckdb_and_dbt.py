@@ -495,7 +495,12 @@ def test_dbt_gold_build_accepts_a_stage_without_elevation(tmp_path: Path) -> Non
             " WHERE stage_id = 'stage-no-ele'"
         ).fetchall()
         assert splits
-        assert all(d > 0.0 and g == 0.0 and loss == 0.0 for d, g, loss in splits)
+        assert all(d > 0.0 and g is None and loss is None for d, g, loss in splits)
+        with_ele = con.execute(
+            "SELECT elev_gain_m, elev_loss_m FROM fct_splits WHERE stage_id = 'stage-with-ele'"
+        ).fetchall()
+        assert with_ele
+        assert all(g is not None and loss is not None for g, loss in with_ele)
     finally:
         con.close()
 
