@@ -889,7 +889,7 @@ def test_dbt_build_error_names_the_failed_data_test(
 @pytest.mark.parametrize(
     ("results", "fixable"),
     [
-        ([], True),
+        ([], False),
         ([{"unique_id": "model.p.m", "status": "error", "message": "Binder Error: x"}], True),
         ([{"unique_id": "model.p.m", "status": "error", "message": "Parser Error: x"}], False),
         (

@@ -142,6 +142,19 @@ def _summit_names_from_env() -> SummitNamesLoader:
     )
 
 
+def _seeded_db_problem(db_path: Path) -> str | None:
+    """Return why the DuckDB file cannot be opened and checkpointed, or None when it can."""
+    try:
+        con = duckdb.connect(str(db_path))
+        try:
+            con.execute("CHECKPOINT;")
+        finally:
+            con.close()
+    except duckdb.Error as exc:
+        return str(exc)
+    return None
+
+
 def materialize_gold_marts(
     store: ObjectStore,
     *,
@@ -201,6 +214,20 @@ def materialize_gold_marts(
             logger.warning(
                 "No Summit Names build could be loaded; the stored Summit Names stay as they are"
             )
+        seeded_db = tmp_gold_dir / "trip_analytics.duckdb"
+        # A database that cannot be opened is not worth an incremental attempt; with the stored
+        # Summit Names pending a full refresh would drop them, so dbt gets to fail on its own.
+        full_refresh = False
+        if seeded_existing and not names.pending:
+            cause = _seeded_db_problem(seeded_db)
+            if cause is not None:
+                logger.warning(
+                    "Seeded Gold DuckDB is not usable, running a full refresh: %s", cause
+                )
+                seeded_db.unlink(missing_ok=True)
+                seeded_db.with_name(seeded_db.name + ".wal").unlink(missing_ok=True)
+                seeded_existing = False
+                full_refresh = True
         try:
             run_dbt_gold_build(
                 silver_glob,
@@ -209,6 +236,7 @@ def materialize_gold_marts(
                 summit_names_path=summit_names_path,
                 summit_names_build_id=summit_names_build_id,
                 summit_names_keep_stored=names.pending,
+                full_refresh=full_refresh,
                 timeout_seconds=timeout_seconds,
             )
         except DbtBuildError as exc:

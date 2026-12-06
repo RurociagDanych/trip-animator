@@ -799,9 +799,11 @@ class DbtBuildError(RuntimeError):
         A data assertion that fails (status `fail`) or an error that is not schema drift is a
         problem of the data or the SQL, which a clean rebuild reproduces. A Binder or Catalog
         error is drift between the stored tables and the models, whether it surfaces in a model
-        or in a test of a column the model added; a rebuild from scratch fixes that.
+        or in a test of a column the model added; a rebuild from scratch fixes that. Without any
+        failed node dbt did not get to run the project (compile error, crash), which a rebuild
+        does not change.
         """
-        return all(
+        return bool(self.failures) and all(
             f.status == "error" and _DBT_SCHEMA_DRIFT_RE.search(f.message) is not None
             for f in self.failures
         )
