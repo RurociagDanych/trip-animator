@@ -1851,6 +1851,9 @@ def mirror_stage_to_vault(
             )
             vault_act.tile_precision = "full_stream"
             vault_act.synced_at = now_utc
+        # A catalog-first Strava activity can be missing its local reusable
+        # source pointer. Attach only an untrimmed, unsplit Strava import from
+        # the same owner; project edits/copies are not canonical provenance.
         if (
             vault_act.source_stage_id is None
             and vault_act.user_id == user_id
@@ -2053,6 +2056,7 @@ def backfill_user_stages_to_vault(
         db.scalars(select(VaultActivity.id).where(VaultActivity.user_id == user_id)).all()
     )
 
+    # Phase 1: Read Silver Parquets from ObjectStore outside any DB write lock.
     for st in stages:
         if any(
             warning.get("code") == "vault_canonical_excluded_split_segment"
