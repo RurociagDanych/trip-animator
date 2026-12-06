@@ -278,3 +278,60 @@ def test_stream_render_events_runs_db_io_off_event_loop(make_harness: HarnessFac
 
     assert sse_tids
     assert loop_tid not in sse_tids
+
+
+def test_strava_import_rate_limits_run_off_event_loop(make_harness: HarnessFactory) -> None:
+    h = make_harness()
+    h.create_user("strava-rl-nonblocking@example.com", password="correct-horse-battery-staple")
+    rate_limit_threads: list[int] = []
+
+    def _before_cursor_execute(
+        conn: Any,
+        cursor: Any,
+        statement: Any,
+        parameters: Any,
+        context: Any,
+        executemany: Any,
+    ) -> None:
+        if "rate_limits" in str(statement):
+            rate_limit_threads.append(threading.get_ident())
+
+    event.listen(h.engine, "before_cursor_execute", _before_cursor_execute)
+
+    async def _exercise() -> tuple[int, list[int]]:
+        loop_tid = threading.get_ident()
+        transport = httpx.ASGITransport(app=h.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            login_resp = await client.post(
+                "/api/v1/auth/login",
+                json={
+                    "email": "strava-rl-nonblocking@example.com",
+                    "password": "correct-horse-battery-staple",
+                },
+            )
+            assert login_resp.status_code == 200
+            headers = {"X-CSRF-Token": str(login_resp.json()["csrf_token"])}
+            project = await client.post("/api/v1/projects", json={"title": "RL"}, headers=headers)
+            project_id = project.json()["id"]
+
+            rate_limit_threads.clear()
+            calls = [
+                ("/api/v1/strava/import-all", {}),
+                (f"/api/v1/projects/{project_id}/import-strava", {"activity_id": 1}),
+                (
+                    f"/api/v1/projects/{project_id}/import-strava/batch",
+                    {"items": [{"activity_id": 1}]},
+                ),
+            ]
+            for path, payload in calls:
+                resp = await client.post(path, json=payload, headers=headers)
+                assert resp.status_code == 400
+            return loop_tid, list(rate_limit_threads)
+
+    try:
+        loop_tid, tids = asyncio.run(_exercise())
+    finally:
+        event.remove(h.engine, "before_cursor_execute", _before_cursor_execute)
+
+    assert len(tids) >= 3
+    assert loop_tid not in tids

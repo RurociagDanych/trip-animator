@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
@@ -453,7 +454,8 @@ async def strava_import_all(
         else None
     )
 
-    check_rate_limit(
+    await asyncio.to_thread(
+        check_rate_limit,
         db,
         bucket_key=f"strava_import:{auth.user.id}",
         limit=settings.rate_limit_strava_import_max,
@@ -972,7 +974,8 @@ async def import_strava_activity(
     store: StoreDep,
 ) -> StageOut:
     project = get_owned_project(db, project_id, auth.user.id)
-    check_rate_limit(
+    await asyncio.to_thread(
+        check_rate_limit,
         db,
         bucket_key=f"strava_import:{auth.user.id}",
         limit=settings.rate_limit_strava_import_max,
@@ -1028,7 +1031,8 @@ async def import_strava_activities_batch(
     store: StoreDep,
 ) -> StravaBatchImportOut:
     project = get_owned_project(db, project_id, auth.user.id)
-    check_rate_limit(
+    await asyncio.to_thread(
+        check_rate_limit,
         db,
         bucket_key=f"strava_import:{auth.user.id}",
         limit=settings.rate_limit_strava_import_max,
