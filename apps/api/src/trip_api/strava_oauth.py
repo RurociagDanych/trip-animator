@@ -5,7 +5,7 @@ import logging
 import threading
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
@@ -62,12 +62,42 @@ class _ConnectionSnapshot:
     expires_at: datetime
 
 
+def _resolve_future(fut: asyncio.Future[None]) -> None:
+    if not fut.done():
+        fut.set_result(None)
+
+
 @dataclass
 class _RefreshFlight:
     done: threading.Event
     access_token: str | None = None
     snapshot: _ConnectionSnapshot | None = None
     error: Exception | None = None
+    _waiters_lock: threading.Lock = field(default_factory=threading.Lock)
+    _async_waiters: list[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]]] = field(
+        default_factory=list
+    )
+
+    def add_async_waiter(self) -> asyncio.Future[None]:
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[None] = loop.create_future()
+        with self._waiters_lock:
+            if self.done.is_set():
+                fut.set_result(None)
+            else:
+                self._async_waiters.append((loop, fut))
+        return fut
+
+    def complete(self) -> None:
+        with self._waiters_lock:
+            self.done.set()
+            waiters = self._async_waiters
+            self._async_waiters = []
+        for loop, fut in waiters:
+            try:
+                loop.call_soon_threadsafe(_resolve_future, fut)
+            except RuntimeError:
+                continue
 
 
 _INFLIGHT_LOCK = threading.Lock()
@@ -182,7 +212,7 @@ def _release_flight(conn_id: uuid.UUID, flight: _RefreshFlight) -> None:
     with _INFLIGHT_LOCK:
         if _INFLIGHT.get(conn_id) is flight:
             _INFLIGHT.pop(conn_id, None)
-    flight.done.set()
+    flight.complete()
 
 
 def _parse_refresh_response(
@@ -264,6 +294,15 @@ def _clone_flight_error(exc: Exception) -> Exception:
     if isinstance(exc, StravaOAuthError):
         return StravaOAuthError(message)
     return StravaTransientError(message or "In-flight Strava token refresh failed")
+
+
+async def _await_flight(flight: _RefreshFlight) -> bool:
+    fut = flight.add_async_waiter()
+    try:
+        await asyncio.wait_for(fut, timeout=_SINGLEFLIGHT_WAIT_SECONDS)
+    except TimeoutError:
+        return False
+    return True
 
 
 def _resolve_waiter_result(
@@ -467,7 +506,7 @@ async def aensure_valid_strava_access_token(
 
     flight, is_leader = _acquire_flight(snap.conn_id)
     if not is_leader:
-        finished = await asyncio.to_thread(flight.done.wait, _SINGLEFLIGHT_WAIT_SECONDS)
+        finished = await _await_flight(flight)
         token, result_snap = await asyncio.to_thread(
             _resolve_waiter_result,
             db=db,

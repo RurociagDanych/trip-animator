@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -10,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
+import trip_api.strava_oauth as strava_oauth
 from sqlalchemy import event
 
 if TYPE_CHECKING:
@@ -745,3 +747,57 @@ def test_singleflight_leader_cancellation_raises_transient_error_to_waiter(
             await waiter_task
 
     asyncio.run(_run())
+
+
+def test_async_waiters_do_not_starve_leader_on_tiny_default_executor(
+    make_harness: HarnessFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_public_getaddrinfo)
+    monkeypatch.setattr(strava_oauth, "_SINGLEFLIGHT_WAIT_SECONDS", 4.0)
+    harness = make_harness()
+    user = harness.create_user("tiny-executor@example.com")
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    _seed_connection(harness, user.id, expires_at=now - timedelta(minutes=5))
+
+    async def _run() -> float:
+        loop = asyncio.get_running_loop()
+        loop.set_default_executor(ThreadPoolExecutor(max_workers=2))
+        leader_entered = asyncio.Event()
+
+        async def _slow_handler(_request: httpx.Request) -> httpx.Response:
+            leader_entered.set()
+            await asyncio.sleep(0.4)
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "tiny-access",
+                    "refresh_token": "tiny-refresh",
+                    "expires_at": int((now + timedelta(hours=6)).timestamp()),
+                },
+            )
+
+        transport = httpx.MockTransport(_slow_handler)
+        async_factory = lambda: httpx.AsyncClient(  # noqa: E731
+            transport=transport, follow_redirects=False
+        )
+
+        async def _call() -> str:
+            with harness.session_factory() as db:
+                return await aensure_valid_strava_access_token(
+                    db=db,
+                    settings=harness.settings,
+                    client_factory=async_factory,
+                    user_id=user.id,
+                    now=now,
+                )
+
+        started = time.monotonic()
+        leader = asyncio.create_task(_call())
+        await asyncio.wait_for(leader_entered.wait(), timeout=5.0)
+        waiters = [asyncio.create_task(_call()) for _ in range(2)]
+        tokens = await asyncio.gather(leader, *waiters)
+        assert tokens == ["tiny-access"] * 3
+        return time.monotonic() - started
+
+    assert asyncio.run(_run()) < 2.0
