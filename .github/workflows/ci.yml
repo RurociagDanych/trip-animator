@@ -143,14 +143,14 @@ jobs:
           silver_dir = base_dir / "silver"
           resolve_ref_data_dir(base_dir / "ref", ensure_exists=True)
 
-          def make_track(base_dt: datetime, lat0: float, lon0: float, *, include_dwell: bool) -> ParsedTrack:
+          def make_track(base_dt: datetime, lat0: float, lon0: float, *, include_dwell: bool, with_elevation: bool = True) -> ParsedTrack:
               pts: list[TrackPoint] = []
               for i in range(20):
                   pts.append(
                       TrackPoint(
                           lat=lat0 + i * 0.0012,
                           lon=lon0 + i * 0.0004,
-                          elev_m=1000.0 + i * 10.0,
+                          elev_m=1000.0 + i * 10.0 if with_elevation else None,
                           ts_utc=base_dt + timedelta(seconds=i * 60),
                           hr_bpm=140 + (i % 15),
                           cadence=85,
@@ -177,7 +177,7 @@ jobs:
                   point_count=len(pts),
                   segment_count=2,
                   has_timestamps=True,
-                  has_elevation=True,
+                  has_elevation=with_elevation,
               )
 
           df1, _ = build_silver_dataframe(
@@ -190,8 +190,20 @@ jobs:
               trip_id="trip-ci",
               stage_id="stage-ci-2",
           )
+          df3, _ = build_silver_dataframe(
+              make_track(
+                  datetime(2024, 7, 3, 8, 0, 0, tzinfo=UTC),
+                  0.320,
+                  0.540,
+                  include_dwell=False,
+                  with_elevation=False,
+              ),
+              trip_id="trip-ci",
+              stage_id="stage-ci-3-no-elevation",
+          )
           write_silver_parquet(df1, silver_dir / "stage-ci-1.parquet")
           write_silver_parquet(df2, silver_dir / "stage-ci-2.parquet")
+          write_silver_parquet(df3, silver_dir / "stage-ci-3-no-elevation.parquet")
           ' "${dbt_ci_dir}"
       - name: dbt parse
         run: uv run dbt parse --project-dir dbt --profiles-dir dbt

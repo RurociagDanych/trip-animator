@@ -15,7 +15,12 @@ from typing import Any
 
 import duckdb
 from trip_object_store import GOLD_DUCKDB_KEY, ObjectStore, S3ObjectStore
-from trip_telemetry import SummitNamesLoader, run_dbt_gold_build, summit_names_loader
+from trip_telemetry import (
+    DbtBuildError,
+    SummitNamesLoader,
+    run_dbt_gold_build,
+    summit_names_loader,
+)
 
 from trip_airflow.runtime import resolve_gold_output_dir
 from trip_airflow.storage_helpers import list_object_keys
@@ -137,6 +142,19 @@ def _summit_names_from_env() -> SummitNamesLoader:
     )
 
 
+def _seeded_db_problem(db_path: Path) -> str | None:
+    """Return why the DuckDB file cannot be opened and checkpointed, or None when it can."""
+    try:
+        con = duckdb.connect(str(db_path))
+        try:
+            con.execute("CHECKPOINT;")
+        finally:
+            con.close()
+    except duckdb.Error as exc:
+        return str(exc)
+    return None
+
+
 def materialize_gold_marts(
     store: ObjectStore,
     *,
@@ -196,6 +214,20 @@ def materialize_gold_marts(
             logger.warning(
                 "No Summit Names build could be loaded; the stored Summit Names stay as they are"
             )
+        seeded_db = tmp_gold_dir / "trip_analytics.duckdb"
+        # A database that cannot be opened is not worth an incremental attempt; with the stored
+        # Summit Names pending a full refresh would drop them, so dbt gets to fail on its own.
+        full_refresh = False
+        if seeded_existing and not names.pending:
+            cause = _seeded_db_problem(seeded_db)
+            if cause is not None:
+                logger.warning(
+                    "Seeded Gold DuckDB is not usable, running a full refresh: %s", cause
+                )
+                seeded_db.unlink(missing_ok=True)
+                seeded_db.with_name(seeded_db.name + ".wal").unlink(missing_ok=True)
+                seeded_existing = False
+                full_refresh = True
         try:
             run_dbt_gold_build(
                 silver_glob,
@@ -204,12 +236,19 @@ def materialize_gold_marts(
                 summit_names_path=summit_names_path,
                 summit_names_build_id=summit_names_build_id,
                 summit_names_keep_stored=names.pending,
+                full_refresh=full_refresh,
                 timeout_seconds=timeout_seconds,
             )
-        except RuntimeError:
-            if not seeded_existing or names.pending:
+        except DbtBuildError as exc:
+            # Only drift between the seeded DB and the models is worth a rebuild; a failed data
+            # test would fail again after a full refresh and hide which test it was.
+            if not seeded_existing or names.pending or not exc.fixable_by_full_refresh:
                 raise
-            # Schema drift or WAL mismatch on pre-existing DB: retry clean full refresh
+            logger.warning(
+                "Seeded Gold DuckDB is not usable for an incremental run, retrying with a full "
+                "refresh: %s",
+                "; ".join(f"{f.unique_id}: {f.drift_line}" for f in exc.failures),
+            )
             (tmp_gold_dir / "trip_analytics.duckdb").unlink(missing_ok=True)
             run_dbt_gold_build(
                 silver_glob,
