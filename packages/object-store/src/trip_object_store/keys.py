@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+# Shared by the Airflow Gold publisher and the API Gold sync so both address one object.
+GOLD_DUCKDB_KEY = "gold/trip_analytics.duckdb"
+
 
 class UnsafeKeyError(ValueError):
     """Raised when an object key or prefix is empty, traverses upward or is malformed."""

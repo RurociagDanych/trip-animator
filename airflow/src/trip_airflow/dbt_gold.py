@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
-from trip_object_store import ObjectStore, S3ObjectStore
+from trip_object_store import GOLD_DUCKDB_KEY, ObjectStore, S3ObjectStore
 from trip_telemetry import SummitNamesLoader, run_dbt_gold_build, summit_names_loader
 
 from trip_airflow.runtime import resolve_gold_output_dir
@@ -144,6 +144,7 @@ def materialize_gold_marts(
     dbt_project_dir: Path | None = None,
     timeout_seconds: float = 120.0,
     summit_names: SummitNamesLoader | None = None,
+    gold_key: str = GOLD_DUCKDB_KEY,
 ) -> dict[str, Any]:
     """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and atomically swap DB.
 
@@ -178,8 +179,7 @@ def materialize_gold_marts(
                 seeded_existing = False
         elif isinstance(store, S3ObjectStore):
             try:
-                seed_bytes = store.get_bytes("gold/trip_analytics.duckdb")
-                (tmp_gold_dir / "trip_analytics.duckdb").write_bytes(seed_bytes)
+                store.get_file(gold_key, tmp_gold_dir / "trip_analytics.duckdb")
                 seeded_existing = True
             except FileNotFoundError:
                 seeded_existing = False
@@ -250,6 +250,24 @@ def materialize_gold_marts(
         "downloaded_count": downloaded,
         "cached_count": reused,
     }
+
+
+def publish_gold_duckdb(
+    store: ObjectStore,
+    *,
+    key: str = GOLD_DUCKDB_KEY,
+    gold_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Upload the validated Gold DuckDB to `key` when the store is S3; local stores are a no-op."""
+    target_db = resolve_gold_output_dir(gold_dir) / "trip_analytics.duckdb"
+    if not target_db.is_file():
+        raise FileNotFoundError(f"Gold DuckDB not found at {target_db}")
+    # Without a shared volume the API reads Gold only from S3, so a build that is not
+    # uploaded would leave it serving a stale DB. Upload failures must fail the task.
+    if isinstance(store, S3ObjectStore):
+        store.put_file(key, target_db)
+        return {"published": True, "key": key}
+    return {"published": False}
 
 
 def validate_gold_marts(

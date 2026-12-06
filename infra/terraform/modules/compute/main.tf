@@ -663,6 +663,13 @@ data "aws_iam_policy_document" "dbt_task_s3" {
   }
 
   statement {
+    sid       = "AbortGoldMultipartUploads"
+    effect    = "Allow"
+    actions   = ["s3:AbortMultipartUpload"]
+    resources = ["${local.objects_bucket_arn}/gold/*"]
+  }
+
+  statement {
     sid    = "UseObjectsKmsViaS3"
     effect = "Allow"
     actions = [
@@ -1040,7 +1047,7 @@ resource "aws_ecs_task_definition" "dbt" {
       command = [
         "python",
         "-c",
-        "from pathlib import Path; from trip_airflow.dbt_gold import discover_silver_parquets, materialize_gold_marts, validate_gold_marts; from trip_airflow.runtime import open_runtime; rt = open_runtime().__enter__(); disc = discover_silver_parquets(rt.store); res = materialize_gold_marts(rt.store) if disc.get('silver_count', 0) > 0 else None; validate_gold_marts(expected_stage_count=res['silver_count']) if res else None; rt.store.put_bytes('gold/trip_analytics.duckdb', Path('/tmp/gold/trip_analytics.duckdb').read_bytes(), content_type='application/octet-stream') if res else None",
+        "from trip_airflow.dbt_gold import discover_silver_parquets, materialize_gold_marts, publish_gold_duckdb, validate_gold_marts; from trip_airflow.runtime import open_runtime; rt = open_runtime().__enter__(); disc = discover_silver_parquets(rt.store); res = materialize_gold_marts(rt.store, gold_key=rt.settings.gold_s3_key) if disc.get('silver_count', 0) > 0 else None; validate_gold_marts(expected_stage_count=res['silver_count']) if res else None; publish_gold_duckdb(rt.store, key=rt.settings.gold_s3_key) if res else None",
       ]
 
       linuxParameters = {

@@ -13,6 +13,9 @@ from trip_airflow.dbt_gold import (
     materialize_gold_marts as materialize_gold_marts_fn,
 )
 from trip_airflow.dbt_gold import (
+    publish_gold_duckdb as publish_gold_duckdb_fn,
+)
+from trip_airflow.dbt_gold import (
     validate_gold_marts as validate_gold_marts_fn,
 )
 from trip_airflow.runtime import open_runtime
@@ -45,18 +48,23 @@ def trip_dbt_gold_pipeline() -> None:
     @task
     def materialize_gold_marts() -> dict[str, Any]:
         with open_runtime() as rt:
-            return materialize_gold_marts_fn(rt.store)
+            return materialize_gold_marts_fn(rt.store, gold_key=rt.settings.gold_s3_key)
 
     @task
     def validate_gold_marts(materialize_result: dict[str, Any]) -> dict[str, Any]:
         expected = int(materialize_result["silver_count"])
         return validate_gold_marts_fn(expected_stage_count=expected)
 
+    @task
+    def publish_gold_duckdb(_: dict[str, Any]) -> dict[str, Any]:
+        with open_runtime() as rt:
+            return publish_gold_duckdb_fn(rt.store, key=rt.settings.gold_s3_key)
+
     discovery = discover_silver_parquets()
     gate = has_silver_parquets(discovery)
     materialized = materialize_gold_marts()
     gate >> materialized
-    validate_gold_marts(materialized)
+    publish_gold_duckdb(validate_gold_marts(materialized))
 
 
 trip_dbt_gold_pipeline()

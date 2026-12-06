@@ -63,6 +63,7 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
         "has_silver_parquets",
         "materialize_gold_marts",
         "validate_gold_marts",
+        "publish_gold_duckdb",
     }
     assert gold_dag.get_task("discover_silver_parquets").downstream_task_ids == {
         "has_silver_parquets"
@@ -73,6 +74,7 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     assert gold_dag.get_task("materialize_gold_marts").downstream_task_ids == {
         "validate_gold_marts"
     }
+    assert gold_dag.get_task("validate_gold_marts").downstream_task_ids == {"publish_gold_duckdb"}
 
     strava_dag = dagbag.dags["trip_strava_incremental_sync"]
     assert str(strava_dag.schedule) == "* * * * *"
