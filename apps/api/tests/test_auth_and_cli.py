@@ -961,9 +961,12 @@ def test_create_db_engine_applies_pool_params_on_postgres_and_skips_sqlite(
 
     recorded: list[tuple[str, dict[str, Any]]] = []
 
+    class _FakeEngine:
+        pass
+
     def fake_create_engine(url: str, **kwargs: Any) -> Any:
         recorded.append((url, kwargs))
-        return object()
+        return _FakeEngine()
 
     monkeypatch.setattr(db_mod, "create_engine", fake_create_engine)
 
