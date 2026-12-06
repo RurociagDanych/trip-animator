@@ -52,11 +52,14 @@ from trip_api.schemas import (
 )
 from trip_api.security import (
     SsrfBlockedError,
-    decrypt_secret,
-    encrypt_secret,
     validate_outbound_url,
 )
 from trip_api.services import materialize_silver_parquet
+from trip_api.strava_oauth import (
+    StravaOAuthError,
+    StravaTransientError,
+    ensure_valid_strava_access_token,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -131,10 +134,6 @@ class UpsertActivityResult:
     created: bool
     has_gps: bool
     tiles_computed: bool
-
-
-def _oauth_aad(user_id: uuid.UUID) -> bytes:
-    return f"oauth:{user_id}:strava".encode()
 
 
 def _default_http_client() -> httpx.Client:
@@ -324,54 +323,19 @@ def _get_valid_access_token_unlocked(
     client_factory: Callable[[], httpx.Client],
     now: datetime,
 ) -> str:
-    """Return a valid Strava access token without holding Postgres locks across HTTP I/O."""
-    key = settings.decoded_encryption_key
-    aad = _oauth_aad(conn.user_id)
-    now_utc = ensure_utc(now)
-
-    if ensure_utc(conn.expires_at) > now_utc + timedelta(seconds=60):
-        return decrypt_secret(conn.access_token_enc, key, aad=aad)
-
-    if not settings.strava_client_id or not settings.strava_client_secret:
-        raise VaultSyncUpstreamError("Strava client credentials are not configured")
-
-    refresh_token = decrypt_secret(conn.refresh_token_enc, key, aad=aad)
-    resp = _strava_vault_request(
-        client_factory,
-        settings,
-        "POST",
-        "/oauth/token",
-        data={
-            "client_id": settings.strava_client_id,
-            "client_secret": settings.strava_client_secret,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        },
-    )
-    if resp.status_code != 200:
-        raise VaultSyncUpstreamError(
-            f"Failed to refresh Strava access token (status={resp.status_code})"
+    """Return a valid Strava access token; a refresh holds no row locks across HTTP I/O."""
+    try:
+        return ensure_valid_strava_access_token(
+            db=db,
+            conn=conn,
+            settings=settings,
+            client_factory=client_factory,
+            now=now,
         )
-
-    payload = resp.json()
-    if (
-        not isinstance(payload, dict)
-        or "access_token" not in payload
-        or "expires_at" not in payload
-    ):
-        raise VaultSyncUpstreamError("Malformed Strava token refresh response")
-
-    new_access = str(payload["access_token"])
-    new_refresh = str(payload.get("refresh_token") or refresh_token)
-    expires_epoch = int(payload["expires_at"])
-
-    refreshed_conn = db.get(OAuthConnection, conn.id)
-    if refreshed_conn is not None:
-        refreshed_conn.access_token_enc = encrypt_secret(new_access, key, aad=aad)
-        refreshed_conn.refresh_token_enc = encrypt_secret(new_refresh, key, aad=aad)
-        refreshed_conn.expires_at = datetime.fromtimestamp(expires_epoch, tz=UTC)
-        db.commit()
-    return new_access
+    except StravaTransientError as exc:
+        raise VaultSyncTransientError(str(exc)) from exc
+    except StravaOAuthError as exc:
+        raise VaultSyncUpstreamError(str(exc)) from exc
 
 
 def parse_strava_timestamps(

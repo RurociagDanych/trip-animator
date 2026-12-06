@@ -1,10 +1,11 @@
-"""Exercise worker security boundaries and artifact handling."""
-
 from __future__ import annotations
 
 import json
 import socket
 import subprocess
+import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -111,7 +112,6 @@ def test_playwright_ssrf_policy(monkeypatch: pytest.MonkeyPatch) -> None:
         resolve_dns=False,
     )
 
-    # DNS rebinding protection: allowlisted host resolving to private IP must be blocked
     monkeypatch.setattr(
         "trip_worker.ssrf.socket.getaddrinfo",
         lambda *_args, **_kwargs: [(2, 1, 6, "", ("10.0.0.5", 443))],
@@ -499,7 +499,6 @@ def test_ssrf_ipv4_ipv6_bypass_vectors_url_normalization_and_ipv6_allowlist(
             resolve_dns=False,
         ), f"Expected SSRF block for {bypass_url}"
 
-    # Restricted IPs must remain blocked even if accidentally added to allowed_external_hosts.
     poisoned_allowlist = frozenset(
         {
             "127.0.0.1",
@@ -1182,13 +1181,11 @@ async def test_resolve_and_validate_external_target_and_ip_pinned_transport(
             resp = await client.get("https://tiles.openfreemap.org/styles/liberty")
     assert resp.status_code == 200
     assert resp.text == "ok"
-    # Connected directly to pinned IP without a second DNS lookup
     assert len(dns_calls) == dns_calls_before
     assert inner_ok.connect_calls == [("93.184.216.34", 443)]
     assert inner_ok.last_stream is not None
     assert inner_ok.last_stream.tls_server_hostname == "tiles.openfreemap.org"
 
-    # If the connected peer IP is restricted (e.g. link-local metadata), abort BEFORE TLS
     inner_bad_peer = FakeInnerBackend("169.254.169.254")
     transport_bad_peer = PinnedSsrfAsyncTransport(network_backend=inner_bad_peer, resolve_dns=True)
     async with httpx.AsyncClient(transport=transport_bad_peer, follow_redirects=False) as client:
@@ -1199,7 +1196,6 @@ async def test_resolve_and_validate_external_target_and_ip_pinned_transport(
     assert inner_bad_peer.last_stream.closed is True
     assert inner_bad_peer.last_stream.tls_server_hostname is None
 
-    # Direct backend checks: missing peer IP fails closed, unix socket fails closed
     backend_no_peer = SsrfPinnedNetworkBackend(
         inner=FakeInnerBackend(None),
         resolve_dns=False,
@@ -1209,3 +1205,78 @@ async def test_resolve_and_validate_external_target_and_ip_pinned_transport(
         await backend_no_peer.connect_tcp("93.184.216.34", 443)
     with pytest.raises(SsrfBlockedConnectError, match="Unix domain sockets"):
         await backend_no_peer.connect_unix_socket("/var/run/docker.sock")
+
+
+def test_streaming_encoder_abort_unblocks_blocked_write_frame(tmp_path: Path) -> None:
+    encoder = StreamingVideoEncoder(
+        output_mp4_path=tmp_path / "blocked.mp4",
+        fps=30,
+        width=1280,
+        height=720,
+    )
+    encoder.args = [sys.executable, "-c", "import time; time.sleep(30)"]
+    encoder.start()
+
+    writer_started = threading.Event()
+    caught: list[BaseException] = []
+
+    def _writer() -> None:
+        chunk = b"X" * (256 * 1024)
+        writer_started.set()
+        try:
+            for _ in range(128):
+                encoder.write_frame(chunk)
+        except BaseException as exc:
+            caught.append(exc)
+
+    writer_thread = threading.Thread(target=_writer, daemon=True)
+    writer_thread.start()
+    assert writer_started.wait(timeout=5.0)
+
+    deadline = time.monotonic() + 5.0
+    prev_written = -1
+    stable_ticks = 0
+    while time.monotonic() < deadline and writer_thread.is_alive():
+        current = encoder._frames_written
+        if current == prev_written and current > 0:
+            stable_ticks += 1
+            if stable_ticks >= 3:
+                break
+        else:
+            stable_ticks = 0
+            prev_written = current
+        time.sleep(0.02)
+
+    assert writer_thread.is_alive()
+
+    encoder.abort()
+    writer_thread.join(timeout=5.0)
+    assert not writer_thread.is_alive()
+    assert len(caught) == 1
+    assert isinstance(caught[0], EncoderError)
+
+    with pytest.raises(EncoderError, match="aborted"):
+        encoder.write_frame(b"FRAME_AFTER_ABORT")
+
+
+def test_streaming_encoder_abort_before_start_prevents_spawning_ffmpeg(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawn_calls = {"n": 0}
+
+    def _forbid_popen(*_args: Any, **_kwargs: Any) -> Any:
+        spawn_calls["n"] += 1
+        raise AssertionError("FFmpeg must not be spawned after abort()")
+
+    monkeypatch.setattr("trip_worker.encoder.subprocess.Popen", _forbid_popen)
+    encoder = StreamingVideoEncoder(
+        output_mp4_path=tmp_path / "aborted-before-start.mp4",
+        fps=30,
+        width=1280,
+        height=720,
+    )
+    encoder.abort()
+    with pytest.raises(EncoderError, match="aborted"):
+        encoder.start()
+    assert spawn_calls["n"] == 0

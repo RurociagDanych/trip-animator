@@ -21,6 +21,7 @@ from trip_api.db import (
     Project,
     RateLimitRecord,
     RenderJob,
+    RenderJobChunk,
     SessionRecord,
     User,
     create_db_engine,
@@ -601,3 +602,416 @@ def test_reap_expired_deletes_chunk_manifest_blob(harness: AppHarness) -> None:
 
     with pytest.raises(FileNotFoundError):
         harness.store.resolve_existing_path(manifest_key)
+
+
+def test_reap_expired_releases_db_transaction_before_blob_io(harness: AppHarness) -> None:
+    user, proj = _seed_project(harness, "tx-boundary@example.com")
+    now = datetime.now(UTC)
+
+    job_ids = [uuid.uuid4() for _ in range(3)]
+    for idx in range(len(job_ids)):
+        harness.store.put_bytes(f"outputs/tx-{idx}.mp4", f"mp4-{idx}".encode())
+        harness.store.put_bytes(f"outputs/tx-{idx}.webp", f"webp-{idx}".encode())
+    manifest_key = f"outputs/manifests/{job_ids[0]}.json"
+    chunk_key = f"outputs/chunks/{job_ids[0]}/0.mp4"
+    harness.store.put_bytes(manifest_key, b'{"chunked":true}', content_type="application/json")
+    harness.store.put_bytes(chunk_key, b"chunk-0")
+
+    with harness.session_factory() as db:
+        db.add(
+            SessionRecord(
+                user_id=user.id,
+                token_hash="z" * 64,
+                csrf_token="csrf-tx",
+                expires_at=now - timedelta(minutes=10),
+            )
+        )
+        for idx, job_id in enumerate(job_ids):
+            db.add(
+                RenderJob(
+                    id=job_id,
+                    project_id=proj.id,
+                    owner_user_id=user.id,
+                    idempotency_key=f"tx-job-{idx}",
+                    idempotency_hash=f"{idx}" * 64,
+                    spec_json={},
+                    status="succeeded",
+                    progress_pct=100,
+                    attempt_count=1,
+                    is_chunked=(idx == 0),
+                    output_object_key=f"outputs/tx-{idx}.mp4",
+                    thumbnail_key=f"outputs/tx-{idx}.webp",
+                    expires_at=now - timedelta(hours=1),
+                    created_at=now - timedelta(days=2),
+                    updated_at=now - timedelta(days=2),
+                )
+            )
+        db.flush()
+        db.add(
+            RenderJobChunk(
+                render_job_id=job_ids[0],
+                chunk_index=0,
+                start_frame=0,
+                end_frame=60,
+                status="succeeded",
+                chunk_object_key=chunk_key,
+            )
+        )
+        db.commit()
+
+        exists_calls: list[str] = []
+        delete_calls: list[str] = []
+        sessions_remaining_at_first_io: list[int] = []
+
+        class TxSpyStore(LocalObjectStore):
+            def exists(self, key: str) -> bool:
+                assert not db.in_transaction()
+                if not exists_calls:
+                    with harness.session_factory() as check_db:
+                        sessions_remaining_at_first_io.append(
+                            len(check_db.scalars(select(SessionRecord)).all())
+                        )
+                exists_calls.append(key)
+                return super().exists(key)
+
+            def delete(self, key: str) -> None:
+                assert not db.in_transaction()
+                delete_calls.append(key)
+                super().delete(key)
+
+        spy_store = TxSpyStore(harness.store.root_dir)
+        report = reap_expired(db, spy_store, now=now, render_delete_batch_size=2)
+
+        assert not db.in_transaction()
+        assert sessions_remaining_at_first_io == [0]
+        assert report.sessions_deleted == 1
+        assert report.render_jobs_deleted == 3
+        assert report.blobs_deleted == 8
+        assert len(exists_calls) == 8
+        assert len(delete_calls) == 8
+        assert db.scalars(select(RenderJob)).all() == []
+        assert db.scalars(select(RenderJobChunk)).all() == []
+
+
+def test_reap_expired_batches_render_deletes_and_clamps_batch_size(
+    harness: AppHarness,
+) -> None:
+    user, proj = _seed_project(harness, "batch-reap@example.com")
+    now = datetime.now(UTC)
+
+    with harness.session_factory() as db:
+        for idx in range(5):
+            job_id = uuid.uuid4()
+            output_key = f"outputs/batch-{idx}.mp4"
+            harness.store.put_bytes(output_key, f"batch-{idx}".encode())
+            db.add(
+                RenderJob(
+                    id=job_id,
+                    project_id=proj.id,
+                    owner_user_id=user.id,
+                    idempotency_key=f"batch-job-{idx}",
+                    idempotency_hash=f"b{idx:063d}",
+                    spec_json={},
+                    status="succeeded",
+                    progress_pct=100,
+                    attempt_count=1,
+                    output_object_key=output_key,
+                    thumbnail_key=None,
+                    expires_at=now - timedelta(hours=1),
+                    created_at=now - timedelta(days=2),
+                    updated_at=now - timedelta(days=2),
+                )
+            )
+            if idx == 0:
+                db.flush()
+                chunk_key = f"outputs/chunks/{job_id}/0.mp4"
+                harness.store.put_bytes(chunk_key, b"batch-chunk-0")
+                db.add(
+                    RenderJobChunk(
+                        render_job_id=job_id,
+                        chunk_index=0,
+                        start_frame=0,
+                        end_frame=30,
+                        status="succeeded",
+                        chunk_object_key=chunk_key,
+                    )
+                )
+        db.commit()
+
+        commit_count = 0
+        original_commit = db.commit
+
+        def counting_commit() -> None:
+            nonlocal commit_count
+            commit_count += 1
+            original_commit()
+
+        db.commit = counting_commit  # type: ignore[method-assign]
+        try:
+            report = reap_expired(db, harness.store, now=now, render_delete_batch_size=2)
+        finally:
+            db.commit = original_commit  # type: ignore[method-assign]
+
+        assert commit_count == 4
+        assert report.render_jobs_deleted == 5
+        assert report.blobs_deleted == 6
+        assert db.scalars(select(RenderJob)).all() == []
+        assert db.scalars(select(RenderJobChunk)).all() == []
+
+        for idx in range(2):
+            output_key = f"outputs/clamp-{idx}.mp4"
+            harness.store.put_bytes(output_key, f"clamp-{idx}".encode())
+            db.add(
+                RenderJob(
+                    project_id=proj.id,
+                    owner_user_id=user.id,
+                    idempotency_key=f"clamp-job-{idx}",
+                    idempotency_hash=f"c{idx:063d}",
+                    spec_json={},
+                    status="failed",
+                    progress_pct=10,
+                    attempt_count=1,
+                    output_object_key=output_key,
+                    thumbnail_key=None,
+                    expires_at=now - timedelta(hours=1),
+                    created_at=now - timedelta(days=2),
+                    updated_at=now - timedelta(days=2),
+                )
+            )
+        db.commit()
+
+        clamp_report = reap_expired(db, harness.store, now=now, render_delete_batch_size=0)
+        assert clamp_report.render_jobs_deleted == 2
+        assert clamp_report.blobs_deleted == 2
+        assert db.scalars(select(RenderJob)).all() == []
+
+
+def test_reap_expired_partial_s3_failure_retries_on_next_pass(harness: AppHarness) -> None:
+    user, proj = _seed_project(harness, "partial-retry@example.com")
+    now = datetime.now(UTC)
+
+    job_a_id = uuid.uuid4()
+    job_b_id = uuid.uuid4()
+    job_c_id = uuid.uuid4()
+    failing_chunk_key = f"outputs/chunks/{job_b_id}/0.mp4"
+
+    harness.store.put_bytes("outputs/partial-a.mp4", b"a")
+    harness.store.put_bytes("outputs/partial-b.mp4", b"b")
+    harness.store.put_bytes(failing_chunk_key, b"b-chunk")
+    harness.store.put_bytes("outputs/partial-c.mp4", b"c")
+
+    with harness.session_factory() as db:
+        db.add(
+            SessionRecord(
+                user_id=user.id,
+                token_hash="q" * 64,
+                csrf_token="csrf-partial",
+                expires_at=now - timedelta(minutes=5),
+            )
+        )
+        db.add_all(
+            [
+                RenderJob(
+                    id=job_a_id,
+                    project_id=proj.id,
+                    owner_user_id=user.id,
+                    idempotency_key="partial-a",
+                    idempotency_hash="1" * 64,
+                    spec_json={},
+                    status="succeeded",
+                    progress_pct=100,
+                    attempt_count=1,
+                    output_object_key="outputs/partial-a.mp4",
+                    thumbnail_key=None,
+                    expires_at=now - timedelta(hours=1),
+                    created_at=now - timedelta(days=2),
+                    updated_at=now - timedelta(days=2),
+                ),
+                RenderJob(
+                    id=job_b_id,
+                    project_id=proj.id,
+                    owner_user_id=user.id,
+                    idempotency_key="partial-b",
+                    idempotency_hash="2" * 64,
+                    spec_json={},
+                    status="succeeded",
+                    progress_pct=100,
+                    attempt_count=1,
+                    output_object_key="outputs/partial-b.mp4",
+                    thumbnail_key=None,
+                    expires_at=now - timedelta(hours=1),
+                    created_at=now - timedelta(days=2),
+                    updated_at=now - timedelta(days=2),
+                ),
+                RenderJob(
+                    id=job_c_id,
+                    project_id=proj.id,
+                    owner_user_id=user.id,
+                    idempotency_key="partial-c",
+                    idempotency_hash="3" * 64,
+                    spec_json={},
+                    status="cancelled",
+                    progress_pct=20,
+                    attempt_count=1,
+                    output_object_key="outputs/partial-c.mp4",
+                    thumbnail_key=None,
+                    expires_at=now - timedelta(hours=1),
+                    created_at=now - timedelta(days=2),
+                    updated_at=now - timedelta(days=2),
+                ),
+            ]
+        )
+        db.flush()
+        db.add(
+            RenderJobChunk(
+                render_job_id=job_b_id,
+                chunk_index=0,
+                start_frame=0,
+                end_frame=60,
+                status="succeeded",
+                chunk_object_key=failing_chunk_key,
+            )
+        )
+        db.commit()
+
+        class PartialFailStore(LocalObjectStore):
+            def delete(self, key: str) -> None:
+                if key == failing_chunk_key:
+                    raise RuntimeError("transient S3 error")
+                super().delete(key)
+
+        first_pass = reap_expired(
+            db,
+            PartialFailStore(harness.store.root_dir),
+            now=now,
+            render_delete_batch_size=2,
+        )
+        assert first_pass.sessions_deleted == 1
+        assert first_pass.render_jobs_deleted == 2
+        assert first_pass.blobs_deleted == 3
+        remaining_jobs = db.scalars(select(RenderJob)).all()
+        assert [j.id for j in remaining_jobs] == [job_b_id]
+        remaining_chunks = db.scalars(select(RenderJobChunk)).all()
+        assert [c.render_job_id for c in remaining_chunks] == [job_b_id]
+        assert harness.store.exists(failing_chunk_key)
+
+        second_pass = reap_expired(
+            db,
+            harness.store,
+            now=now,
+            render_delete_batch_size=2,
+        )
+        assert second_pass.sessions_deleted == 0
+        assert second_pass.render_jobs_deleted == 1
+        assert second_pass.blobs_deleted == 1
+        assert db.scalars(select(RenderJob)).all() == []
+        assert db.scalars(select(RenderJobChunk)).all() == []
+        assert not harness.store.exists(failing_chunk_key)
+
+
+def _seed_expired_job_with_chunk(
+    harness: AppHarness, email: str, now: datetime
+) -> tuple[uuid.UUID, str]:
+    user, proj = _seed_project(harness, email)
+    job_id = uuid.uuid4()
+    chunk_key = f"outputs/chunks/{job_id}/0.mp4"
+    harness.store.put_bytes(chunk_key, b"chunk-0")
+    with harness.session_factory() as db:
+        db.add(
+            RenderJob(
+                id=job_id,
+                project_id=proj.id,
+                owner_user_id=user.id,
+                idempotency_key=f"scope-{job_id}",
+                idempotency_hash="s" * 64,
+                spec_json={},
+                status="succeeded",
+                progress_pct=100,
+                attempt_count=1,
+                is_chunked=False,
+                expires_at=now - timedelta(hours=1),
+                created_at=now - timedelta(days=2),
+                updated_at=now - timedelta(days=2),
+            )
+        )
+        db.flush()
+        db.add(
+            RenderJobChunk(
+                render_job_id=job_id,
+                chunk_index=0,
+                start_frame=0,
+                end_frame=60,
+                status="succeeded",
+                chunk_object_key=chunk_key,
+            )
+        )
+        db.commit()
+    return job_id, chunk_key
+
+
+def test_reap_keeps_chunks_when_job_status_flips_after_snapshot(harness: AppHarness) -> None:
+    now = datetime.now(UTC)
+    job_id, chunk_key = _seed_expired_job_with_chunk(harness, "flip@example.com", now)
+
+    class FlippingStore(LocalObjectStore):
+        def delete(self, key: str) -> None:
+            super().delete(key)
+            with harness.session_factory() as other:
+                job = other.get(RenderJob, job_id)
+                assert job is not None
+                job.status = "queued"
+                other.commit()
+
+    with harness.session_factory() as db:
+        report = reap_expired(db, FlippingStore(harness.store.root_dir), now=now)
+
+    assert report.render_jobs_deleted == 0
+    with harness.session_factory() as db:
+        assert db.get(RenderJob, job_id) is not None
+        assert len(db.scalars(select(RenderJobChunk)).all()) == 1
+
+
+def test_reap_leaves_chunks_added_after_snapshot(harness: AppHarness) -> None:
+    now = datetime.now(UTC)
+    job_id, _ = _seed_expired_job_with_chunk(harness, "late-chunk@example.com", now)
+
+    class LateChunkStore(LocalObjectStore):
+        def delete(self, key: str) -> None:
+            super().delete(key)
+            with harness.session_factory() as other:
+                other.add(
+                    RenderJobChunk(
+                        render_job_id=job_id,
+                        chunk_index=1,
+                        start_frame=60,
+                        end_frame=120,
+                        status="succeeded",
+                        chunk_object_key=f"outputs/chunks/{job_id}/1.mp4",
+                    )
+                )
+                other.commit()
+
+    with harness.session_factory() as db:
+        report = reap_expired(db, LateChunkStore(harness.store.root_dir), now=now)
+
+    assert report.render_jobs_deleted == 0
+    with harness.session_factory() as db:
+        assert db.get(RenderJob, job_id) is not None
+        remaining = db.scalars(select(RenderJobChunk)).all()
+        assert [c.chunk_index for c in remaining] == [1]
+
+
+def test_reap_expired_caps_render_jobs_per_pass(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("trip_api.reaper._MAX_RENDER_JOBS_PER_PASS", 2)
+    now = datetime.now(UTC)
+    for idx in range(3):
+        _seed_expired_job_with_chunk(harness, f"cap{idx}@example.com", now)
+
+    with harness.session_factory() as db:
+        first = reap_expired(db, harness.store, now=now)
+        second = reap_expired(db, harness.store, now=now)
+
+    assert first.render_jobs_deleted == 2
+    assert second.render_jobs_deleted == 1

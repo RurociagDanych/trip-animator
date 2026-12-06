@@ -29,6 +29,7 @@ from trip_api.activity_weather import (
     resolve_weather_pin,
     spec_json_with_weather_pin,
 )
+from trip_api.config import Settings
 from trip_api.costs import (
     CostRateCard,
     RemoteExecutionUsage,
@@ -600,13 +601,12 @@ def _fetch_job_snapshot(
         )
 
 
-@router.get("/api/v1/renders/{job_id}/events")
-async def stream_render_events(
-    job_id: uuid.UUID,
+def _prepare_render_event_stream(
+    session_factory: sessionmaker[Session],
     request: Request,
-    settings: AppSettings,
-) -> StreamingResponse:
-    session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
+    settings: Settings,
+    job_id: uuid.UUID,
+) -> tuple[uuid.UUID, float]:
     with session_factory() as db:
         auth = authenticate_request(request, db, settings)
         initial_job = _get_owned_job(db, job_id, auth.user.id)
@@ -623,6 +623,19 @@ async def stream_render_events(
             or 0
         )
         deadline_s = _sse_deadline_seconds(initial_job.spec_json, photo_count)
+    return user_id, deadline_s
+
+
+@router.get("/api/v1/renders/{job_id}/events")
+async def stream_render_events(
+    job_id: uuid.UUID,
+    request: Request,
+    settings: AppSettings,
+) -> StreamingResponse:
+    session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
+    user_id, deadline_s = await asyncio.to_thread(
+        _prepare_render_event_stream, session_factory, request, settings, job_id
+    )
 
     has_test_poll_cap = hasattr(request.app.state, "sse_max_polls")
     use_pg_listen = settings.database_url.startswith("postgresql") and not has_test_poll_cap

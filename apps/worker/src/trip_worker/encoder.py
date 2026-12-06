@@ -215,7 +215,12 @@ def build_ffmpeg_thumbnail_args(
 
 
 class StreamingVideoEncoder:
-    """Streams captured PNG/JPEG frames directly into FFmpeg stdin (`image2pipe`)."""
+    """Streams captured PNG/JPEG frames directly into FFmpeg stdin (`image2pipe`).
+
+    `_state_lock` guards process and closed-flag state and is never held across blocking I/O.
+    `_write_lock` serializes writers and stdin closing; a writer blocked on a full pipe holds it,
+    so any path that must wait for it terminates ffmpeg first to turn the block into a broken pipe.
+    """
 
     def __init__(
         self,
@@ -241,82 +246,110 @@ class StreamingVideoEncoder:
         self._proc: subprocess.Popen[bytes] | None = None
         self._frames_written = 0
         self._closed = False
+        self._state_lock = threading.Lock()
+        self._write_lock = threading.Lock()
 
     def start(self) -> None:
-        if self._proc is not None:
-            return
-        self.output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self._proc = subprocess.Popen(  # noqa: S603
-                self.args,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                shell=False,
-            )
-        except OSError as exc:
-            raise EncoderError(f"Failed to launch ffmpeg: {exc}") from exc
+        with self._state_lock:
+            if self._proc is not None:
+                return
+            if self._closed:
+                raise EncoderError("FFmpeg encoder was aborted")
+            self.output_mp4_path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                self._proc = subprocess.Popen(  # noqa: S603
+                    self.args,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    shell=False,
+                )
+            except OSError as exc:
+                raise EncoderError(f"Failed to launch ffmpeg: {exc}") from exc
 
-        if self._proc.stderr is not None:
-            stderr_pipe = self._proc.stderr
+            if self._proc.stderr is not None:
+                stderr_pipe = self._proc.stderr
 
-            def _drain_stderr() -> None:
-                try:
-                    for raw_line in stderr_pipe:
-                        self._stderr_lines.append(
-                            raw_line.decode("utf-8", errors="replace").rstrip()
-                        )
-                finally:
-                    stderr_pipe.close()
+                def _drain_stderr() -> None:
+                    try:
+                        for raw_line in stderr_pipe:
+                            self._stderr_lines.append(
+                                raw_line.decode("utf-8", errors="replace").rstrip()
+                            )
+                    finally:
+                        stderr_pipe.close()
 
-            self._stderr_thread = threading.Thread(
-                target=_drain_stderr, name="ffmpeg-stderr-drain", daemon=True
-            )
-            self._stderr_thread.start()
+                self._stderr_thread = threading.Thread(
+                    target=_drain_stderr, name="ffmpeg-stderr-drain", daemon=True
+                )
+                self._stderr_thread.start()
 
     def write_frame(self, frame_bytes: bytes) -> None:
-        if self._proc is None:
-            self.start()
-        assert self._proc is not None
-        if self._proc.stdin is None:
-            raise EncoderError("FFmpeg stdin pipe is unavailable")
         if not frame_bytes:
             raise EncoderError("Cannot write empty frame buffer to FFmpeg")
-        try:
-            self._proc.stdin.write(frame_bytes)
-            self._frames_written += 1
-        except (BrokenPipeError, OSError) as exc:
-            tail = "\n".join(self._stderr_lines)
-            raise EncoderError(f"FFmpeg pipe closed while writing frame: {exc}\n{tail}") from exc
+        with self._write_lock:
+            with self._state_lock:
+                if self._closed:
+                    raise EncoderError("FFmpeg encoder was aborted")
+                proc = self._proc
+            if proc is None:
+                self.start()
+                with self._state_lock:
+                    if self._closed:
+                        raise EncoderError("FFmpeg encoder was aborted")
+                    proc = self._proc
+            assert proc is not None
+            if proc.stdin is None:
+                raise EncoderError("FFmpeg stdin pipe is unavailable")
+            try:
+                proc.stdin.write(frame_bytes)
+                self._frames_written += 1
+            except (BrokenPipeError, OSError, ValueError) as exc:
+                tail = "\n".join(self._stderr_lines)
+                raise EncoderError(
+                    f"FFmpeg pipe closed while writing frame: {exc}\n{tail}"
+                ) from exc
 
     def finish(self, *, timeout_seconds: float = 300.0) -> Path:
-        if self._proc is None:
-            raise EncoderError("StreamingVideoEncoder was never started")
-        if self._closed:
-            return self.output_mp4_path
-        self._closed = True
+        """Close stdin, wait for ffmpeg, and return the verified output path.
 
-        if self._proc.stdin is not None:
+        The timeout bounds both the wait for an in-flight frame write and the ffmpeg exit.
+        """
+        with self._state_lock:
+            if self._proc is None:
+                raise EncoderError("StreamingVideoEncoder was never started")
+            if self._closed:
+                return self.output_mp4_path
+            self._closed = True
+            proc = self._proc
+            stderr_thread = self._stderr_thread
+
+        if self._write_lock.acquire(timeout=timeout_seconds):
             try:
-                self._proc.stdin.flush()
-            except OSError:
-                pass
-            try:
-                self._proc.stdin.close()
-            except OSError:
-                pass
+                self._close_stdin(proc, flush=True)
+            finally:
+                self._write_lock.release()
+        else:
+            # A writer is blocked on a full pipe; killing ffmpeg is the only way to unblock it.
+            self._terminate(proc)
+            self._join_stderr(stderr_thread)
+            raise EncoderError(
+                f"Timed out waiting for an in-flight frame write ({timeout_seconds}s)"
+            )
 
         try:
-            returncode = self._proc.wait(timeout=timeout_seconds)
+            returncode = proc.wait(timeout=timeout_seconds)
         except subprocess.TimeoutExpired as exc:
-            self._proc.kill()
-            self._proc.wait(timeout=5.0)
-            if self._stderr_thread is not None:
-                self._stderr_thread.join(timeout=2.0)
+            proc.kill()
+            try:
+                proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                pass
+            self._join_stderr(stderr_thread)
             raise EncoderError(f"FFmpeg encoding exceeded timeout ({timeout_seconds}s)") from exc
 
-        if self._stderr_thread is not None:
-            self._stderr_thread.join(timeout=5.0)
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=5.0)
 
         if returncode != 0:
             tail = "\n".join(self._stderr_lines)
@@ -327,23 +360,53 @@ class StreamingVideoEncoder:
         return self.output_mp4_path
 
     def abort(self) -> None:
-        if self._proc is None or self._closed:
+        """Terminate ffmpeg and release the pipes, also while `finish` is waiting on the process."""
+        with self._state_lock:
+            self._closed = True
+            proc = self._proc
+            stderr_thread = self._stderr_thread
+        if proc is None:
             return
-        self._closed = True
-        if self._proc.stdin is not None:
+
+        self._terminate(proc)
+
+        with self._write_lock:
+            self._close_stdin(proc, flush=False)
+
+        self._join_stderr(stderr_thread)
+
+    @staticmethod
+    def _close_stdin(proc: subprocess.Popen[bytes], *, flush: bool) -> None:
+        if proc.stdin is None:
+            return
+        if flush:
             try:
-                self._proc.stdin.close()
+                proc.stdin.flush()
             except OSError:
                 pass
-        if self._proc.poll() is None:
-            self._proc.terminate()
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+    @staticmethod
+    def _terminate(proc: subprocess.Popen[bytes]) -> None:
+        if proc.poll() is not None:
+            return
+        proc.terminate()
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
             try:
-                self._proc.wait(timeout=5.0)
+                proc.wait(timeout=5.0)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=5.0)
-        if self._stderr_thread is not None:
-            self._stderr_thread.join(timeout=2.0)
+                pass
+
+    @staticmethod
+    def _join_stderr(stderr_thread: threading.Thread | None) -> None:
+        if stderr_thread is not None:
+            stderr_thread.join(timeout=2.0)
 
 
 def probe_video(output_mp4_path: Path, *, timeout_seconds: float = 30.0) -> ProbeResult:

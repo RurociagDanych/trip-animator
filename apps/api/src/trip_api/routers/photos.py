@@ -424,7 +424,8 @@ async def upload_project_photo(
     lon: Annotated[float | None, Form(ge=-180.0, le=180.0, allow_inf_nan=False)] = None,
 ) -> ProjectPhotoOut:
     project = get_owned_project(db, project_id, auth.user.id)
-    check_rate_limit(
+    await asyncio.to_thread(
+        check_rate_limit,
         db,
         bucket_key=f"photo:{auth.user.id}",
         limit=settings.rate_limit_photo_max,

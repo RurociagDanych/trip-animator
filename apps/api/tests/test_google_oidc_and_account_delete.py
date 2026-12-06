@@ -926,3 +926,74 @@ def test_delete_account_cleans_chunked_manifest_remote_backend_and_library_views
         harness.store.get_bytes(chunk_key)
     with harness.session_factory() as db:
         assert db.scalars(select(LibraryView).where(LibraryView.user_id == user.id)).all() == []
+
+
+def test_delete_account_rejected_when_password_changes_after_verification(
+    make_harness: HarnessFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = make_harness()
+    user = harness.create_user("racy-pw@example.com", "correct-horse-battery-staple")
+    client, csrf = harness.login_client("racy-pw@example.com", "correct-horse-battery-staple")
+
+    import trip_api.routers.auth as auth_router
+
+    real_verify = auth_router.verify_password
+
+    def verify_then_change_password(stored_hash: str, password: str) -> bool:
+        ok = real_verify(stored_hash, password)
+        with harness.session_factory() as db:
+            row = db.get(User, user.id)
+            assert row is not None
+            row.password_hash = "$argon2id$changed-concurrently"
+            db.commit()
+        return ok
+
+    monkeypatch.setattr(auth_router, "verify_password", verify_then_change_password)
+    try:
+        resp = client.request(
+            "DELETE",
+            "/api/v1/auth/me",
+            headers={"X-CSRF-Token": csrf},
+            json={"current_password": "correct-horse-battery-staple"},
+        )
+    finally:
+        client.close()
+
+    assert resp.status_code == 400
+    with harness.session_factory() as db:
+        assert db.get(User, user.id) is not None
+
+
+def test_delete_account_rejected_when_sessions_revoked_after_verification(
+    make_harness: HarnessFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = make_harness()
+    user = harness.create_user("racy-logout@example.com", "correct-horse-battery-staple")
+    client, csrf = harness.login_client("racy-logout@example.com", "correct-horse-battery-staple")
+
+    import trip_api.routers.auth as auth_router
+
+    real_verify = auth_router.verify_password
+
+    def verify_then_revoke_sessions(stored_hash: str, password: str) -> bool:
+        ok = real_verify(stored_hash, password)
+        with harness.session_factory() as db:
+            for row in db.scalars(select(SessionRecord)).all():
+                db.delete(row)
+            db.commit()
+        return ok
+
+    monkeypatch.setattr(auth_router, "verify_password", verify_then_revoke_sessions)
+    try:
+        resp = client.request(
+            "DELETE",
+            "/api/v1/auth/me",
+            headers={"X-CSRF-Token": csrf},
+            json={"current_password": "correct-horse-battery-staple"},
+        )
+    finally:
+        client.close()
+
+    assert resp.status_code == 401
+    with harness.session_factory() as db:
+        assert db.get(User, user.id) is not None

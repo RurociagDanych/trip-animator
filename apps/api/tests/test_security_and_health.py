@@ -565,29 +565,39 @@ def test_unhandled_exception_handler_and_rate_limiter_branches(
             check_rate_limit(db, bucket_key="reset-bucket", limit=5, window_seconds=60, cost=6)
         assert exc_info.value.status_code == 429
 
-        orig_commit = db.commit
+        import trip_api.rate_limit as rate_limit_module
+
+        orig_open_session = rate_limit_module._open_rate_limit_session
         race_state = {"triggered": False}
 
-        def _racing_commit() -> None:
-            if not race_state["triggered"]:
-                race_state["triggered"] = True
-                with h.session_factory() as other_db:
-                    now = datetime.now(UTC)
-                    other_db.add(
-                        RateLimitRecord(
-                            bucket_key="race-bucket",
-                            window_start=now,
-                            request_count=1,
-                            updated_at=now,
-                        )
-                    )
-                    other_db.commit()
-                raise IntegrityError("insert race", {}, Exception("unique"))
-            orig_commit()
+        def _racing_open_session(caller_db: Any) -> Any:
+            rl_db = orig_open_session(caller_db)
+            orig_commit = rl_db.commit
 
-        monkeypatch.setattr(db, "commit", _racing_commit)
+            def _racing_commit() -> None:
+                if not race_state["triggered"]:
+                    race_state["triggered"] = True
+                    with h.session_factory() as other_db:
+                        now = datetime.now(UTC)
+                        other_db.add(
+                            RateLimitRecord(
+                                bucket_key="race-bucket",
+                                window_start=now,
+                                request_count=1,
+                                updated_at=now,
+                            )
+                        )
+                        other_db.commit()
+                    raise IntegrityError("insert race", {}, Exception("unique"))
+                orig_commit()
+
+            monkeypatch.setattr(rl_db, "commit", _racing_commit)
+            return rl_db
+
+        monkeypatch.setattr(rate_limit_module, "_open_rate_limit_session", _racing_open_session)
         check_rate_limit(db, bucket_key="race-bucket", limit=3, window_seconds=60, cost=1)
         monkeypatch.undo()
+        assert race_state["triggered"] is True
         row = db.query(RateLimitRecord).filter_by(bucket_key="race-bucket").one()
         assert row.request_count == 2
 

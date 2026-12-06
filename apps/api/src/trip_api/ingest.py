@@ -30,7 +30,7 @@ from trip_telemetry import (
 from trip_api.config import Settings
 from trip_api.db import IngestJob, OAuthConnection, Project, Stage, User, VaultActivity
 from trip_api.deps import ensure_utc
-from trip_api.security import decrypt_secret, encrypt_secret, validate_outbound_url
+from trip_api.security import validate_outbound_url
 from trip_api.services import (
     align_project_photos,
     build_stage_chart_cache_bytes,
@@ -44,6 +44,11 @@ from trip_api.services import (
     stage_timeline_cache_key,
     store_stage_events,
     write_audit_event,
+)
+from trip_api.strava_oauth import (
+    StravaCredentialsUnsetError,
+    StravaOAuthError,
+    ensure_valid_strava_access_token,
 )
 from trip_api.summit_names import current_summit_names
 from trip_api.vault_sync import (
@@ -66,10 +71,6 @@ _RATE_LIMIT_BACKOFF_SECONDS = 60
 
 class StravaUpstreamError(RuntimeError):
     """Raised when Strava upstream returns an unexpected status or redirect."""
-
-
-def _oauth_aad(user_id: uuid.UUID) -> bytes:
-    return f"oauth:{user_id}:strava".encode()
 
 
 def _default_sync_http_client() -> httpx.Client:
@@ -187,68 +188,23 @@ def _refresh_access_token_if_needed(
     client_factory: Callable[[], httpx.Client],
     current_time: datetime,
 ) -> str | None:
-    key = settings.decoded_encryption_key
-    aad = _oauth_aad(user_id)
-    access_token: str = decrypt_secret(conn.access_token_enc, key, aad=aad)
-
-    if ensure_utc(conn.expires_at) > current_time + timedelta(seconds=60):
-        return access_token
-
-    if not settings.strava_client_id or not settings.strava_client_secret:
+    try:
+        return ensure_valid_strava_access_token(
+            db=db,
+            conn=conn,
+            user_id=user_id,
+            settings=settings,
+            client_factory=client_factory,
+            now=current_time,
+        )
+    except StravaCredentialsUnsetError:
         logger.warning(
             "Skipping Strava token refresh for connection %s: client credentials unset",
             conn.id,
         )
         return None
-
-    dialect = db.get_bind().dialect.name
-    stmt = (
-        select(OAuthConnection)
-        .where(OAuthConnection.id == conn.id)
-        .execution_options(populate_existing=True)
-    )
-    if dialect == "postgresql":
-        stmt = stmt.with_for_update()
-    locked_conn = db.scalar(stmt) or conn
-
-    if ensure_utc(locked_conn.expires_at) > current_time + timedelta(seconds=60):
-        return str(decrypt_secret(locked_conn.access_token_enc, key, aad=aad))
-
-    refresh_token: str = decrypt_secret(locked_conn.refresh_token_enc, key, aad=aad)
-    resp = _strava_sync_request(
-        client_factory,
-        settings,
-        "POST",
-        "/oauth/token",
-        data={
-            "client_id": settings.strava_client_id,
-            "client_secret": settings.strava_client_secret,
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-        },
-    )
-    if resp.status_code != 200:
-        raise StravaUpstreamError(
-            f"Failed to refresh Strava access token (status={resp.status_code})"
-        )
-
-    payload = resp.json()
-    if (
-        not isinstance(payload, dict)
-        or "access_token" not in payload
-        or "expires_at" not in payload
-    ):
-        raise StravaUpstreamError("Malformed Strava token refresh response")
-
-    new_access = str(payload["access_token"])
-    new_refresh = str(payload.get("refresh_token") or refresh_token)
-    expires_epoch = int(payload["expires_at"])
-
-    locked_conn.access_token_enc = encrypt_secret(new_access, key, aad=aad)
-    locked_conn.refresh_token_enc = encrypt_secret(new_refresh, key, aad=aad)
-    locked_conn.expires_at = datetime.fromtimestamp(expires_epoch, tz=UTC)
-    db.commit()
-    return new_access
+    except StravaOAuthError as exc:
+        raise StravaUpstreamError(str(exc)) from exc
 
 
 def _is_rate_limited(headers: Mapping[str, str]) -> bool:

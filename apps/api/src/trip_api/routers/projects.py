@@ -6,11 +6,11 @@ import re
 import secrets
 import uuid
 from datetime import UTC, datetime
-from typing import Annotated, Literal, cast
+from typing import Annotated, Any, Literal, cast
 from xml.sax.saxutils import escape as xml_escape
 
 from fastapi import APIRouter, Body, HTTPException, Query, Response
-from sqlalchemy import func, select
+from sqlalchemy import CursorResult, func, select, update
 from trip_telemetry import query_stage_export_points, query_stage_kpis
 
 from trip_api.db import AuditEvent, Project, ProjectPhoto, RenderJob, Stage, User
@@ -139,31 +139,60 @@ def update_project(
     auth: CsrfAuth,
     db: DbSession,
 ) -> ProjectDetailOut:
-    project = get_owned_project(db, project_id, auth.user.id)
+    owner_user_id = auth.user.id
+    project = get_owned_project(db, project_id, owner_user_id)
     if body.revision != project.revision:
         raise HTTPException(
             status_code=409,
             detail=f"Revision conflict: expected {project.revision}, got {body.revision}",
         )
 
-    stages = get_project_stages(db, project.id)
+    stages = get_project_stages(db, project_id)
+    values: dict[str, object] = {
+        "revision": Project.revision + 1,
+        "updated_at": datetime.now(UTC),
+    }
     if body.settings is not None:
         valid_stage_ids = {str(s.id) for s in stages}
         validate_stage_maps_against_project(body.settings, valid_stage_ids)
-        project.settings_json = body.settings.model_dump(mode="json")
+        values["settings_json"] = body.settings.model_dump(mode="json")
 
     if body.title is not None:
-        project.title = body.title.strip()
+        values["title"] = body.title.strip()
 
-    project.revision += 1
-    project.updated_at = datetime.now(UTC)
+    stmt = (
+        update(Project)
+        .where(
+            Project.id == project_id,
+            Project.owner_user_id == owner_user_id,
+            Project.revision == body.revision,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    res = cast(CursorResult[Any], db.execute(stmt))
+    if (res.rowcount or 0) != 1:
+        db.rollback()
+        current_rev = db.scalar(
+            select(Project.revision).where(
+                Project.id == project_id,
+                Project.owner_user_id == owner_user_id,
+            )
+        )
+        if current_rev is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Revision conflict: expected {current_rev}, got {body.revision}",
+        )
+
     write_audit_event(
         db,
-        user_id=auth.user.id,
-        project_id=project.id,
+        user_id=owner_user_id,
+        project_id=project_id,
         event_type="project.updated",
         metadata={
-            "revision": project.revision,
+            "revision": body.revision + 1,
             "title_updated": body.title is not None,
             "settings_updated": body.settings is not None,
         },
