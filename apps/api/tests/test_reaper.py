@@ -999,3 +999,19 @@ def test_reap_leaves_chunks_added_after_snapshot(harness: AppHarness) -> None:
         assert db.get(RenderJob, job_id) is not None
         remaining = db.scalars(select(RenderJobChunk)).all()
         assert [c.chunk_index for c in remaining] == [1]
+
+
+def test_reap_expired_caps_render_jobs_per_pass(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("trip_api.reaper._MAX_RENDER_JOBS_PER_PASS", 2)
+    now = datetime.now(UTC)
+    for idx in range(3):
+        _seed_expired_job_with_chunk(harness, f"cap{idx}@example.com", now)
+
+    with harness.session_factory() as db:
+        first = reap_expired(db, harness.store, now=now)
+        second = reap_expired(db, harness.store, now=now)
+
+    assert first.render_jobs_deleted == 2
+    assert second.render_jobs_deleted == 1

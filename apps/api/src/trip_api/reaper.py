@@ -29,6 +29,7 @@ from trip_api.deps import ensure_utc
 logger = logging.getLogger(__name__)
 
 _TERMINAL_RENDER_STATUSES = ("succeeded", "failed", "cancelled")
+_MAX_RENDER_JOBS_PER_PASS = 1000
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,17 +104,30 @@ def reap_expired(
         | (RenderJob.updated_at <= render_cutoff)
     )
 
-    expired_jobs = list(db.scalars(select(RenderJob).where(expired_render_cond)).all())
-    expired_job_ids = [job.id for job in expired_jobs]
-    chunks_by_job: dict[uuid.UUID, list[RenderJobChunk]] = {}
-    if expired_job_ids:
-        expired_chunks = list(
-            db.scalars(
-                select(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(expired_job_ids))
-            ).all()
-        )
-        for ch in expired_chunks:
-            chunks_by_job.setdefault(ch.render_job_id, []).append(ch)
+    expired_jobs = list(
+        db.execute(
+            select(
+                RenderJob.id,
+                RenderJob.output_object_key,
+                RenderJob.thumbnail_key,
+                RenderJob.is_chunked,
+            )
+            .where(expired_render_cond)
+            .order_by(RenderJob.id)
+            .limit(_MAX_RENDER_JOBS_PER_PASS)
+        ).all()
+    )
+    chunks_by_job: dict[uuid.UUID, list[tuple[int, str | None]]] = {}
+    if expired_jobs:
+        chunk_rows = db.execute(
+            select(
+                RenderJobChunk.render_job_id,
+                RenderJobChunk.chunk_index,
+                RenderJobChunk.chunk_object_key,
+            ).where(RenderJobChunk.render_job_id.in_([job.id for job in expired_jobs]))
+        ).all()
+        for chunk_job_id, chunk_index, chunk_object_key in chunk_rows:
+            chunks_by_job.setdefault(chunk_job_id, []).append((chunk_index, chunk_object_key))
 
     if dry_run:
         oauth_count = int(
@@ -148,7 +162,7 @@ def reap_expired(
         blob_count = sum(
             int(bool(job.output_object_key))
             + int(bool(job.thumbnail_key))
-            + sum(1 for ch in chunks_by_job.get(job.id, []) if ch.chunk_object_key)
+            + sum(1 for _, key in chunks_by_job.get(job.id, []) if key)
             for job in expired_jobs
         )
         return ReapReport(
@@ -171,15 +185,11 @@ def reap_expired(
                     job.output_object_key,
                     job.thumbnail_key,
                     f"outputs/manifests/{job.id}.json" if job.is_chunked else None,
-                    *(
-                        ch.chunk_object_key
-                        for ch in chunks_by_job.get(job.id, [])
-                        if ch.chunk_object_key
-                    ),
+                    *(key for _, key in chunks_by_job.get(job.id, []) if key),
                 )
                 if key
             ),
-            chunk_indexes=tuple(ch.chunk_index for ch in chunks_by_job.get(job.id, [])),
+            chunk_indexes=tuple(index for index, _ in chunks_by_job.get(job.id, [])),
         )
         for job in expired_jobs
     ]
