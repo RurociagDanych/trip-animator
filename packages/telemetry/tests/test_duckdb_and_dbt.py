@@ -447,6 +447,56 @@ def test_dbt_gold_climbs_splits_and_dwells_from_live_parquet(tmp_path: Path) -> 
         con.close()
 
 
+def test_dbt_gold_build_accepts_a_stage_without_elevation(tmp_path: Path) -> None:
+    base = datetime(2001, 7, 1, 8, 0, 0, tzinfo=UTC)
+    silver_dir = tmp_path / "silver"
+
+    def stage(stage_id: str, *, with_elevation: bool) -> None:
+        points = [
+            TrackPoint(
+                lat=0.120 + i * 0.0015,
+                lon=0.340,
+                elev_m=1000.0 + i * 10.0 if with_elevation else None,
+                ts_utc=base + timedelta(seconds=i * 60),
+                segment_idx=0,
+            )
+            for i in range(15)
+        ]
+        track = ParsedTrack(
+            name=stage_id,
+            points=points,
+            point_count=len(points),
+            segment_count=1,
+            has_timestamps=True,
+            has_elevation=with_elevation,
+        )
+        frame, _ = build_silver_dataframe(track, trip_id="trip-flat", stage_id=stage_id)
+        write_silver_parquet(frame, silver_dir / f"{stage_id}.parquet")
+
+    stage("stage-with-ele", with_elevation=True)
+    stage("stage-no-ele", with_elevation=False)
+
+    result = run_dbt_gold_build(silver_dir / "*.parquet", tmp_path / "gold")
+
+    con = duckdb.connect(str(result["duckdb_path"]), read_only=True)
+    try:
+        climb_stages = {r[0] for r in con.execute("SELECT stage_id FROM fct_climbs").fetchall()}
+        assert climb_stages == {"stage-with-ele"}
+        no_ele = con.execute(
+            "SELECT elevation_gain_m, elevation_loss_m FROM mart_stage_summary"
+            " WHERE stage_id = 'stage-no-ele'"
+        ).fetchall()
+        assert no_ele == [(0.0, 0.0)]
+        splits = con.execute(
+            "SELECT distance_m, elev_gain_m, elev_loss_m FROM fct_splits"
+            " WHERE stage_id = 'stage-no-ele'"
+        ).fetchall()
+        assert splits
+        assert all(d > 0.0 and g == 0.0 and loss == 0.0 for d, g, loss in splits)
+    finally:
+        con.close()
+
+
 def test_lod_cache_tuple_parity_export_and_activity_inference(tmp_path: Path) -> None:
     track = _build_synthetic_climb_track(50)
     df, _ = build_silver_dataframe(track, trip_id="trip-cache", stage_id="stage-cache")
