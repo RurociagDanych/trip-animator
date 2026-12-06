@@ -3,6 +3,7 @@
 from trip_airflow.dbt_gold import (
     discover_silver_parquets,
     materialize_gold_marts,
+    publish_gold_duckdb,
     validate_gold_marts,
 )
 from trip_airflow.maintenance_audit import (
@@ -37,6 +38,7 @@ __all__ = [
     "materialize_gold_marts",
     "object_exists",
     "open_runtime",
+    "publish_gold_duckdb",
     "reconcile_postgres_and_object_store",
     "resolve_gold_output_dir",
     "run_retention_reap",
