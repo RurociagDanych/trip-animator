@@ -801,3 +801,86 @@ def test_async_waiters_do_not_starve_leader_on_tiny_default_executor(
         return time.monotonic() - started
 
     assert asyncio.run(_run()) < 2.0
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_4xx_polls_for_rotation_committed_late_by_other_process(
+    make_harness: HarnessFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    use_async: bool,
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_public_getaddrinfo)
+    harness = make_harness()
+    user = harness.create_user(f"late-commit-{use_async}@example.com")
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    conn_id = _seed_connection(
+        harness,
+        user.id,
+        refresh_token="stale-refresh",  # noqa: S106
+        expires_at=now - timedelta(minutes=5),
+    )
+    key = harness.settings.decoded_encryption_key
+    aad = oauth_aad(user.id)
+
+    def _commit_rotation_late() -> None:
+        time.sleep(0.35)
+        with harness.session_factory() as other_db:
+            row = other_db.get(OAuthConnection, conn_id)
+            assert row is not None
+            row.access_token_enc = encrypt_secret("late-winner-access", key, aad=aad)
+            row.refresh_token_enc = encrypt_secret("late-winner-refresh", key, aad=aad)
+            row.expires_at = now + timedelta(hours=6)
+            other_db.commit()
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        threading.Thread(target=_commit_rotation_late, daemon=True).start()
+        return httpx.Response(400, json={"message": "invalid_grant"})
+
+    transport = httpx.MockTransport(handler)
+    with harness.session_factory() as db:
+        if use_async:
+            token = asyncio.run(
+                aensure_valid_strava_access_token(
+                    db=db,
+                    settings=harness.settings,
+                    client_factory=lambda: httpx.AsyncClient(
+                        transport=transport, follow_redirects=False
+                    ),
+                    user_id=user.id,
+                    now=now,
+                )
+            )
+        else:
+            token = ensure_valid_strava_access_token(
+                db=db,
+                settings=harness.settings,
+                client_factory=lambda: httpx.Client(transport=transport, follow_redirects=False),
+                user_id=user.id,
+                now=now,
+            )
+
+    assert token == "late-winner-access"
+
+
+def test_4xx_with_unchanged_row_stays_permanent_after_polling(
+    make_harness: HarnessFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_public_getaddrinfo)
+    harness = make_harness()
+    user = harness.create_user("revoked-poll@example.com")
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC)
+    _seed_connection(harness, user.id, expires_at=now - timedelta(minutes=5))
+    transport = httpx.MockTransport(lambda _r: httpx.Response(400, json={"message": "revoked"}))
+
+    with harness.session_factory() as db:
+        with pytest.raises(StravaRefreshError) as exc_info:
+            ensure_valid_strava_access_token(
+                db=db,
+                settings=harness.settings,
+                client_factory=lambda: httpx.Client(transport=transport, follow_redirects=False),
+                user_id=user.id,
+                now=now,
+            )
+
+    assert exc_info.value.status_code == 400

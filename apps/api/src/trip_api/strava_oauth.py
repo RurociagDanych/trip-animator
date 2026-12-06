@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -29,6 +30,10 @@ logger = logging.getLogger(__name__)
 
 TOKEN_REFRESH_LEEWAY = timedelta(seconds=60)
 _SINGLEFLIGHT_WAIT_SECONDS = 20.0
+# Another process may have won the refresh at Strava but not committed yet; Strava then
+# rejects our stale refresh token with 4xx. Bounded so a revoked token still fails fast.
+_ROTATION_POLL_ATTEMPTS = 3
+_ROTATION_POLL_INTERVAL_SECONDS = 0.3
 
 
 class StravaOAuthError(RuntimeError):
@@ -279,6 +284,19 @@ def _check_response_status(
     return "error"
 
 
+def _is_rotated(
+    fresh: _ConnectionSnapshot | None,
+    snap: _ConnectionSnapshot,
+    current_time: datetime,
+) -> bool:
+    return (
+        fresh is not None
+        and fresh.expires_at > current_time + TOKEN_REFRESH_LEEWAY
+        and (fresh.access_token_enc, fresh.refresh_token_enc)
+        != (snap.access_token_enc, snap.refresh_token_enc)
+    )
+
+
 def _clone_flight_error(exc: Exception) -> Exception:
     message = str(exc)
     if isinstance(exc, StravaRefreshError):
@@ -411,12 +429,12 @@ def ensure_valid_strava_access_token(
             status_kind = _check_response_status(resp)
             if status_kind == "error":
                 fresh = _load_snapshot(db, conn_id=snap.conn_id, user_id=None)
-                if (
-                    fresh is not None
-                    and fresh.expires_at > current_time + TOKEN_REFRESH_LEEWAY
-                    and (fresh.access_token_enc, fresh.refresh_token_enc)
-                    != (snap.access_token_enc, snap.refresh_token_enc)
-                ):
+                for _ in range(_ROTATION_POLL_ATTEMPTS):
+                    if _is_rotated(fresh, snap, current_time):
+                        break
+                    time.sleep(_ROTATION_POLL_INTERVAL_SECONDS)
+                    fresh = _load_snapshot(db, conn_id=snap.conn_id, user_id=None)
+                if fresh is not None and _is_rotated(fresh, snap, current_time):
                     token = decrypt_secret(fresh.access_token_enc, key, aad=aad)
                     flight.access_token = token
                     flight.snapshot = fresh
@@ -567,12 +585,17 @@ async def aensure_valid_strava_access_token(
                     conn_id=snap.conn_id,
                     user_id=None,
                 )
-                if (
-                    fresh is not None
-                    and fresh.expires_at > current_time + TOKEN_REFRESH_LEEWAY
-                    and (fresh.access_token_enc, fresh.refresh_token_enc)
-                    != (snap.access_token_enc, snap.refresh_token_enc)
-                ):
+                for _ in range(_ROTATION_POLL_ATTEMPTS):
+                    if _is_rotated(fresh, snap, current_time):
+                        break
+                    await asyncio.sleep(_ROTATION_POLL_INTERVAL_SECONDS)
+                    fresh = await asyncio.to_thread(
+                        _load_snapshot,
+                        db,
+                        conn_id=snap.conn_id,
+                        user_id=None,
+                    )
+                if fresh is not None and _is_rotated(fresh, snap, current_time):
                     token = decrypt_secret(fresh.access_token_enc, key, aad=aad)
                     flight.access_token = token
                     flight.snapshot = fresh
