@@ -260,6 +260,7 @@ def reap_expired(
                         RenderJob.id.in_(reaped_job_ids)
                         & RenderJob.status.in_(_TERMINAL_RENDER_STATUSES)
                     )
+                    .order_by(RenderJob.id)
                     .with_for_update()
                 ).all()
             )
