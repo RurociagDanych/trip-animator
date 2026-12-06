@@ -890,10 +890,12 @@ def test_dbt_build_error_names_the_failed_data_test(
         },
     ]
     monkeypatch.setattr(subprocess, "run", _failed_dbt_run_with_results(results))
-    with caplog.at_level("ERROR"), pytest.raises(DbtBuildError) as err:
+    with caplog.at_level("WARNING"), pytest.raises(DbtBuildError) as err:
         run_dbt_gold_build(tmp_path / "*.parquet", tmp_path / "gold")
     assert "test.p.not_null_stg_lat.abc" in str(err.value)
     assert "test.p.not_null_stg_lat.abc" in caplog.text
+    # The caller decides whether the failure is final, e.g. after a full refresh that recovers.
+    assert {r.levelname for r in caplog.records} == {"WARNING"}
     assert [f.unique_id for f in err.value.failures] == ["test.p.not_null_stg_lat.abc"]
     assert not err.value.fixable_by_full_refresh
 

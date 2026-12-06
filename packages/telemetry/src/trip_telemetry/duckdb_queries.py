@@ -920,7 +920,7 @@ def run_dbt_gold_build(
         header = f"dbt build failed (exit {proc.returncode})"
         if summary:
             header += f", failing nodes: {summary}"
-        logger.error("%s", header)
+        logger.warning("%s", header)
         raise DbtBuildError(
             f"{header}:\n{proc.stdout}\n{proc.stderr}".strip(),
             returncode=proc.returncode,
