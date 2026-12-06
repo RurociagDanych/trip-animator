@@ -943,3 +943,26 @@ def test_dbt_build_error_tells_stored_db_problems_from_data_problems(
     with pytest.raises(DbtBuildError) as err:
         run_dbt_gold_build(tmp_path / "*.parquet", tmp_path / "gold")
     assert err.value.fixable_by_full_refresh is fixable
+
+
+def test_dbt_build_error_without_failed_nodes_quotes_the_dbt_error_block(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    stdout = (
+        "10:00:00  Running with dbt=1.9\n"
+        "10:00:01  Encountered an error:\n"
+        "Compilation Error in model fct_splits (models/marts/fct_splits.sql)\n"
+        "  unexpected '}'\n"
+        "\n"
+        "10:00:01  Done.\n"
+    )
+
+    def _run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 2, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    with caplog.at_level("WARNING"), pytest.raises(DbtBuildError) as err:
+        run_dbt_gold_build(tmp_path / "*.parquet", tmp_path / "gold")
+    assert err.value.failures == ()
+    assert "Compilation Error in model fct_splits" in caplog.text
+    assert "Done." not in caplog.text

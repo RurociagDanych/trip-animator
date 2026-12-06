@@ -776,6 +776,14 @@ class DbtNodeFailure:
     message: str
 
     @property
+    def drift_line(self) -> str | None:
+        """First Binder or Catalog error line of the message, or None when it has none."""
+        for line in self.message.splitlines():
+            if _DBT_SCHEMA_DRIFT_RE.search(line):
+                return line.strip()
+        return None
+
+    @property
     def is_test(self) -> bool:
         """Whether the node is a data test rather than a model."""
         return self.unique_id.startswith("test.")
@@ -823,6 +831,20 @@ def _read_dbt_failures(run_results_path: Path) -> tuple[DbtNodeFailure, ...]:
         )
     except (OSError, ValueError, KeyError, TypeError):
         return ()
+
+
+def _dbt_error_block(stdout: str) -> str:
+    """Return the text dbt prints after `Encountered an error:`, up to the first blank line."""
+    lines = stdout.splitlines()
+    for i, line in enumerate(lines):
+        if line.rstrip().endswith("Encountered an error:"):
+            block: list[str] = []
+            for follow in lines[i + 1 :]:
+                if not follow.strip():
+                    break
+                block.append(follow.strip())
+            return ": " + " ".join(block) if block else ""
+    return ""
 
 
 _DBT_BUILD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -920,6 +942,9 @@ def run_dbt_gold_build(
         header = f"dbt build failed (exit {proc.returncode})"
         if summary:
             header += f", failing nodes: {summary}"
+        else:
+            # dbt died before any node ran, so only its own error block says why.
+            header += _dbt_error_block(proc.stdout)
         logger.warning("%s", header)
         raise DbtBuildError(
             f"{header}:\n{proc.stdout}\n{proc.stderr}".strip(),

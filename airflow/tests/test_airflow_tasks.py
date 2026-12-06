@@ -727,7 +727,8 @@ def test_dbt_gold_task_falls_back_to_one_full_refresh_for_an_unusable_seeded_db(
     assert any(
         r.levelname == "WARNING"
         and "full refresh" in r.getMessage()
-        and "incremental failed" in r.getMessage()
+        and drift.unique_id in r.getMessage()
+        and "Binder Error: table fct_splits has 12 columns" in r.getMessage()
         for r in caplog.records
     )
 

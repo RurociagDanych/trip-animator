@@ -240,14 +240,14 @@ def materialize_gold_marts(
                 timeout_seconds=timeout_seconds,
             )
         except DbtBuildError as exc:
-            # Only the seeded DB can be at fault; a failed data test would fail again after a
-            # full refresh and that rerun would hide which test it was.
+            # Only drift between the seeded DB and the models is worth a rebuild; a failed data
+            # test would fail again after a full refresh and hide which test it was.
             if not seeded_existing or names.pending or not exc.fixable_by_full_refresh:
                 raise
             logger.warning(
                 "Seeded Gold DuckDB is not usable for an incremental run, retrying with a full "
                 "refresh: %s",
-                exc.args[0].splitlines()[0],
+                "; ".join(f"{f.unique_id}: {f.drift_line}" for f in exc.failures),
             )
             (tmp_gold_dir / "trip_analytics.duckdb").unlink(missing_ok=True)
             run_dbt_gold_build(
