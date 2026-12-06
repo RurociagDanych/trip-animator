@@ -53,3 +53,25 @@ def test_abort_during_finish_terminates_ffmpeg(tmp_path: Path) -> None:
     assert isinstance(results["finish"], EncoderError)
 
 
+def test_finish_does_not_block_forever_on_stuck_writer(tmp_path: Path) -> None:
+    encoder = _encoder(tmp_path, SLEEPER)
+    proc = encoder._proc
+    assert proc is not None
+    results: dict[str, object] = {}
+    writer = _run_in_thread(
+        lambda: [encoder.write_frame(b"x" * 1_000_000) for _ in range(200)], results, "write"
+    )
+    time.sleep(0.5)
+    assert writer.is_alive()
+
+    started = time.monotonic()
+    with pytest.raises(EncoderError):
+        encoder.finish(timeout_seconds=1.0)
+
+    assert time.monotonic() - started < 15.0
+    assert proc.poll() is not None
+    writer.join(timeout=10.0)
+    assert not writer.is_alive()
+    assert isinstance(results["write"], EncoderError)
+
+

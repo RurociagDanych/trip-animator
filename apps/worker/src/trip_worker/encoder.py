@@ -304,8 +304,18 @@ class StreamingVideoEncoder:
             proc = self._proc
             stderr_thread = self._stderr_thread
 
-        with self._write_lock:
-            self._close_stdin(proc, flush=True)
+        if self._write_lock.acquire(timeout=timeout_seconds):
+            try:
+                self._close_stdin(proc, flush=True)
+            finally:
+                self._write_lock.release()
+        else:
+            # A writer is blocked on a full pipe; killing ffmpeg is the only way to unblock it.
+            self._terminate(proc)
+            self._join_stderr(stderr_thread)
+            raise EncoderError(
+                f"Timed out waiting for an in-flight frame write before finishing ({timeout_seconds}s)"
+            )
 
         try:
             returncode = proc.wait(timeout=timeout_seconds)
