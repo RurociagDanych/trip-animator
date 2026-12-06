@@ -1257,24 +1257,30 @@ def _authenticate_delete_account(
     session_factory: sessionmaker[Session],
     request: Request,
     settings: Settings,
-) -> tuple[uuid.UUID, str | None]:
+) -> tuple[uuid.UUID, uuid.UUID, str | None]:
     with session_factory() as db:
         auth = authenticate_request(request, db, settings)
         provided_csrf = request.headers.get("X-CSRF-Token")
         if not verify_csrf_token(auth.session.csrf_token, provided_csrf):
             raise HTTPException(status_code=403, detail="CSRF token missing or invalid")
-        return auth.user.id, auth.user.password_hash
+        return auth.user.id, auth.session.id, auth.user.password_hash
 
 
 def _delete_account_records(
     session_factory: sessionmaker[Session],
     settings: Settings,
     user_id: uuid.UUID,
+    session_id: uuid.UUID,
+    expected_password_hash: str | None,
 ) -> _AccountCleanupPlan:
     with session_factory() as db:
-        user = db.get(User, user_id)
+        user = db.scalar(select(User).where(User.id == user_id).with_for_update())
         if user is None:
             raise HTTPException(status_code=401, detail="Account inactive or missing")
+        if db.get(SessionRecord, session_id) is None:
+            raise HTTPException(status_code=401, detail="Invalid or expired session")
+        if user.password_hash != expected_password_hash:
+            raise HTTPException(status_code=400, detail="Current password is incorrect")
 
         strava_access_token: str | None = None
         strava_conn = db.scalar(
@@ -1417,7 +1423,7 @@ async def delete_account(
     body: Annotated[DeleteAccountRequest | None, Body()] = None,
 ) -> Response:
     session_factory = cast(sessionmaker[Session], request.app.state.session_factory)
-    user_id, password_hash = await asyncio.to_thread(
+    user_id, session_id, password_hash = await asyncio.to_thread(
         _authenticate_delete_account,
         session_factory,
         request,
@@ -1442,6 +1448,8 @@ async def delete_account(
         session_factory,
         settings,
         user_id,
+        session_id,
+        password_hash,
     )
 
     if cleanup.strava_access_token is not None:
