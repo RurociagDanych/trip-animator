@@ -144,10 +144,9 @@ def materialize_gold_marts(
     dbt_project_dir: Path | None = None,
     timeout_seconds: float = 120.0,
     summit_names: SummitNamesLoader | None = None,
+    gold_key: str = GOLD_DUCKDB_KEY,
 ) -> dict[str, Any]:
     """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and atomically swap DB.
-
-    With an S3 store the swapped DB is then uploaded to `GOLD_DUCKDB_KEY` by streaming upload.
 
     The Climb models read the Summit Names file of the current Marked Trails build; the task
     waits for the loader to download it once into its local cache. Without
@@ -180,8 +179,7 @@ def materialize_gold_marts(
                 seeded_existing = False
         elif isinstance(store, S3ObjectStore):
             try:
-                seed_bytes = store.get_bytes(GOLD_DUCKDB_KEY)
-                (tmp_gold_dir / "trip_analytics.duckdb").write_bytes(seed_bytes)
+                store.get_file(gold_key, tmp_gold_dir / "trip_analytics.duckdb")
                 seeded_existing = True
             except FileNotFoundError:
                 seeded_existing = False
@@ -244,11 +242,6 @@ def materialize_gold_marts(
                 staged_swap.unlink(missing_ok=True)
             raise
 
-    # Without a shared volume the API reads Gold only from S3, so a build that is not
-    # uploaded would leave it serving a stale DB. Upload failures must fail the task.
-    if isinstance(store, S3ObjectStore):
-        store.put_file(GOLD_DUCKDB_KEY, target_db)
-
     return {
         "status": "success",
         "silver_count": len(refs),
@@ -257,6 +250,24 @@ def materialize_gold_marts(
         "downloaded_count": downloaded,
         "cached_count": reused,
     }
+
+
+def publish_gold_duckdb(
+    store: ObjectStore,
+    *,
+    key: str = GOLD_DUCKDB_KEY,
+    gold_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Upload the validated Gold DuckDB to `key` when the store is S3; local stores are a no-op."""
+    target_db = resolve_gold_output_dir(gold_dir) / "trip_analytics.duckdb"
+    if not target_db.is_file():
+        raise FileNotFoundError(f"Gold DuckDB not found at {target_db}")
+    # Without a shared volume the API reads Gold only from S3, so a build that is not
+    # uploaded would leave it serving a stale DB. Upload failures must fail the task.
+    if isinstance(store, S3ObjectStore):
+        store.put_file(key, target_db)
+        return {"published": True, "key": key}
+    return {"published": False}
 
 
 def validate_gold_marts(

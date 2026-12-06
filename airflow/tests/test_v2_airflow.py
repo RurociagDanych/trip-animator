@@ -17,6 +17,7 @@ from sqlalchemy import select
 from trip_airflow.dbt_gold import (
     discover_silver_parquets,
     materialize_gold_marts,
+    publish_gold_duckdb,
     validate_gold_marts,
 )
 from trip_airflow.ingest_worker import (
@@ -399,7 +400,8 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
         def __init__(self) -> None:
             self.objects: dict[str, bytes] = {stage1.silver_object_key: silver_bytes}
             self.gold_get_calls = 0
-            self.uploads: list[tuple[str, str, bytes]] = []
+            self.get_object_gold_calls = 0
+            self.uploads: list[tuple[str, str, bytes, dict[str, Any]]] = []
             self.upload_error: Exception | None = None
 
         def upload_file(
@@ -407,11 +409,32 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
             Filename: str,
             Bucket: str,
             Key: str,
-            **_: Any,  # noqa: N803
+            ExtraArgs: dict[str, Any] | None = None,  # noqa: N803
+            **_: Any,
         ) -> None:
             if self.upload_error is not None:
                 raise self.upload_error
-            self.uploads.append((Bucket, Key, Path(Filename).read_bytes()))
+            self.uploads.append((Bucket, Key, Path(Filename).read_bytes(), ExtraArgs or {}))
+
+        def download_file(
+            self,
+            Bucket: str,  # noqa: N803
+            Key: str,  # noqa: N803
+            Filename: str,  # noqa: N803
+            **_: Any,
+        ) -> None:
+            _ = Bucket
+            if Key.endswith(".duckdb"):
+                self.gold_get_calls += 1
+            if Key not in self.objects:
+                raise ClientError(
+                    {
+                        "Error": {"Code": "404", "Message": "Not Found"},
+                        "ResponseMetadata": {"HTTPStatusCode": 404},
+                    },
+                    "HeadObject",
+                )
+            Path(Filename).write_bytes(self.objects[Key])
 
         def get_paginator(self, op_name: str) -> _FakePaginator:
             assert op_name == "list_objects_v2"
@@ -419,8 +442,8 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
 
         def get_object(self, *, Bucket: str, Key: str) -> dict[str, Any]:
             _ = Bucket
-            if Key == "gold/trip_analytics.duckdb":
-                self.gold_get_calls += 1
+            if Key.startswith("gold/"):
+                self.get_object_gold_calls += 1
             if Key not in self.objects:
                 raise ClientError(
                     {
@@ -438,19 +461,57 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
     res1 = materialize_gold_marts(s3_store, gold_dir=ephemeral_gold_1)
     assert res1["silver_count"] == 1
     assert fake_client.gold_get_calls == 1
+    assert fake_client.get_object_gold_calls == 0
+    assert fake_client.uploads == []
     built_1 = (ephemeral_gold_1 / "trip_analytics.duckdb").read_bytes()
-    assert fake_client.uploads == [("trip-test", "gold/trip_analytics.duckdb", built_1)]
+
+    published = publish_gold_duckdb(s3_store, gold_dir=ephemeral_gold_1)
+    assert published == {"published": True, "key": "gold/trip_analytics.duckdb"}
+    assert fake_client.uploads == [
+        (
+            "trip-test",
+            "gold/trip_analytics.duckdb",
+            built_1,
+            {"ContentType": "application/octet-stream"},
+        )
+    ]
 
     fake_client.objects["gold/trip_analytics.duckdb"] = built_1
-    fake_client.uploads.clear()
     ephemeral_gold_2 = tmp_path / "ephemeral_run_2"
     res2 = materialize_gold_marts(s3_store, gold_dir=ephemeral_gold_2)
     assert res2["silver_count"] == 1
     assert fake_client.gold_get_calls == 2
+    assert fake_client.get_object_gold_calls == 0
     validated = validate_gold_marts(gold_dir=ephemeral_gold_2, expected_stage_count=1)
     assert validated["validated"] is True
     assert len(fake_client.uploads) == 1
 
     fake_client.upload_error = OSError("upload refused")
     with pytest.raises(OSError, match="upload refused"):
-        materialize_gold_marts(s3_store, gold_dir=tmp_path / "ephemeral_run_3")
+        publish_gold_duckdb(s3_store, gold_dir=ephemeral_gold_2)
+
+    fake_client.upload_error = None
+    fake_client.objects["custom/gold.duckdb"] = built_1
+    res3 = materialize_gold_marts(
+        s3_store, gold_dir=tmp_path / "ephemeral_run_3", gold_key="custom/gold.duckdb"
+    )
+    assert res3["silver_count"] == 1
+    assert fake_client.gold_get_calls == 3
+    published = publish_gold_duckdb(
+        s3_store, key="custom/gold.duckdb", gold_dir=tmp_path / "ephemeral_run_3"
+    )
+    assert published == {"published": True, "key": "custom/gold.duckdb"}
+    assert fake_client.uploads[-1][1] == "custom/gold.duckdb"
+
+
+def test_publish_gold_duckdb_local_store_uploads_nothing_and_requires_file(
+    airflow_harness: Any,
+) -> None:
+    with pytest.raises(FileNotFoundError):
+        publish_gold_duckdb(airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    airflow_harness.gold_dir.mkdir(parents=True, exist_ok=True)
+    (airflow_harness.gold_dir / "trip_analytics.duckdb").write_bytes(b"x")
+    assert publish_gold_duckdb(airflow_harness.store, gold_dir=airflow_harness.gold_dir) == {
+        "published": False
+    }
+    assert not object_exists(airflow_harness.store, "gold/trip_analytics.duckdb")
