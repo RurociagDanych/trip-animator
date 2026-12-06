@@ -897,6 +897,24 @@ def test_dbt_build_error_names_the_failed_data_test(
                 {"unique_id": "model.p.m", "status": "error", "message": "Catalog Error: x"},
                 {"unique_id": "test.p.t.abc", "status": "error", "message": "Catalog Error: x"},
             ],
+            True,
+        ),
+        (
+            [
+                {
+                    "unique_id": "test.p.not_null_m_trip_id.abc",
+                    "status": "error",
+                    "message": "Binder Error: Referenced column trip_id not found",
+                }
+            ],
+            True,
+        ),
+        (
+            [{"unique_id": "test.p.t.abc", "status": "error", "message": "Parser Error: x"}],
+            False,
+        ),
+        (
+            [{"unique_id": "test.p.t.abc", "status": "fail", "message": "Binder Error: x"}],
             False,
         ),
     ],

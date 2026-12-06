@@ -796,13 +796,13 @@ class DbtBuildError(RuntimeError):
     def fixable_by_full_refresh(self) -> bool:
         """Whether rebuilding from an empty database can fix this failure.
 
-        A failed data test or a model error that is not schema drift is a problem of the data
-        or the SQL, which a clean rebuild reproduces. A failure before any node ran (the
-        database could not be opened, WAL or version mismatch) and schema drift in a model are
-        properties of the stored database.
+        A data assertion that fails (status `fail`) or an error that is not schema drift is a
+        problem of the data or the SQL, which a clean rebuild reproduces. A Binder or Catalog
+        error is drift between the stored tables and the models, whether it surfaces in a model
+        or in a test of a column the model added; a rebuild from scratch fixes that.
         """
         return all(
-            not f.is_test and _DBT_SCHEMA_DRIFT_RE.search(f.message) is not None
+            f.status == "error" and _DBT_SCHEMA_DRIFT_RE.search(f.message) is not None
             for f in self.failures
         )
 
