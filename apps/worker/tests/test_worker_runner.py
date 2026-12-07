@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -32,6 +33,7 @@ from trip_worker.runner import (
     HEARTBEAT_SQL,
     MARK_FAILED_SQL,
     MARK_SUCCEEDED_SQL,
+    _finalize_chunked_job,
     _record_local_render_cost_on_conn,
     mark_job_failed,
     mark_job_succeeded,
@@ -2412,3 +2414,82 @@ def test_record_local_render_cost_on_conn_statuses_refund_errors_and_dedup(
             duration_ms=1_000,
             settings=settings,
         )
+
+
+def test_finalize_chunked_job_stays_succeeded_when_chunk_cleanup_raises_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    job = ClaimedJob(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        owner_user_id=uuid.uuid4(),
+        spec_json={},
+        attempt_count=1,
+    )
+    chunk_key = f"outputs/chunks/{job.id}/0000.mp4"
+    store = LocalObjectStore(tmp_path / "objects")
+    store.put_bytes(chunk_key, b"chunk")
+    real_delete = store.delete
+
+    def flaky_delete(key: str) -> None:
+        if key == chunk_key:
+            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "nope"}}, "DeleteObject")
+        real_delete(key)
+
+    monkeypatch.setattr(store, "delete", flaky_delete)
+
+    audit_types: list[str] = []
+    succeeded_calls: list[uuid.UUID] = []
+
+    class _Cursor:
+        def fetchall(self) -> list[tuple[int, int, int, str]]:
+            return [(0, 0, 100, chunk_key)]
+
+        def fetchone(self) -> None:
+            return None
+
+    class _Conn:
+        def execute(self, *_a: Any, **_kw: Any) -> _Cursor:
+            return _Cursor()
+
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    @contextmanager
+    def conn_factory() -> Iterator[Any]:
+        yield _Conn()
+
+    manifest = SimpleNamespace(fps=30, is_preview=False)
+    probe = SimpleNamespace(width=1280, height=720, duration_s=1.0)
+    monkeypatch.setattr(
+        "trip_worker.runner._load_pre_serialized_manifest_and_photo_assets",
+        lambda *_a, **_kw: (False, manifest, None),
+    )
+    monkeypatch.setattr("trip_worker.runner.concat_mp4_chunks", lambda *_a, **_kw: None)
+    monkeypatch.setattr("trip_worker.runner._verify_and_upload_render", lambda *_a, **_kw: probe)
+    monkeypatch.setattr(
+        "trip_worker.runner.mark_job_succeeded",
+        lambda *_a, **kw: succeeded_calls.append(kw["job_id"]) or True,
+    )
+    monkeypatch.setattr(
+        "trip_worker.runner.record_audit_event",
+        lambda _conn, **kw: audit_types.append(kw["event_type"]),
+    )
+    monkeypatch.setattr(
+        "trip_worker.runner._record_job_cost_with_metrics_on_conn", lambda *_a, **_kw: None
+    )
+
+    with caplog.at_level("WARNING", logger="trip_worker.runner"):
+        status = _finalize_chunked_job(conn_factory, job, WorkerSettings(), store)
+
+    assert status == "succeeded"
+    assert succeeded_calls == [job.id]
+    assert audit_types == ["render_succeeded"]
+    assert any(
+        r.levelname == "WARNING" and "cleanup" in r.getMessage().lower() for r in caplog.records
+    )

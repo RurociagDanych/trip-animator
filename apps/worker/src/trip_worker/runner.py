@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -582,6 +582,22 @@ def _delete_blob_best_effort(store: ObjectStore, key: str) -> None:
         store.delete(key)
     except Exception:
         logger.debug("Best-effort blob delete failed for %s", key, exc_info=True)
+
+
+def _cleanup_chunk_blobs_after_success(
+    store: ObjectStore, job_id: uuid.UUID, chunk_keys: Sequence[str]
+) -> None:
+    """Delete the chunk manifest and chunk blobs of a job already committed as succeeded.
+
+    Runs outside the DB transaction and swallows every error: the render is finished,.
+    """
+    for key in (chunk_manifest_key(job_id), *chunk_keys):
+        try:
+            store.delete(key)
+        except Exception:
+            logger.warning(
+                "Post-success cleanup of %s failed for job %s", key, job_id, exc_info=True
+            )
 
 
 def _render_fn_accepts_browser(render_fn: Callable[..., Any]) -> bool:
@@ -1768,13 +1784,6 @@ def _finalize_chunked_job(
                         return "cancelled"
                     return "lost_lease"
 
-                _delete_blob_best_effort(store, chunk_manifest_key(job.id))
-                for _ci, _sf, _ef, chunk_key in chunks_meta:
-                    try:
-                        store.delete(chunk_key)
-                    except OSError:
-                        pass
-
                 record_audit_event(
                     conn,
                     user_id=job.owner_user_id,
@@ -1797,6 +1806,8 @@ def _finalize_chunked_job(
                 return "succeeded"
 
             final_status = lease.run(_commit_final)
+            if final_status == "succeeded":
+                _cleanup_chunk_blobs_after_success(store, job.id, [m[3] for m in chunks_meta])
             if final_status in {"succeeded", "cancelled"}:
                 _record_final_cost(lease, status=final_status, fallback_chunks=chunks_count)
             return final_status
