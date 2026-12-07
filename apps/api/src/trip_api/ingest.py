@@ -1374,7 +1374,13 @@ def select_silver_replay_candidate_ids(
     stage_id: uuid.UUID | None = None,
     limit: int | None = None,
 ) -> list[uuid.UUID]:
-    """Return ids of stages pending replay, oldest first; ids only so no ORM state goes stale."""
+    """Return ids of stages pending replay; ids only so no ORM state goes stale.
+
+    Stages with fewer infrastructure deferrals come first, oldest first within a tie. A stage
+    whose own object keeps failing (permissions, object state) is deferred over and over and
+    would otherwise sit at the head of the batch and, because a run stops at the first
+    deferral, keep every stage behind it from being replayed.
+    """
     stmt = select(Stage.id).where(
         silver_replay_candidate_clause(target_etl_version, datetime.now(UTC))
     )
@@ -1382,7 +1388,7 @@ def select_silver_replay_candidate_ids(
         stmt = stmt.where(Stage.project_id == project_id)
     if stage_id is not None:
         stmt = stmt.where(Stage.id == stage_id)
-    stmt = stmt.order_by(Stage.created_at.asc())
+    stmt = stmt.order_by(Stage.silver_replay_deferrals.asc(), Stage.created_at.asc())
     if limit is not None:
         stmt = stmt.limit(limit)
     return list(db.scalars(stmt).all())

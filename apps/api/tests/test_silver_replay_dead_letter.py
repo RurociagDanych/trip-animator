@@ -25,6 +25,7 @@ from trip_api.ingest import (
     is_infrastructure_error,
     record_silver_replay_failure,
     replay_outdated_silver_stages,
+    select_silver_replay_candidate_ids,
     silver_replay_backoff,
 )
 from trip_api.services import (
@@ -584,6 +585,25 @@ def test_outage_stops_the_run_after_the_first_infrastructure_failure(
 
 def test_lease_outlasts_the_dag_execution_timeout_by_a_margin() -> None:
     assert SILVER_REPLAY_LEASE == SILVER_REPLAY_EXECUTION_TIMEOUT + timedelta(minutes=5)
+
+
+def test_stages_that_keep_being_deferred_do_not_block_the_head_of_the_queue(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    _, (stuck, fresh) = _seed(harness, poisoned=0, valid=2, gpx=sample_gpx)
+    with harness.session_factory() as db:
+        row = db.get(Stage, stuck)
+        assert row is not None
+        row.silver_replay_deferrals = 4
+        row.silver_replay_next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+
+    with harness.session_factory() as db:
+        ordered = select_silver_replay_candidate_ids(db, TARGET)
+        first_batch = select_silver_replay_candidate_ids(db, TARGET, limit=1)
+
+    assert ordered == [fresh, stuck]
+    assert first_batch == [fresh]
 
 
 def test_backoff_doubles_from_five_minutes_up_to_six_hours() -> None:
