@@ -1851,3 +1851,29 @@ def test_replay_write_phase_db_outage_still_deletes_new_silver_and_defers(
     after = _stage(harness, sid)
     assert after.silver_object_key == old_silver_key
     assert after.etl_version == 0
+
+
+def test_replay_logs_the_traceback_when_the_stage_existence_check_fails(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+
+    def fail_put(key: str, data: bytes, **kwargs: object) -> None:
+        raise RuntimeError("store write failed")
+
+    def fail_stage_exists(session: object, target_stage_id: uuid.UUID) -> bool:
+        raise OperationalError("SELECT", {}, Exception("db down"))
+
+    monkeypatch.setattr(harness.store, "put_bytes", fail_put)
+    monkeypatch.setattr(ingest, "_stage_exists", fail_stage_exists)
+    with caplog.at_level(logging.WARNING, logger="trip_api.ingest"):
+        with harness.session_factory() as db:
+            result = ingest.replay_one_stage(db, harness.store, sid, target_etl_version=TARGET)
+
+    assert result.outcome == "deferred"
+    records = [r for r in caplog.records if "Could not check whether stage" in r.getMessage()]
+    assert len(records) == 1
+    assert records[0].exc_info is not None

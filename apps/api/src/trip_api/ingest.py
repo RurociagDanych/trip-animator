@@ -1624,6 +1624,7 @@ def replay_one_stage(
                     "Could not check whether stage %s still exists after replay failure: %s",
                     stage_id,
                     check_exc,
+                    exc_info=True,
                 )
                 db.rollback()
                 return StageReplayResult("deferred", project_id)
