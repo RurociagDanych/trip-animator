@@ -906,7 +906,12 @@ def _parse_bronze_for_replay(stage: Stage, raw_bronze: bytes) -> ParsedTrack:
     )
 
 
-def _build_stage_artifacts(stage: Stage, raw_bronze: bytes) -> _StageArtifacts:
+def _build_stage_artifacts(
+    stage: Stage,
+    raw_bronze: bytes,
+    *,
+    target_etl_version: int,
+) -> _StageArtifacts:
     """Parse Bronze and build every Silver object in memory; touches neither store nor DB."""
     parsed = _parse_bronze_for_replay(stage, raw_bronze)
     df, summary = build_silver_dataframe(
@@ -928,11 +933,15 @@ def _build_stage_artifacts(stage: Stage, raw_bronze: bytes) -> _StageArtifacts:
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
             summit_names=names,
+            silver_object_key=stage.silver_object_key,
+            etl_version=target_etl_version,
         )
         chart_gz = build_stage_chart_cache_bytes(
             pq_path,
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
+            silver_object_key=stage.silver_object_key,
+            etl_version=target_etl_version,
         )
         silver_parquet = pq_path.read_bytes()
         events_parquet = events_path.read_bytes() if events_path.exists() else None
@@ -949,7 +958,11 @@ def _build_stage_artifacts(stage: Stage, raw_bronze: bytes) -> _StageArtifacts:
     ]
     lod_gz = (
         build_lod_cache_payload(
-            active_tuples, trim_start_s=stage.trim_start_s, trim_end_s=stage.trim_end_s
+            active_tuples,
+            trim_start_s=stage.trim_start_s,
+            trim_end_s=stage.trim_end_s,
+            silver_object_key=stage.silver_object_key,
+            etl_version=target_etl_version,
         )
         if active_tuples
         else None
@@ -1525,7 +1538,7 @@ def replay_one_stage(
     try:
         raw_bronze = store.get_bytes(stage.bronze_object_key)
         phase = "build"
-        artifacts = _build_stage_artifacts(stage, raw_bronze)
+        artifacts = _build_stage_artifacts(stage, raw_bronze, target_etl_version=target_etl_version)
         phase = "write"
         locked = _lock_stage(db, stage_id)
         if locked is None or not _holds_lease(locked, leased):

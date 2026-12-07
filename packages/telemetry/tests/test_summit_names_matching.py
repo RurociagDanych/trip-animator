@@ -147,8 +147,19 @@ def test_events_record_the_summit_names_build_id(stage_path: Path, tmp_path: Pat
         tmp_path, [Feature(1, "Colle Esempio", "pass", SUMMIT_NORTH_M, 0.0, None)], "2026-11-30"
     )
     events_path = tmp_path / "events.parquet"
-    build_stage_events_parquet(stage_path, events_path, stage_id=STAGE, summit_names=names)
-    loaded = read_stage_events_parquet(events_path)
+    build_stage_events_parquet(
+        stage_path,
+        events_path,
+        stage_id=STAGE,
+        summit_names=names,
+        silver_object_key="silver/p/s.parquet",
+        etl_version=1,
+    )
+    loaded = read_stage_events_parquet(
+        events_path,
+        silver_object_key="silver/p/s.parquet",
+        etl_version=1,
+    )
     assert loaded is not None
     assert loaded.summit_names_build_id == "2026-11-30"
     assert loaded.climbs[0].summit_name == "Colle Esempio"
