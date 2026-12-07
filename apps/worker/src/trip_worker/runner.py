@@ -589,7 +589,8 @@ def _cleanup_chunk_blobs_after_success(
 ) -> None:
     """Delete the chunk manifest and chunk blobs of a job already committed as succeeded.
 
-    Runs outside the DB transaction and swallows every error: the render is finished,.
+    Runs outside the DB transaction and swallows every error: the render is
+    already finished, so a leftover blob must never turn the job into a failure.
     """
     for key in (chunk_manifest_key(job_id), *chunk_keys):
         try:
