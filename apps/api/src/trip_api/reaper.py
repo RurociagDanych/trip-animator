@@ -13,6 +13,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 from trip_object_store import ObjectStore
 from trip_object_store import build_object_store as build_store_from_config
+from trip_telemetry import chunk_manifest_key
 
 from trip_api.config import Settings, object_store_config
 from trip_api.db import (
@@ -199,7 +200,7 @@ def reap_expired(
                 for key in (
                     job.output_object_key,
                     job.thumbnail_key,
-                    f"outputs/manifests/{job.id}.json" if job.is_chunked else None,
+                    chunk_manifest_key(job.id) if job.is_chunked else None,
                     *(key for _, key in chunks_by_job.get(job.id, []) if key),
                 )
                 if key

@@ -9,12 +9,13 @@ from datetime import UTC, datetime
 from typing import Annotated, Any, Literal, cast
 from xml.sax.saxutils import escape as xml_escape
 
-from fastapi import APIRouter, Body, HTTPException, Query, Response
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from sqlalchemy import CursorResult, func, select, update
 from trip_telemetry import query_stage_export_points, query_stage_kpis
 
 from trip_api.db import AuditEvent, Project, ProjectPhoto, RenderJob, Stage, User
 from trip_api.deps import AppSettings, CsrfAuth, CurrentAuth, DbSession, StoreDep, ensure_utc
+from trip_api.render_cleanup import cancel_remote_renders, collect_render_job_cleanup
 from trip_api.schemas import (
     AuditEventOut,
     ProjectCreateRequest,
@@ -213,6 +214,7 @@ def delete_project(
     auth: CsrfAuth,
     db: DbSession,
     store: StoreDep,
+    request: Request,
 ) -> Response:
     project = get_owned_project(db, project_id, auth.user.id)
     stages = get_project_stages(db, project.id)
@@ -235,11 +237,8 @@ def delete_project(
         )
     for photo in photos:
         keys_to_delete.extend([photo.object_key, photo.thumb_object_key])
-    for job in jobs:
-        if job.output_object_key:
-            keys_to_delete.append(job.output_object_key)
-        if job.thumbnail_key:
-            keys_to_delete.append(job.thumbnail_key)
+    job_cleanup = collect_render_job_cleanup(db, jobs)
+    keys_to_delete.extend(job_cleanup.keys_to_delete)
 
     write_audit_event(
         db,
@@ -251,7 +250,11 @@ def delete_project(
     db.delete(project)
     db.commit()
 
-    for key in keys_to_delete:
+    render_backend = getattr(request.app.state, "render_backend", None)
+    if render_backend is not None:
+        cancel_remote_renders(render_backend, job_cleanup, context="project deletion")
+
+    for key in dict.fromkeys(keys_to_delete):
         try:
             store.delete(key)
         except Exception:

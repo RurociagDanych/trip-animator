@@ -68,6 +68,11 @@ from trip_api.google_oidc import (
 )
 from trip_api.library_view import LibraryView
 from trip_api.rate_limit import check_rate_limit
+from trip_api.render_cleanup import (
+    RenderJobCleanup,
+    cancel_remote_renders,
+    collect_render_job_cleanup,
+)
 from trip_api.schemas import (
     AuthSessionOut,
     ChangePasswordRequest,
@@ -1249,8 +1254,7 @@ async def _deauthorize_strava_best_effort(
 class _AccountCleanupPlan:
     strava_access_token: str | None
     keys_to_delete: list[str]
-    remote_executions_to_cancel: list[str]
-    remote_jobs_to_cleanup: list[uuid.UUID]
+    job_cleanup: RenderJobCleanup
 
 
 def _authenticate_delete_account(
@@ -1325,15 +1329,6 @@ def _delete_account_records(
             ).all()
         )
         render_job_ids = [job.id for job in render_jobs]
-        render_chunks = (
-            list(
-                db.scalars(
-                    select(RenderJobChunk).where(RenderJobChunk.render_job_id.in_(render_job_ids))
-                ).all()
-            )
-            if render_job_ids
-            else []
-        )
         vault_activities = list(
             db.scalars(select(VaultActivity).where(VaultActivity.user_id == user_id)).all()
         )
@@ -1352,22 +1347,8 @@ def _delete_account_records(
             )
         for photo in photos:
             keys_to_delete.extend([photo.object_key, photo.thumb_object_key])
-        remote_executions_to_cancel: list[str] = []
-        remote_jobs_to_cleanup: list[uuid.UUID] = []
-        for job in render_jobs:
-            if job.output_object_key:
-                keys_to_delete.append(job.output_object_key)
-            if job.thumbnail_key:
-                keys_to_delete.append(job.thumbnail_key)
-            if job.is_chunked:
-                keys_to_delete.append(f"outputs/manifests/{job.id}.json")
-            if job.render_backend == "aws_sfn_lambda":
-                remote_jobs_to_cleanup.append(job.id)
-                if job.external_execution_id and job.status in ("queued", "running"):
-                    remote_executions_to_cancel.append(job.external_execution_id)
-        for chunk in render_chunks:
-            if chunk.chunk_object_key:
-                keys_to_delete.append(chunk.chunk_object_key)
+        job_cleanup = collect_render_job_cleanup(db, render_jobs)
+        keys_to_delete.extend(job_cleanup.keys_to_delete)
         for activity in vault_activities:
             if activity.bronze_object_key:
                 keys_to_delete.append(activity.bronze_object_key)
@@ -1410,8 +1391,7 @@ def _delete_account_records(
         return _AccountCleanupPlan(
             strava_access_token=strava_access_token,
             keys_to_delete=keys_to_delete,
-            remote_executions_to_cancel=remote_executions_to_cancel,
-            remote_jobs_to_cleanup=remote_jobs_to_cleanup,
+            job_cleanup=job_cleanup,
         )
 
 
@@ -1457,16 +1437,12 @@ async def delete_account(
 
     render_backend = getattr(request.app.state, "render_backend", None)
     if render_backend is not None:
-        for exec_id in cleanup.remote_executions_to_cancel:
-            try:
-                await asyncio.to_thread(render_backend.cancel, exec_id)
-            except Exception:
-                logger.warning("Failed to cancel remote render execution during account deletion")
-        for job_id in cleanup.remote_jobs_to_cleanup:
-            try:
-                await asyncio.to_thread(render_backend.cleanup_staging, job_id)
-            except Exception:
-                logger.warning("Failed to clean up remote render staging during account deletion")
+        await asyncio.to_thread(
+            cancel_remote_renders,
+            render_backend,
+            cleanup.job_cleanup,
+            context="account deletion",
+        )
 
     for obj_key in dict.fromkeys(cleanup.keys_to_delete):
         try:

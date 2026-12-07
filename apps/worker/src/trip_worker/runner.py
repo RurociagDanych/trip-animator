@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -582,6 +582,23 @@ def _delete_blob_best_effort(store: ObjectStore, key: str) -> None:
         store.delete(key)
     except Exception:
         logger.debug("Best-effort blob delete failed for %s", key, exc_info=True)
+
+
+def _cleanup_chunk_blobs_after_success(
+    store: ObjectStore, job_id: uuid.UUID, chunk_keys: Sequence[str]
+) -> None:
+    """Delete the chunk manifest and chunk blobs of a job already committed as succeeded.
+
+    Runs outside the DB transaction and swallows every error: the render is
+    already finished, so a leftover blob must never turn the job into a failure.
+    """
+    for key in (chunk_manifest_key(job_id), *chunk_keys):
+        try:
+            store.delete(key)
+        except Exception:
+            logger.warning(
+                "Post-success cleanup of %s failed for job %s", key, job_id, exc_info=True
+            )
 
 
 def _render_fn_accepts_browser(render_fn: Callable[..., Any]) -> bool:
@@ -1768,13 +1785,6 @@ def _finalize_chunked_job(
                         return "cancelled"
                     return "lost_lease"
 
-                _delete_blob_best_effort(store, chunk_manifest_key(job.id))
-                for _ci, _sf, _ef, chunk_key in chunks_meta:
-                    try:
-                        store.delete(chunk_key)
-                    except OSError:
-                        pass
-
                 record_audit_event(
                     conn,
                     user_id=job.owner_user_id,
@@ -1797,6 +1807,8 @@ def _finalize_chunked_job(
                 return "succeeded"
 
             final_status = lease.run(_commit_final)
+            if final_status == "succeeded":
+                _cleanup_chunk_blobs_after_success(store, job.id, [m[3] for m in chunks_meta])
             if final_status in {"succeeded", "cancelled"}:
                 _record_final_cost(lease, status=final_status, fallback_chunks=chunks_count)
             return final_status
@@ -1846,6 +1858,9 @@ def _finalize_chunked_job(
                     )
                 conn.commit()
                 _delete_blob_best_effort(store, chunk_manifest_key(job.id))
+                if row is None and is_job_cancelled(conn, job_id=job.id):
+                    # Cancelled or deleted mid-finalize: no failure to audit or refund.
+                    return ("cancelled", False)
                 record_audit_event(
                     conn,
                     user_id=job.owner_user_id,
@@ -2009,7 +2024,7 @@ def _process_claimed_chunk(
                 if row is None:
                     conn.commit()
                     if is_job_cancelled(conn, job_id=chunk.render_job_id):
-                        store.delete(chunk_key)
+                        _delete_blob_best_effort(store, chunk_key)
                         return ("cancelled", None)
                     return ("lost_lease", None)
 
@@ -2643,8 +2658,8 @@ def _run_claimed_job_in_lease(
             )
             if not committed:
                 if is_job_cancelled(conn, job_id=job.id):
-                    store.delete(output_key)
-                    store.delete(thumbnail_key)
+                    _delete_blob_best_effort(store, output_key)
+                    _delete_blob_best_effort(store, thumbnail_key)
                     return "cancelled"
                 logger.warning(
                     "Lost lease/fencing token for job %s (attempt=%d) before commit",

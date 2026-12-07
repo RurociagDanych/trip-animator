@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import psycopg
@@ -32,6 +34,7 @@ from trip_worker.runner import (
     HEARTBEAT_SQL,
     MARK_FAILED_SQL,
     MARK_SUCCEEDED_SQL,
+    _finalize_chunked_job,
     _record_local_render_cost_on_conn,
     mark_job_failed,
     mark_job_succeeded,
@@ -2412,3 +2415,293 @@ def test_record_local_render_cost_on_conn_statuses_refund_errors_and_dedup(
             duration_ms=1_000,
             settings=settings,
         )
+
+
+def test_finalize_chunked_job_stays_succeeded_when_chunk_cleanup_raises_client_error(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    job = ClaimedJob(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        owner_user_id=uuid.uuid4(),
+        spec_json={},
+        attempt_count=1,
+    )
+    chunk_key = f"outputs/chunks/{job.id}/0000.mp4"
+    store = LocalObjectStore(tmp_path / "objects")
+    store.put_bytes(chunk_key, b"chunk")
+    real_delete = store.delete
+
+    def flaky_delete(key: str) -> None:
+        if key == chunk_key:
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "nope"}}, "DeleteObject"
+            )
+        real_delete(key)
+
+    monkeypatch.setattr(store, "delete", flaky_delete)
+
+    audit_types: list[str] = []
+    succeeded_calls: list[uuid.UUID] = []
+
+    class _Cursor:
+        def fetchall(self) -> list[tuple[int, int, int, str]]:
+            return [(0, 0, 100, chunk_key)]
+
+        def fetchone(self) -> None:
+            return None
+
+    class _Conn:
+        def execute(self, *_a: Any, **_kw: Any) -> _Cursor:
+            return _Cursor()
+
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    @contextmanager
+    def conn_factory() -> Iterator[Any]:
+        yield _Conn()
+
+    manifest = SimpleNamespace(fps=30, is_preview=False)
+    probe = SimpleNamespace(width=1280, height=720, duration_s=1.0)
+    monkeypatch.setattr(
+        "trip_worker.runner._load_pre_serialized_manifest_and_photo_assets",
+        lambda *_a, **_kw: (False, manifest, None),
+    )
+    monkeypatch.setattr("trip_worker.runner.concat_mp4_chunks", lambda *_a, **_kw: None)
+    monkeypatch.setattr("trip_worker.runner._verify_and_upload_render", lambda *_a, **_kw: probe)
+    monkeypatch.setattr(
+        "trip_worker.runner.mark_job_succeeded",
+        lambda *_a, **kw: succeeded_calls.append(kw["job_id"]) or True,
+    )
+    monkeypatch.setattr(
+        "trip_worker.runner.record_audit_event",
+        lambda _conn, **kw: audit_types.append(kw["event_type"]),
+    )
+    monkeypatch.setattr(
+        "trip_worker.runner._record_job_cost_with_metrics_on_conn", lambda *_a, **_kw: None
+    )
+
+    with caplog.at_level("WARNING", logger="trip_worker.runner"):
+        status = _finalize_chunked_job(conn_factory, job, WorkerSettings(), store)
+
+    assert status == "succeeded"
+    assert succeeded_calls == [job.id]
+    assert audit_types == ["render_succeeded"]
+    assert any(
+        r.levelname == "WARNING" and "cleanup" in r.getMessage().lower() for r in caplog.records
+    )
+
+
+def _is_failure_path_log(record: logging.LogRecord) -> bool:
+    msg = record.getMessage()
+    return "internal error" in msg or "during error handling" in msg
+
+
+def _client_error() -> ClientError:
+    return ClientError({"Error": {"Code": "AccessDenied", "Message": "nope"}}, "DeleteObject")
+
+
+def test_finalize_chunked_job_failure_for_deleted_job_skips_audit_and_refund(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    job = ClaimedJob(
+        id=uuid.uuid4(),
+        project_id=uuid.uuid4(),
+        owner_user_id=uuid.uuid4(),
+        spec_json={},
+        attempt_count=1,
+    )
+    store = LocalObjectStore(tmp_path / "objects")
+    audit_types: list[str] = []
+    refunds: list[uuid.UUID] = []
+
+    class _Cursor:
+        def fetchall(self) -> list[tuple[int, int, int, str]]:
+            return [(0, 0, 100, f"outputs/chunks/{job.id}/0000.mp4")]
+
+        def fetchone(self) -> None:
+            return None
+
+    class _Conn:
+        def execute(self, *_a: Any, **_kw: Any) -> _Cursor:
+            return _Cursor()
+
+        def commit(self) -> None:
+            return None
+
+        def rollback(self) -> None:
+            return None
+
+    @contextmanager
+    def conn_factory() -> Iterator[Any]:
+        yield _Conn()
+
+    def boom(*_a: Any, **_kw: Any) -> None:
+        raise RuntimeError("concat failed")
+
+    manifest = SimpleNamespace(fps=30, is_preview=False)
+    monkeypatch.setattr(
+        "trip_worker.runner._load_pre_serialized_manifest_and_photo_assets",
+        lambda *_a, **_kw: (False, manifest, None),
+    )
+    monkeypatch.setattr("trip_worker.runner.concat_mp4_chunks", boom)
+    monkeypatch.setattr(
+        "trip_worker.runner.record_audit_event",
+        lambda _conn, **kw: audit_types.append(kw["event_type"]),
+    )
+    monkeypatch.setattr(
+        "trip_worker.runner.refund_render_job_credits",
+        lambda _conn, **kw: refunds.append(kw["job_id"]),
+    )
+    monkeypatch.setattr("trip_worker.runner.notify_render_job_event", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        "trip_worker.runner._record_job_cost_with_metrics_on_conn", lambda *_a, **_kw: None
+    )
+
+    status = _finalize_chunked_job(conn_factory, job, WorkerSettings(), store)
+
+    assert status == "cancelled"
+    assert audit_types == []
+    assert refunds == []
+
+
+def test_unchunked_cancelled_cleanup_survives_client_error_on_blob_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = LocalObjectStore(tmp_path / "objects")
+    db = InMemoryRenderDatabase()
+    owner_id, project_id, _ = _seed_project_and_stage(db, store)
+    job_id = uuid.uuid4()
+    db.jobs[job_id] = {
+        "id": job_id,
+        "project_id": project_id,
+        "owner_user_id": owner_id,
+        "spec_json": {"version": 2, "resolution": "1280x720", "fps": 30, "duration_seconds": 5.0},
+        "status": "queued",
+        "progress_pct": 0,
+        "attempt_count": 0,
+        "lease_expires_at": None,
+        "output_object_key": None,
+        "thumbnail_key": None,
+        "expires_at": None,
+        "error_message": None,
+        "is_chunked": False,
+        "created_at": datetime.now(UTC),
+        "updated_at": datetime.now(UTC),
+    }
+
+    async def render_then_cancel(
+        manifest: RenderManifest, output_mp4_path: Path, settings: WorkerSettings, **_kw: Any
+    ) -> Path:
+        await asyncio.to_thread(output_mp4_path.write_bytes, b"mp4")
+        return output_mp4_path
+
+    real_put_file = store.put_file
+
+    def upload_then_cancel(key: str, source: Path, *, content_type: str) -> None:
+        real_put_file(key, source, content_type=content_type)
+        db.jobs[job_id]["status"] = "cancelled"
+
+    delete_attempts: list[str] = []
+
+    def failing_delete(key: str) -> None:
+        delete_attempts.append(key)
+        raise _client_error()
+
+    monkeypatch.setattr(store, "put_file", upload_then_cancel)
+    monkeypatch.setattr(store, "delete", failing_delete)
+    monkeypatch.setattr(
+        "trip_worker.runner.verify_mp4_output",
+        lambda *_a, **_kw: type("Probe", (), {"width": 1280, "height": 720, "duration_s": 5.0})(),
+    )
+    monkeypatch.setattr(
+        "trip_worker.runner.extract_thumbnail",
+        lambda _mp4, thumb, **_kw: thumb.write_bytes(b"RIFFwebp"),
+    )
+
+    with caplog.at_level("WARNING", logger="trip_worker.runner"):
+        assert run_once(
+            WorkerSettings(),
+            conn_factory=db.conn_factory(),
+            store=store,
+            render_fn=render_then_cancel,
+        )
+    assert not [r for r in caplog.records if _is_failure_path_log(r)]
+
+    job = db.jobs[job_id]
+    assert delete_attempts
+    assert job["status"] == "cancelled"
+    assert job["error_message"] is None
+    assert all(e["event_type"] != "render_failed" for e in db.audit_events)
+
+
+def test_chunk_cancelled_cleanup_survives_client_error_on_blob_delete(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = LocalObjectStore(tmp_path / "objects")
+    db = InMemoryRenderDatabase()
+    owner_id, project_id, _ = _seed_project_and_stage(db, store)
+    job_id = uuid.uuid4()
+    db.jobs[job_id] = {
+        "id": job_id,
+        "project_id": project_id,
+        "owner_user_id": owner_id,
+        "spec_json": {"version": 2, "resolution": "1280x720", "fps": 30, "duration_seconds": 10.0},
+        "status": "queued",
+        "progress_pct": 0,
+        "attempt_count": 0,
+        "lease_expires_at": None,
+        "output_object_key": None,
+        "thumbnail_key": None,
+        "expires_at": None,
+        "error_message": None,
+        "is_chunked": False,
+        "total_frames": None,
+        "created_at": datetime.now(UTC),
+        "updated_at": datetime.now(UTC),
+    }
+
+    async def fake_render(
+        manifest: RenderManifest, output_mp4_path: Path, settings: WorkerSettings, **_kw: Any
+    ) -> Path:
+        await asyncio.to_thread(output_mp4_path.write_bytes, b"mp4")
+        return output_mp4_path
+
+    real_put_bytes = store.put_bytes
+
+    def upload_then_delete_job(key: str, data: bytes, **kw: Any) -> None:
+        real_put_bytes(key, data, **kw)
+        if key.startswith("outputs/chunks/"):
+            db.jobs[job_id]["status"] = "cancelled"
+            db.chunks.clear()
+
+    delete_attempts: list[str] = []
+
+    def failing_delete(key: str) -> None:
+        delete_attempts.append(key)
+        raise _client_error()
+
+    monkeypatch.setattr(store, "put_bytes", upload_then_delete_job)
+    monkeypatch.setattr(store, "delete", failing_delete)
+
+    settings = WorkerSettings(chunk_threshold_frames=100, chunk_size_frames=120)
+    with caplog.at_level("WARNING", logger="trip_worker.runner"):
+        assert run_once(
+            settings, conn_factory=db.conn_factory(), store=store, render_fn=fake_render
+        )
+    assert not [r for r in caplog.records if _is_failure_path_log(r)]
+
+    assert delete_attempts
+    assert db.jobs[job_id]["status"] == "cancelled"
+    assert db.jobs[job_id]["error_message"] is None
