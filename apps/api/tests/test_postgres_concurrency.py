@@ -4,6 +4,7 @@ import base64
 import hashlib
 import os
 import socket
+import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -1756,6 +1757,23 @@ def test_postgres_silver_replay_write_lock_does_not_block_foreign_key_writes(
         engine.dispose()
 
 
+def _wait_for_lock_waiter(engine: Any, timeout_s: float = 20.0) -> bool:
+    """Poll until some backend of the test database waits on a lock, or the timeout passes."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        with engine.connect() as conn:
+            waiting = conn.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            )
+        if waiting:
+            return True
+        time.sleep(0.05)
+    return False
+
+
 @pytest.mark.parametrize("edit", ["update", "split"])
 def test_postgres_stage_edit_waits_for_the_silver_replay_row_lock(
     pg_app_factory: Any,
@@ -1766,7 +1784,7 @@ def test_postgres_stage_edit_waits_for_the_silver_replay_row_lock(
     import trip_api.routers.stages as stages_router
     from trip_api.ingest import replay_outdated_silver_stages
 
-    app, _settings, _engine, sf, store = pg_app_factory()
+    app, _settings, engine, sf, store = pg_app_factory()
     _create_pg_user(sf, "edit-vs-replay@example.com")
     client, csrf = _login_pg_client(app, "edit-vs-replay@example.com")
     headers = {"X-CSRF-Token": csrf}
@@ -1824,8 +1842,7 @@ def test_postgres_stage_edit_waits_for_the_silver_replay_row_lock(
         if not started:
             started.append(True)
             editor.start()
-            editor.join(timeout=3.0)
-            blocked_while_writing.append(editor.is_alive())
+            blocked_while_writing.append(_wait_for_lock_waiter(engine) and editor.is_alive())
 
     monkeypatch.setattr(store, "put_bytes", put_while_edit_waits)
     with sf() as db:
@@ -1835,10 +1852,94 @@ def test_postgres_stage_edit_waits_for_the_silver_replay_row_lock(
     assert blocked_while_writing == [True]
     assert stats["replayed_count"] == 1
     assert not editor.is_alive()
+    # Both edits built from the pre-replay Silver, so the replay committed in between wins.
+    assert statuses == [409]
     if edit == "update":
-        # The edit must build its trim from the replayed Silver, not from the one being replaced.
-        assert etl_versions_seen_by_edit == [50]
-        assert statuses == [200]
-    else:
-        # A split prepared from the pre-replay Silver must not be applied over the replay.
-        assert statuses == [409]
+        assert etl_versions_seen_by_edit == [0]
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        assert row.etl_version == 50
+        assert row.trim_start_s is None
+        live_silver = row.silver_object_key
+    silver_objects = {
+        info.key
+        for info in store.iter_objects(f"silver/{project_id}/")
+        if info.key.endswith(".parquet") and not info.key.endswith("_events.parquet")
+    }
+    assert silver_objects == {live_silver}
+
+
+def test_postgres_trim_build_does_not_hold_locks_that_block_a_split(
+    pg_app_factory: Any, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.routers.stages as stages_router
+
+    app, _settings, engine, sf, store = pg_app_factory()
+    _create_pg_user(sf, "trim-vs-split@example.com")
+    client, csrf = _login_pg_client(app, "trim-vs-split@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+
+    trim_building = Event()
+    release_trim = Event()
+    real_materialize = stages_router.materialize_silver_parquet
+
+    def slow_materialize(*args: Any, **kwargs: Any) -> Any:
+        trim_building.set()
+        assert release_trim.wait(60)
+        return real_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "materialize_silver_parquet", slow_materialize)
+
+    outcomes: dict[str, object] = {}
+
+    def run(name: str, fn: Any) -> None:
+        try:
+            outcomes[name] = fn().status_code
+        except Exception as exc:  # TestClient re-raises server errors
+            outcomes[name] = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+
+    trim = Thread(
+        target=run,
+        args=("trim", lambda: client.patch(base, json={"trim_start_s": 0.5}, headers=headers)),
+    )
+    trim.start()
+    assert trim_building.wait(20)
+
+    # A split of the same stage must finish while the trim is still building its Silver.
+    split = Thread(
+        target=run,
+        args=(
+            "split",
+            lambda: client.post(f"{base}/split", json={"split_distance_m": 300.0}, headers=headers),
+        ),
+    )
+    split.start()
+    split.join(15)
+    split_finished_during_build = not split.is_alive()
+    release_trim.set()
+    trim.join(30)
+    split.join(30)
+
+    assert split_finished_during_build, outcomes
+    assert not any("eadlock" in str(v) for v in outcomes.values()), outcomes
+    assert outcomes == {"split": 200, "trim": 409}
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        assert row.trim_start_s is None
+        live_keys = {s.silver_object_key for s in db.scalars(select(Stage))}
+    silver_objects = {
+        info.key
+        for info in store.iter_objects(f"silver/{project_id}/")
+        if info.key.endswith(".parquet") and not info.key.endswith("_events.parquet")
+    }
+    assert silver_objects == live_keys
