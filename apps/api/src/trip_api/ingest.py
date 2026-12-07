@@ -1463,6 +1463,9 @@ def replay_one_stage(
     `MemoryError` while building (`_is_replay_outage`), because those are limits of this
     worker, not of the stage. Commits or rolls back the caller's session.
 
+    A deadlock or lock timeout (`OperationalError`) while leasing or recording a result is
+    reported as `deferred` with no attempt counted, so the run stops like on any outage.
+
     The lease outlasts the DAG task's execution timeout (`SILVER_REPLAY_LEASE`), but the CLI
     is not time-bounded; a CLI run slower than the lease loses the stage to another runner and
     is fenced off at the write phase. The parser child of a timed-out parse may keep running
@@ -1472,13 +1475,18 @@ def replay_one_stage(
     on SQLite, and the stage update and split endpoints do not take the row lock, so an edit
     that lands while a replay builds is not detected.
     """
-    leased = _acquire_lease(
-        db,
-        stage_id,
-        target_etl_version=target_etl_version,
-        include_dead_lettered=include_dead_lettered,
-        operator=operator,
-    )
+    try:
+        leased = _acquire_lease(
+            db,
+            stage_id,
+            target_etl_version=target_etl_version,
+            include_dead_lettered=include_dead_lettered,
+            operator=operator,
+        )
+    except OperationalError as exc:
+        logger.warning("Could not lease stage %s for replay: %s", stage_id, exc)
+        db.rollback()
+        return StageReplayResult("deferred")
     if leased is None:
         return StageReplayResult("skipped")
     if leased == "dead_lettered":
@@ -1520,18 +1528,27 @@ def replay_one_stage(
         if phase == "write" and not _stage_exists(db, stage_id):
             _discard_replay_objects(store, object_keys)
             return StageReplayResult("skipped")
-        if _is_replay_outage(exc, phase=phase):
-            if not _defer_stage(db, stage_id, exc, leased, target_etl_version=target_etl_version):
+        try:
+            if _is_replay_outage(exc, phase=phase):
+                if not _defer_stage(
+                    db, stage_id, exc, leased, target_etl_version=target_etl_version
+                ):
+                    return StageReplayResult("skipped")
+                return StageReplayResult("deferred", project_id)
+            locked = _lock_stage(db, stage_id)
+            if locked is None or not _holds_lease(locked, leased):
+                db.rollback()
                 return StageReplayResult("skipped")
-            return StageReplayResult("deferred", project_id)
-        locked = _lock_stage(db, stage_id)
-        if locked is None or not _holds_lease(locked, leased):
+            dead_lettered = _record_failure_locked(
+                locked, db, exc, target_etl_version=target_etl_version
+            )
+            db.commit()
+        except OperationalError as lock_exc:
+            # A deadlock or lock timeout against a stage or project delete: the outcome cannot
+            # be recorded, so the lease and counted attempt stay, as after a crash.
+            logger.warning("Could not record the replay result of stage %s: %s", stage_id, lock_exc)
             db.rollback()
-            return StageReplayResult("skipped")
-        dead_lettered = _record_failure_locked(
-            locked, db, exc, target_etl_version=target_etl_version
-        )
-        db.commit()
+            return StageReplayResult("deferred", project_id)
         return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
     return StageReplayResult("replayed", project_id)
 

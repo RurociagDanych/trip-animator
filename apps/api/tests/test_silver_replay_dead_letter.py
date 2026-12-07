@@ -517,6 +517,44 @@ def test_database_outage_while_applying_the_result_is_deferred_not_counted(
     assert stage.silver_replay_next_attempt_at is not None
 
 
+def _deadlock() -> OperationalError:
+    return OperationalError("SELECT stages", {}, Exception("deadlock detected"))
+
+
+def test_deadlock_while_leasing_defers_the_stage_instead_of_failing_the_run(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, good_ids = _seed(harness, poisoned=0, valid=2, gpx=sample_gpx)
+
+    def lease_deadlocks(*args: object, **kwargs: object) -> object:
+        raise _deadlock()
+
+    monkeypatch.setattr(ingest, "_acquire_lease", lease_deadlocks)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["deferred_count"] == 1
+    assert stats["failed_count"] == 0
+    assert all(_stage(harness, sid).silver_replay_attempts == 0 for sid in good_ids)
+
+
+def test_deadlock_while_recording_a_failure_defers_instead_of_failing_the_run(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (bad,), _ = _seed(harness, poisoned=1, valid=1, gpx=sample_gpx)
+
+    def lock_deadlocks(*args: object, **kwargs: object) -> object:
+        raise _deadlock()
+
+    monkeypatch.setattr(ingest, "_lock_stage", lock_deadlocks)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["deferred_count"] == 1
+    assert stats["dead_lettered_count"] == 0
+    assert _stage(harness, bad).silver_replay_dead_lettered_at is None
+
+
 def _break_object_store(
     monkeypatch: pytest.MonkeyPatch, harness: AppHarness, calls: list[str] | None = None
 ) -> None:
