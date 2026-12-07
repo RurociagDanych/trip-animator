@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any, Literal
 
 import httpx
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import ColumnElement, case, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from trip_object_store import ObjectStore
 from trip_telemetry import (
@@ -1015,25 +1017,54 @@ def _apply_stage_artifacts(
     clear_silver_replay_failure(stage)
 
 
-# Three tries separate a transient fault (object store blip, timeout) from a corrupt Bronze
-# file, while keeping the work wasted on a poisoned stage to 3 of every 50 batch slots.
+# Only deterministic failures count (infrastructure faults are deferred, not counted), so the
+# limit just has to absorb a flaky parse: a corrupt Bronze file fails the same way every time.
 SILVER_REPLAY_MAX_ATTEMPTS = 3
+# The first retry after an outage waits long enough for a restarting store to come back; the cap
+# keeps a prolonged outage from pushing the next try beyond the working day, since the run
+# already stops at the first infrastructure failure and costs nothing while the store is down.
+SILVER_REPLAY_BACKOFF_BASE = timedelta(minutes=5)
+SILVER_REPLAY_BACKOFF_CAP = timedelta(hours=6)
 _ERROR_SUMMARY_MAX_CHARS = 300
 _PATH_RE = re.compile(r"(?<![\w:])/[^\s'\"]+")
 
 
-def silver_replay_candidate_clause(target_etl_version: int) -> ColumnElement[bool]:
+def silver_replay_backoff(deferrals: int) -> timedelta:
+    """Return the wait after the `deferrals`-th consecutive infrastructure failure."""
+    doublings = min(max(deferrals - 1, 0), 16)
+    return min(SILVER_REPLAY_BACKOFF_CAP, SILVER_REPLAY_BACKOFF_BASE * (1 << doublings))
+
+
+def is_infrastructure_error(exc: BaseException) -> bool:
+    """Return whether an error in a read or write phase is an outage rather than bad data.
+
+    A missing Bronze object is permanent and therefore not infrastructure, even though
+    `FileNotFoundError` is an `OSError`.
+    """
+    if isinstance(exc, FileNotFoundError):
+        return False
+    return isinstance(
+        exc,
+        (OSError, BotoCoreError, ClientError, httpx.TransportError, OperationalError),
+    )
+
+
+def silver_replay_candidate_clause(target_etl_version: int, now: datetime) -> ColumnElement[bool]:
     """Return the filter for stages that still need a replay at `target_etl_version`.
 
     A stage qualifies when it is below the target version or has no Bronze hash, unless it was
-    dead-lettered at this or a newer ETL version. DAG, CLI and the re-check under the row lock
-    all use this one clause so they never disagree about what is pending.
+    dead-lettered at this or a newer ETL version or is waiting out an infrastructure backoff.
+    DAG, CLI and the re-check under the row lock all use this one clause so they never disagree
+    about what is pending.
     """
     needs_replay = (Stage.etl_version < target_etl_version) | Stage.bronze_sha256.is_(None)
     not_dead_lettered = Stage.silver_replay_dead_lettered_at.is_(None) | (
         Stage.silver_replay_failed_etl_version < target_etl_version
     )
-    return needs_replay & not_dead_lettered
+    backoff_over = Stage.silver_replay_next_attempt_at.is_(None) | (
+        Stage.silver_replay_next_attempt_at <= now
+    )
+    return needs_replay & not_dead_lettered & backoff_over
 
 
 def summarize_replay_error(exc: BaseException) -> str:
@@ -1048,6 +1079,34 @@ def clear_silver_replay_failure(stage: Stage) -> None:
     stage.silver_replay_last_error = None
     stage.silver_replay_failed_etl_version = None
     stage.silver_replay_dead_lettered_at = None
+    stage.silver_replay_next_attempt_at = None
+    stage.silver_replay_deferrals = 0
+
+
+def _defer_locked(
+    stage: Stage, exc: BaseException, *, target_etl_version: int, now: datetime
+) -> None:
+    """Schedule a retry after an infrastructure failure without counting an attempt."""
+    if stage.etl_version >= target_etl_version and stage.bronze_sha256 is not None:
+        return
+    stage.silver_replay_deferrals += 1
+    stage.silver_replay_next_attempt_at = now + silver_replay_backoff(stage.silver_replay_deferrals)
+    stage.silver_replay_last_error = summarize_replay_error(exc)
+
+
+def _defer_stage(
+    db: Session, stage_id: uuid.UUID, exc: BaseException, *, target_etl_version: int
+) -> None:
+    """Lock the stage row in a fresh transaction and apply `_defer_locked`."""
+    stage = db.scalars(
+        select(Stage)
+        .where(Stage.id == stage_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if stage is not None:
+        _defer_locked(stage, exc, target_etl_version=target_etl_version, now=datetime.now(UTC))
+    db.commit()
 
 
 def _record_failure_locked(
@@ -1117,11 +1176,74 @@ def record_silver_replay_failure(
     return dead_lettered
 
 
+def _dead_lettered_clause(target_etl_version: int) -> ColumnElement[bool]:
+    needs_replay = (Stage.etl_version < target_etl_version) | Stage.bronze_sha256.is_(None)
+    return (
+        needs_replay
+        & Stage.silver_replay_dead_lettered_at.is_not(None)
+        & (Stage.silver_replay_failed_etl_version >= target_etl_version)
+    )
+
+
+def select_dead_lettered_stage_ids(
+    db: Session,
+    target_etl_version: int,
+    *,
+    project_id: uuid.UUID | None = None,
+    stage_id: uuid.UUID | None = None,
+) -> list[uuid.UUID]:
+    """Return ids of stages that need a replay but are excluded because they are dead-lettered."""
+    stmt = select(Stage.id).where(_dead_lettered_clause(target_etl_version))
+    if project_id is not None:
+        stmt = stmt.where(Stage.project_id == project_id)
+    if stage_id is not None:
+        stmt = stmt.where(Stage.id == stage_id)
+    return list(db.scalars(stmt.order_by(Stage.created_at.asc())).all())
+
+
+def clear_silver_replay_dead_letters(
+    db: Session,
+    target_etl_version: int,
+    *,
+    project_id: uuid.UUID | None = None,
+    stage_id: uuid.UUID | None = None,
+) -> int:
+    """Reset dead-letter state of the matching stages so they are selected again; commits.
+
+    Operator override for a stage whose cause was fixed outside the code (for example a Bronze
+    object restored). Returns the number of stages cleared and audits it when not zero.
+    """
+    ids = select_dead_lettered_stage_ids(
+        db, target_etl_version, project_id=project_id, stage_id=stage_id
+    )
+    cleared = 0
+    for sid in ids:
+        stage = db.scalars(
+            select(Stage)
+            .where(Stage.id == sid, _dead_lettered_clause(target_etl_version))
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        if stage is None:
+            continue
+        clear_silver_replay_failure(stage)
+        cleared += 1
+    if cleared:
+        write_audit_event(
+            db,
+            user_id=None,
+            event_type="platform.silver_replay_dead_letter_cleared",
+            metadata={"target_etl_version": target_etl_version, "cleared_count": cleared},
+        )
+    db.commit()
+    return cleared
+
+
 @dataclass(frozen=True, slots=True)
 class StageReplayResult:
     """Outcome of replaying one stage; `project_id` is None when the stage was skipped."""
 
-    outcome: Literal["replayed", "skipped", "failed", "dead_lettered"]
+    outcome: Literal["replayed", "skipped", "failed", "dead_lettered", "deferred"]
     project_id: uuid.UUID | None = None
 
 
@@ -1133,6 +1255,7 @@ class SilverReplaySummary:
     replayed_count: int
     failed_count: int
     dead_lettered_count: int
+    deferred_count: int = 0
 
 
 def select_silver_replay_candidate_ids(
@@ -1144,7 +1267,9 @@ def select_silver_replay_candidate_ids(
     limit: int | None = None,
 ) -> list[uuid.UUID]:
     """Return ids of stages pending replay, oldest first; ids only so no ORM state goes stale."""
-    stmt = select(Stage.id).where(silver_replay_candidate_clause(target_etl_version))
+    stmt = select(Stage.id).where(
+        silver_replay_candidate_clause(target_etl_version, datetime.now(UTC))
+    )
     if project_id is not None:
         stmt = stmt.where(Stage.project_id == project_id)
     if stage_id is not None:
@@ -1180,7 +1305,10 @@ def replay_one_stage(
     """
     stage = db.scalars(
         select(Stage)
-        .where(Stage.id == stage_id, silver_replay_candidate_clause(target_etl_version))
+        .where(
+            Stage.id == stage_id,
+            silver_replay_candidate_clause(target_etl_version, datetime.now(UTC)),
+        )
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
     ).one_or_none()
@@ -1188,20 +1316,34 @@ def replay_one_stage(
         db.rollback()
         return StageReplayResult("skipped")
     project_id = stage.project_id
+    phase = "read"
     try:
         with db.begin_nested():
             raw_bronze = store.get_bytes(stage.bronze_object_key)
+            phase = "build"
             artifacts = _build_stage_artifacts(stage, raw_bronze)
+            phase = "write"
             _write_stage_artifacts(store, stage, artifacts)
             _apply_stage_artifacts(stage, artifacts, target_etl_version=target_etl_version)
+        phase = "commit"
+        db.commit()
     except Exception as exc:
         logger.warning("Bronze->Silver replay failed for stage %s: %s", stage_id, exc)
-        dead_lettered = _record_failure_locked(
-            stage, db, exc, target_etl_version=target_etl_version
-        )
-        db.commit()
+        if phase != "build" and is_infrastructure_error(exc):
+            db.rollback()
+            _defer_stage(db, stage_id, exc, target_etl_version=target_etl_version)
+            return StageReplayResult("deferred", project_id)
+        if phase == "commit":
+            db.rollback()
+            dead_lettered = record_silver_replay_failure(
+                db, stage_id, exc, target_etl_version=target_etl_version
+            )
+        else:
+            dead_lettered = _record_failure_locked(
+                stage, db, exc, target_etl_version=target_etl_version
+            )
+            db.commit()
         return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
-    db.commit()
     return StageReplayResult("replayed", project_id)
 
 
@@ -1212,9 +1354,13 @@ def replay_silver_stages(
     *,
     target_etl_version: int,
 ) -> SilverReplaySummary:
-    """Replay the given stages one by one, align photos of touched projects, audit the run."""
+    """Replay the given stages one by one, align photos of touched projects, audit the run.
+
+    Stops at the first infrastructure failure: the store or database is probably down, so the
+    remaining stages would fail the same way and each would be pushed into backoff for nothing.
+    """
     db.rollback()
-    replayed = failed = dead_lettered = 0
+    replayed = failed = dead_lettered = deferred = 0
     touched_projects: set[uuid.UUID] = set()
     for stage_id in stage_ids:
         result = replay_one_stage(db, store, stage_id, target_etl_version=target_etl_version)
@@ -1225,6 +1371,9 @@ def replay_silver_stages(
         elif result.outcome in ("failed", "dead_lettered"):
             failed += 1
             dead_lettered += result.outcome == "dead_lettered"
+        elif result.outcome == "deferred":
+            deferred += 1
+            break
 
     for pid in touched_projects:
         try:
@@ -1243,10 +1392,11 @@ def replay_silver_stages(
                 "replayed_count": replayed,
                 "failed_count": failed,
                 "dead_lettered_count": dead_lettered,
+                "deferred_count": deferred,
             },
         )
         db.commit()
-    return SilverReplaySummary(len(stage_ids), replayed, failed, dead_lettered)
+    return SilverReplaySummary(len(stage_ids), replayed, failed, dead_lettered, deferred)
 
 
 def replay_outdated_silver_stages(
@@ -1272,6 +1422,7 @@ def replay_outdated_silver_stages(
             "replayed_count": 0,
             "failed_count": 0,
             "dead_lettered_count": 0,
+            "deferred_count": 0,
             "dry_run": 1,
         }
     summary = replay_silver_stages(db, store, candidate_ids, target_etl_version=target_etl_version)
@@ -1280,5 +1431,6 @@ def replay_outdated_silver_stages(
         "replayed_count": summary.replayed_count,
         "failed_count": summary.failed_count,
         "dead_lettered_count": summary.dead_lettered_count,
+        "deferred_count": summary.deferred_count,
         "dry_run": 0,
     }

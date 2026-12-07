@@ -1,4 +1,4 @@
-"""Track Silver replay attempts per stage so poisoned Bronze files can be dead-lettered."""
+"""Track Silver replay attempts and retry timing per stage for dead-lettering and backoff."""
 
 from collections.abc import Sequence
 
@@ -26,10 +26,23 @@ def upgrade() -> None:
         batch.add_column(
             sa.Column("silver_replay_dead_lettered_at", sa.DateTime(timezone=True), nullable=True)
         )
+        batch.add_column(
+            sa.Column("silver_replay_next_attempt_at", sa.DateTime(timezone=True), nullable=True)
+        )
+        batch.add_column(
+            sa.Column(
+                "silver_replay_deferrals",
+                sa.Integer(),
+                nullable=False,
+                server_default=sa.text("0"),
+            )
+        )
 
 
 def downgrade() -> None:
     with op.batch_alter_table("stages") as batch:
+        batch.drop_column("silver_replay_deferrals")
+        batch.drop_column("silver_replay_next_attempt_at")
         batch.drop_column("silver_replay_dead_lettered_at")
         batch.drop_column("silver_replay_failed_etl_version")
         batch.drop_column("silver_replay_last_error")

@@ -233,6 +233,12 @@ class Stage(Base):
     silver_replay_dead_lettered_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    silver_replay_next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    silver_replay_deferrals: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
     activity_type: Mapped[str] = mapped_column(
         String(32), default="cycling", server_default="cycling", nullable=False
     )

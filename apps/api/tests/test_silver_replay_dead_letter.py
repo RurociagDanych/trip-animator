@@ -10,13 +10,19 @@ import pytest
 import trip_api.ingest as ingest
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
+from botocore.exceptions import ClientError, EndpointConnectionError
 from sqlalchemy import inspect, select
+from sqlalchemy.exc import OperationalError
+from trip_api.cli import main as cli_main
 from trip_api.cli import run_replay_silver
 from trip_api.db import AuditEvent, Project, Stage, create_db_engine
+from trip_api.deps import ensure_utc
 from trip_api.ingest import (
     SILVER_REPLAY_MAX_ATTEMPTS,
+    is_infrastructure_error,
     record_silver_replay_failure,
     replay_outdated_silver_stages,
+    silver_replay_backoff,
 )
 from trip_api.services import stage_chart_cache_key, stage_lod_cache_key
 
@@ -199,7 +205,7 @@ def test_each_stage_is_committed_before_the_next_one_runs(
 
     def flaky_put(key: str, data: bytes, **kwargs: object) -> None:
         if key == failing_key:
-            raise OSError("object store unavailable")
+            raise ValueError("object rejected")
         real_put(key, data, **kwargs)  # type: ignore[arg-type]
 
     with pytest.MonkeyPatch.context() as mp:
@@ -214,7 +220,7 @@ def test_each_stage_is_committed_before_the_next_one_runs(
     failed = _stage(harness, good_ids[2])
     assert failed.etl_version == 0
     assert failed.silver_replay_attempts == 1
-    assert "OSError" in (failed.silver_replay_last_error or "")
+    assert "ValueError" in (failed.silver_replay_last_error or "")
 
 
 def test_partial_write_never_leaves_silver_ahead_of_the_database(
@@ -492,6 +498,170 @@ def test_error_while_applying_the_result_is_counted_without_partial_row_state(
     assert stage.silver_replay_attempts == 1
 
 
+def _break_object_store(
+    monkeypatch: pytest.MonkeyPatch, harness: AppHarness, calls: list[str] | None = None
+) -> None:
+    def down(key: str, *args: object, **kwargs: object) -> bytes:
+        if calls is not None:
+            calls.append(key)
+        raise ConnectionError("endpoint unreachable")
+
+    monkeypatch.setattr(harness.store, "get_bytes", down)
+
+
+def test_object_store_outage_does_not_dead_letter_healthy_stages(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    with pytest.MonkeyPatch.context() as mp:
+        _break_object_store(mp, harness)
+        for _ in range(SILVER_REPLAY_MAX_ATTEMPTS + 1):
+            with harness.session_factory() as db:
+                replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+                # Backoff keeps the stage out of the next selection until the retry time.
+                dry = replay_outdated_silver_stages(
+                    db, harness.store, target_etl_version=TARGET, dry_run=True
+                )
+            assert dry["candidate_count"] == 0
+
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_dead_lettered_at is None
+    assert stage.silver_replay_attempts == 0
+    assert stage.silver_replay_next_attempt_at is not None
+    assert ensure_utc(stage.silver_replay_next_attempt_at) > datetime.now(UTC)
+
+    with harness.session_factory() as db:
+        row = db.get(Stage, sid)
+        assert row is not None
+        row.silver_replay_next_attempt_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+    assert stats["replayed_count"] == 1
+    recovered = _stage(harness, sid)
+    assert recovered.etl_version == TARGET
+    assert recovered.silver_replay_next_attempt_at is None
+
+
+def test_outage_stops_the_run_after_the_first_infrastructure_failure(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, good_ids = _seed(harness, poisoned=0, valid=3, gpx=sample_gpx)
+    calls: list[str] = []
+    _break_object_store(monkeypatch, harness, calls)
+
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert len(calls) == 1
+    assert stats["deferred_count"] == 1
+    assert stats["failed_count"] == 0
+    untouched = [_stage(harness, sid) for sid in good_ids[1:]]
+    assert all(s.silver_replay_next_attempt_at is None for s in untouched)
+
+
+def test_backoff_doubles_from_five_minutes_up_to_six_hours() -> None:
+    delays = [silver_replay_backoff(n) for n in range(1, 12)]
+    assert delays[0] == timedelta(minutes=5)
+    assert delays[1] == timedelta(minutes=10)
+    assert delays[2] == timedelta(minutes=20)
+    assert max(delays) == timedelta(hours=6)
+    assert delays[-1] == timedelta(hours=6)
+
+
+@pytest.mark.parametrize(
+    ("exc", "infrastructure"),
+    [
+        (ConnectionError("down"), True),
+        (TimeoutError("slow"), True),
+        (PermissionError("denied"), True),
+        (ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"), True),
+        (EndpointConnectionError(endpoint_url="http://s3.invalid"), True),
+        (OperationalError("SELECT 1", {}, Exception("server closed the connection")), True),
+        (FileNotFoundError("missing bronze"), False),
+        (ValueError("bad payload"), False),
+        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), False),
+        (KeyError("x"), False),
+    ],
+)
+def test_infrastructure_errors_are_told_apart_from_data_errors(
+    exc: BaseException, infrastructure: bool
+) -> None:
+    assert is_infrastructure_error(exc) is infrastructure
+
+
+def test_missing_bronze_object_counts_toward_the_dead_letter(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    harness.store.delete(_stage(harness, sid).bronze_object_key)
+
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["failed_count"] == 1
+    assert _stage(harness, sid).silver_replay_attempts == 1
+
+
+def test_include_dead_lettered_clears_and_replays_the_stage(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    (bad,), _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+    harness.store.put_bytes(
+        _stage(harness, bad).bronze_object_key, sample_gpx, content_type="application/gpx+xml"
+    )
+
+    skipped = run_replay_silver(
+        harness.settings, target_etl_version=TARGET, database_url=harness.settings.database_url
+    )
+    assert skipped.replayed_stages == 0
+    assert skipped.skipped_dead_lettered == 1
+
+    report = run_replay_silver(
+        harness.settings,
+        target_etl_version=TARGET,
+        include_dead_lettered=True,
+        database_url=harness.settings.database_url,
+    )
+
+    assert report.replayed_stages == 1
+    stage = _stage(harness, bad)
+    assert stage.etl_version == TARGET
+    assert stage.silver_replay_attempts == 0
+    assert stage.silver_replay_dead_lettered_at is None
+
+
+def test_cli_stage_id_reports_a_dead_lettered_stage_instead_of_skipping_silently(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (bad,), _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+    monkeypatch.setattr("trip_api.cli.build_object_store", lambda _cfg: harness.store)
+
+    code = cli_main(
+        [
+            "replay-silver",
+            "--stage-id",
+            str(bad),
+            "--target-etl-version",
+            str(TARGET),
+            "--database-url",
+            harness.settings.database_url,
+        ]
+    )
+
+    assert code == 1
+    assert "dead-lettered" in capsys.readouterr().err
+
+
 def test_migration_adds_and_drops_replay_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -506,6 +676,8 @@ def test_migration_adds_and_drops_replay_columns(
         "silver_replay_last_error",
         "silver_replay_failed_etl_version",
         "silver_replay_dead_lettered_at",
+        "silver_replay_next_attempt_at",
+        "silver_replay_deferrals",
     }
 
     def stage_columns() -> set[str]:
