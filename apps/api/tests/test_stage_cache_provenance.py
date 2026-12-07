@@ -336,7 +336,6 @@ def test_all_writers_stamp_provenance_accepted_with_zero_silver_reads(
     harness: AppHarness,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1. Upload writer
     client, csrf, proj_id, stage_id = _upload_stage(harness, "writers@example.test")
     stage_uploaded = _load_stage(harness, stage_id)
     reads = _spy_silver_reads(monkeypatch, harness, stage_uploaded.silver_object_key)
@@ -346,8 +345,7 @@ def test_all_writers_stamp_provenance_accepted_with_zero_silver_reads(
     assert reads == []
     monkeypatch.undo()
 
-    # 2. Trim writer (trimmed geometry still queries KPIs from Silver, so verify LOD rebuild skipped
-    # and chart/highlights/LOD-parse hit without rebuilding).
+    # Trimmed geometry still queries KPIs from Silver, so assert LOD rebuild is skipped.
     trim_resp = client.patch(
         f"/api/v1/projects/{proj_id}/stages/{stage_id}",
         json={"trim_start_s": 30.0, "trim_end_s": 240.0},
@@ -373,7 +371,6 @@ def test_all_writers_stamp_provenance_accepted_with_zero_silver_reads(
     assert reads == []
     monkeypatch.undo()
 
-    # 3. Split writer (part1 and part2)
     split_resp = client.post(
         f"/api/v1/projects/{proj_id}/stages/{stage_id}/split",
         json={"split_elapsed_s": 120.0},
@@ -403,7 +400,6 @@ def test_all_writers_stamp_provenance_accepted_with_zero_silver_reads(
     assert p2_reads == []
     monkeypatch.undo()
 
-    # 4. Replay writer
     target_ver = p1.etl_version + 1
     with harness.session_factory() as db:
         res = replay_one_stage(db, harness.store, part1_id, target_etl_version=target_ver)
@@ -419,14 +415,12 @@ def test_all_writers_stamp_provenance_accepted_with_zero_silver_reads(
     assert reads == []
     monkeypatch.undo()
 
-    # 5. invalidate_or_rebuild_stage_lod_cache helper
     services.invalidate_or_rebuild_stage_lod_cache(harness.store, p1_replayed)
     reads = _spy_silver_reads(monkeypatch, harness, p1_replayed.silver_object_key)
     assert client.get(f"/api/v1/projects/{proj_id}/stages/{part1_id}/geometry").status_code == 200
     assert reads == []
     monkeypatch.undo()
 
-    # 6. recompute_stage_trim_artifacts helper
     with harness.session_factory() as db:
         p1_row = db.get(Stage, part1_id)
         assert p1_row is not None
@@ -450,7 +444,6 @@ def test_all_writers_stamp_provenance_accepted_with_zero_silver_reads(
     assert reads == []
     monkeypatch.undo()
 
-    # 7. Library import lazy read populates provenance caches and hits on second read
     fresh_resp = client.post(
         f"/api/v1/projects/{proj_id}/gpx",
         files={"file": ("fresh.gpx", SAMPLE_GPX, "application/gpx+xml")},

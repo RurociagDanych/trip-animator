@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import gzip
-import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -11,6 +9,7 @@ from trip_api import services
 from trip_api.db import Stage
 from trip_api.ingest import replay_one_stage
 from trip_api.routers import stages as stages_router
+from trip_api.schemas import TelemetryTimelinePointOut
 from trip_api.services import current_etl_version
 
 if TYPE_CHECKING:
@@ -234,26 +233,19 @@ def test_trim_vs_silver_replay_overlap_serves_v2_silver(
         assert stage_after.etl_version == 2
         silver_key = stage_after.silver_object_key
 
-    # Plant a stale v1 timeline cache matching the trimmed window after replay committed v2.
+    # Plant a structurally valid v1 timeline cache matching the trimmed window after v2 commit.
     stale_timeline_key = services.stage_timeline_cache_key(uuid.UUID(proj_id), stage_id)
-    stale_points = [
-        {"cum_dist_m": 0.0, "ts_ms": 1_577_865_660_000},
-        {"cum_dist_m": 1000.0, "ts_ms": 1_577_865_780_000},
-    ]
-    stale_timeline_gz = gzip.compress(
-        json.dumps(
-            {
-                "v": services.TIMELINE_CACHE_SCHEMA_VERSION,
-                "trim_start_s": 60.0,
-                "trim_end_s": 180.0,
-                "silver_object_key": silver_key,
-                "etl_version": 1,
-                "points": stale_points,
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
+    stale_timeline_gz = services.build_timeline_cache_payload(
+        [
+            TelemetryTimelinePointOut(cum_dist_m=0.0, ts_ms=1_577_865_660_000),
+            TelemetryTimelinePointOut(cum_dist_m=1000.0, ts_ms=1_577_865_780_000),
+        ],
+        trim_start_s=60.0,
+        trim_end_s=180.0,
+        silver_object_key=silver_key,
+        etl_version=1,
     )
-    harness.store.put_bytes(stale_timeline_key, stale_timeline_gz, content_type="application/json")
+    harness.store.put_bytes(stale_timeline_key, stale_timeline_gz, content_type="application/gzip")
 
     _assert_all_reads_serve_track_b_and_then_hit_cache(
         monkeypatch,
