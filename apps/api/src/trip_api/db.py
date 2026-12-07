@@ -236,6 +236,9 @@ class Stage(Base):
     silver_replay_next_attempt_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    silver_replay_leased_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     silver_replay_deferrals: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0"), nullable=False
     )

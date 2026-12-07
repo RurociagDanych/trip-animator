@@ -25,11 +25,26 @@ from trip_api.ingest import (
     silver_replay_backoff,
 )
 from trip_api.services import stage_chart_cache_key, stage_lod_cache_key
+from trip_telemetry import TrackParseError, parse_track_bytes
 
 if TYPE_CHECKING:
     from conftest import AppHarness
 
 TARGET = 50
+_REAL_PARSER = ingest.parse_track_with_timeout
+
+
+@pytest.fixture(autouse=True)
+def _in_process_parser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Parse in-process: the isolated parser spawns a process per stage and dominates runtime."""
+
+    def parse(raw: bytes, **kwargs: object) -> object:
+        kwargs.pop("filename", None)
+        return parse_track_bytes(raw, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", parse)
+
+
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 
@@ -662,6 +677,128 @@ def test_cli_stage_id_reports_a_dead_lettered_stage_instead_of_skipping_silently
     assert "dead-lettered" in capsys.readouterr().err
 
 
+def _expire_lease(h: AppHarness, stage_id: uuid.UUID) -> None:
+    with h.session_factory() as db:
+        row = db.get(Stage, stage_id)
+        assert row is not None
+        row.silver_replay_leased_until = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+
+
+def test_crashing_stage_is_dead_lettered_without_running_it_again(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    calls: list[str] = []
+
+    def crash(raw: bytes, **kwargs: object) -> object:
+        calls.append("parse")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", crash)
+    for attempt in range(1, SILVER_REPLAY_MAX_ATTEMPTS + 1):
+        with pytest.raises(KeyboardInterrupt), harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+        assert _stage(harness, sid).silver_replay_attempts == attempt
+        with harness.session_factory() as db:
+            held = replay_outdated_silver_stages(
+                db, harness.store, target_etl_version=TARGET, dry_run=True
+            )
+        assert held["candidate_count"] == 0
+        _expire_lease(harness, sid)
+
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert len(calls) == SILVER_REPLAY_MAX_ATTEMPTS
+    assert stats["dead_lettered_count"] == 1
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_dead_lettered_at is not None
+    assert stage.silver_replay_leased_until is None
+    assert len(_dead_letter_events(harness)) == 1
+
+
+def test_active_lease_keeps_a_second_runner_away(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    inner: list[dict[str, int]] = []
+    parses: list[str] = []
+
+    def parse_while_second_runner_looks(raw: bytes, **kwargs: object) -> object:
+        parses.append("parse")
+        with harness.session_factory() as other:
+            inner.append(
+                replay_outdated_silver_stages(other, harness.store, target_etl_version=TARGET)
+            )
+        kwargs.pop("filename", None)
+        return parse_track_bytes(raw, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", parse_while_second_runner_looks)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["replayed_count"] == 1
+    assert inner[0]["candidate_count"] == 0
+    assert parses == ["parse"]
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_attempts == 0
+    assert stage.silver_replay_leased_until is None
+
+
+def test_runner_that_lost_its_lease_does_not_apply_its_result(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+
+    def parse_after_lease_was_taken_over(raw: bytes, **kwargs: object) -> object:
+        with harness.session_factory() as other:
+            row = other.get(Stage, sid)
+            assert row is not None
+            row.silver_replay_leased_until = datetime.now(UTC) + timedelta(hours=2)
+            other.commit()
+        kwargs.pop("filename", None)
+        return parse_track_bytes(raw, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", parse_after_lease_was_taken_over)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["replayed_count"] == 0
+    assert _stage(harness, sid).etl_version == 0
+
+
+def test_replay_parses_bronze_in_the_isolated_timeout_parser(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", _REAL_PARSER)
+
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["replayed_count"] == 1
+    assert _stage(harness, sid).etl_version == TARGET
+
+
+def test_parser_timeout_counts_toward_the_dead_letter(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+
+    def hang(raw: bytes, **kwargs: object) -> object:
+        raise TrackParseError("Track parsing exceeded wall-clock limit of 15.0s")
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", hang)
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_dead_lettered_at is not None
+    assert "wall-clock" in (stage.silver_replay_last_error or "")
+
+
 def test_migration_adds_and_drops_replay_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -678,6 +815,7 @@ def test_migration_adds_and_drops_replay_columns(
         "silver_replay_dead_lettered_at",
         "silver_replay_next_attempt_at",
         "silver_replay_deferrals",
+        "silver_replay_leased_until",
     }
 
     def stage_columns() -> set[str]:

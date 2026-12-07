@@ -30,6 +30,9 @@ def upgrade() -> None:
             sa.Column("silver_replay_next_attempt_at", sa.DateTime(timezone=True), nullable=True)
         )
         batch.add_column(
+            sa.Column("silver_replay_leased_until", sa.DateTime(timezone=True), nullable=True)
+        )
+        batch.add_column(
             sa.Column(
                 "silver_replay_deferrals",
                 sa.Integer(),
@@ -42,6 +45,7 @@ def upgrade() -> None:
 def downgrade() -> None:
     with op.batch_alter_table("stages") as batch:
         batch.drop_column("silver_replay_deferrals")
+        batch.drop_column("silver_replay_leased_until")
         batch.drop_column("silver_replay_next_attempt_at")
         batch.drop_column("silver_replay_dead_lettered_at")
         batch.drop_column("silver_replay_failed_etl_version")

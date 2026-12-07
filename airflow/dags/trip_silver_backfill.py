@@ -7,6 +7,9 @@ from typing import Any
 
 from airflow.sdk import Param, dag, task
 from trip_airflow.ingest_worker import (
+    SILVER_REPLAY_LEASE,
+)
+from trip_airflow.ingest_worker import (
     process_pending_ingest_jobs as process_pending_ingest_jobs_fn,
 )
 from trip_airflow.ingest_worker import (
@@ -51,7 +54,10 @@ def trip_silver_backfill() -> None:
                     batch_size=batch_size,
                 )
 
-    @task
+    # max_active_runs=1 means one hung replay would block every later run (and the webhook
+    # queue drain with it); the timeout equals the per-stage lease so the hung worker is gone
+    # by the time its stage becomes leasable again.
+    @task(execution_timeout=SILVER_REPLAY_LEASE)
     def replay_silver_stages(**context: Any) -> dict[str, int]:
         params = context.get("params", {})
         target_ver = int(params.get("target_etl_version", CURRENT_ETL_VERSION))
