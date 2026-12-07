@@ -37,6 +37,10 @@ ORPHAN_SILVER_MIN_AGE_HOURS = 24
 # day; a few hundred is already abnormal, and half of everything means the reference set is wrong.
 ORPHAN_SWEEP_MAX_OBJECTS = 1000
 ORPHAN_SWEEP_MAX_FRACTION = 0.5
+# Below this many eligible orphans the fraction says nothing: a small deployment legitimately has
+# most of its few objects orphaned, while a wrong reference set shows up in the absolute cap and
+# the empty-reference check, which stay unconditional.
+ORPHAN_SWEEP_FRACTION_MIN_CANDIDATES = 20
 # Prepare and copy writes land in storage before their database row commits, so a younger object
 # may still be in flight.
 ORPHAN_SILVER_FLOOR_HOURS = 1
@@ -122,9 +126,11 @@ def reconcile_postgres_and_object_store(
     delete_silver_orphans: bool = False,
     orphan_min_age_hours: int = ORPHAN_SILVER_MIN_AGE_HOURS,
     fail_on_missing: bool = True,
+    max_objects: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Reconcile project, library, and render records with stored objects."""
+    sweep_max_objects = ORPHAN_SWEEP_MAX_OBJECTS if max_objects is None else max_objects
     if orphan_min_age_hours < 0:
         raise ValueError("orphan_min_age_hours must be >= 0")
     if delete_silver_orphans and orphan_min_age_hours < ORPHAN_SILVER_FLOOR_HOURS:
@@ -239,7 +245,7 @@ def reconcile_postgres_and_object_store(
             orphan_candidates = [
                 (k, actual_silver[k]) for k in orphaned_silver if k.endswith(".parquet")
             ]
-            listed_total = len(actual_silver)
+            listed_total = sum(1 for k in actual_silver if k.endswith(".parquet"))
 
         eligible_keys: list[str] = []
         for key, mtime in orphan_candidates:
@@ -263,12 +269,15 @@ def reconcile_postgres_and_object_store(
                 )
             elif not (expected_bronze or expected_silver):
                 refusal = "no Stage or library references found; the database may be wrong or empty"
-            elif len(eligible_keys) > ORPHAN_SWEEP_MAX_OBJECTS:
+            elif len(eligible_keys) > sweep_max_objects:
                 refusal = (
                     f"{len(eligible_keys)} orphans exceed the absolute cap of "
-                    f"{ORPHAN_SWEEP_MAX_OBJECTS} objects"
+                    f"{sweep_max_objects} objects"
                 )
-            elif len(eligible_keys) > ORPHAN_SWEEP_MAX_FRACTION * listed_total:
+            elif (
+                len(eligible_keys) >= ORPHAN_SWEEP_FRACTION_MIN_CANDIDATES
+                and len(eligible_keys) > ORPHAN_SWEEP_MAX_FRACTION * listed_total
+            ):
                 refusal = (
                     f"{len(eligible_keys)} of {listed_total} objects are orphans, above the "
                     f"fraction cap of {ORPHAN_SWEEP_MAX_FRACTION:.0%}"
