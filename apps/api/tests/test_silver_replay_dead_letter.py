@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gzip
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -12,7 +13,11 @@ from alembic.config import Config as AlembicConfig
 from sqlalchemy import inspect, select
 from trip_api.cli import run_replay_silver
 from trip_api.db import AuditEvent, Project, Stage, create_db_engine
-from trip_api.ingest import SILVER_REPLAY_MAX_ATTEMPTS, replay_outdated_silver_stages
+from trip_api.ingest import (
+    SILVER_REPLAY_MAX_ATTEMPTS,
+    record_silver_replay_failure,
+    replay_outdated_silver_stages,
+)
 from trip_api.services import stage_chart_cache_key, stage_lod_cache_key
 
 if TYPE_CHECKING:
@@ -274,7 +279,8 @@ def test_dag_and_cli_replay_produce_identical_results(
     for key_of in (stage_lod_cache_key, stage_chart_cache_key):
         dag_cache = harness.store.get_bytes(key_of(dag.project_id, dag.id))
         cli_cache = harness.store.get_bytes(key_of(cli.project_id, cli.id))
-        assert dag_cache == cli_cache
+        # The gzip header embeds the write time, so compare the payloads.
+        assert gzip.decompress(dag_cache) == gzip.decompress(cli_cache)
 
 
 def test_stages_before_a_hard_crash_stay_committed(
@@ -409,6 +415,81 @@ def test_cli_replay_reports_and_audits_dead_lettered_stages(
         ).all()
     assert len(summaries) == 1
     assert summaries[0].metadata_json["dead_lettered_count"] == 1
+
+
+def test_late_failure_report_does_not_double_count_a_dead_lettered_stage(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    (bad,), _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    with harness.session_factory() as db:
+        dead_lettered = record_silver_replay_failure(
+            db, bad, ValueError("late"), target_etl_version=TARGET
+        )
+
+    assert dead_lettered is False
+    assert _stage(harness, bad).silver_replay_attempts == SILVER_REPLAY_MAX_ATTEMPTS
+    assert len(_dead_letter_events(harness)) == 1
+
+
+def test_failure_is_not_recorded_on_a_stage_another_runner_replayed(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    with harness.session_factory() as db:
+        replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+    assert _stage(harness, sid).etl_version == TARGET
+
+    with harness.session_factory() as db:
+        record_silver_replay_failure(db, sid, ValueError("stale"), target_etl_version=TARGET)
+
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_attempts == 0
+    assert stage.silver_replay_last_error is None
+    assert stage.silver_replay_failed_etl_version is None
+
+
+def test_lower_target_does_not_lower_the_recorded_failure_version(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    (bad,), _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET + 1)
+
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+        record_silver_replay_failure(db, bad, ValueError("older"), target_etl_version=TARGET)
+
+    stage = _stage(harness, bad)
+    assert stats["candidate_count"] == 0
+    assert stage.silver_replay_failed_etl_version == TARGET + 1
+    assert stage.silver_replay_dead_lettered_at is not None
+    assert stage.silver_replay_attempts == SILVER_REPLAY_MAX_ATTEMPTS
+
+
+def test_error_while_applying_the_result_is_counted_without_partial_row_state(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    real_apply = ingest._apply_stage_artifacts
+
+    def half_apply(stage: Stage, artifacts: object, *, target_etl_version: int) -> None:
+        real_apply(stage, artifacts, target_etl_version=target_etl_version)  # type: ignore[arg-type]
+        raise ValueError("boom after mutating the row")
+
+    monkeypatch.setattr(ingest, "_apply_stage_artifacts", half_apply)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    stage = _stage(harness, sid)
+    assert stats["failed_count"] == 1
+    assert stage.etl_version == 0
+    assert stage.point_count == 0
+    assert stage.silver_replay_attempts == 1
 
 
 def test_migration_adds_and_drops_replay_columns(

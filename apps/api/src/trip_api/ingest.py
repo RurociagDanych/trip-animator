@@ -1050,6 +1050,46 @@ def clear_silver_replay_failure(stage: Stage) -> None:
     stage.silver_replay_dead_lettered_at = None
 
 
+def _record_failure_locked(
+    stage: Stage, db: Session, exc: BaseException, *, target_etl_version: int
+) -> bool:
+    """Count a failure on a stage whose row the caller holds locked; return True on dead-letter.
+
+    Does nothing when the stage no longer needs a replay (another runner finished it) or is
+    already dead-lettered for this target, so a late report can neither stamp error fields onto
+    a healthy stage nor count twice. The audit event fires only on the transition. A stage that
+    failed under an older target starts counting from zero, which is how a new ETL release gives
+    dead-lettered stages one more chance; a lower target never lowers the recorded version.
+    """
+    if stage.etl_version >= target_etl_version and stage.bronze_sha256 is not None:
+        return False
+    failed_version = stage.silver_replay_failed_etl_version
+    if failed_version is not None and failed_version < target_etl_version:
+        stage.silver_replay_attempts = 0
+        stage.silver_replay_dead_lettered_at = None
+    elif stage.silver_replay_dead_lettered_at is not None:
+        return False
+    stage.silver_replay_attempts += 1
+    stage.silver_replay_last_error = summarize_replay_error(exc)
+    stage.silver_replay_failed_etl_version = max(failed_version or 0, target_etl_version)
+    if stage.silver_replay_attempts < SILVER_REPLAY_MAX_ATTEMPTS:
+        return False
+    stage.silver_replay_dead_lettered_at = datetime.now(UTC)
+    write_audit_event(
+        db,
+        user_id=None,
+        project_id=stage.project_id,
+        event_type="platform.silver_replay_dead_lettered",
+        metadata={
+            "stage_id": str(stage.id),
+            "error_class": type(exc).__name__,
+            "attempts": stage.silver_replay_attempts,
+            "target_etl_version": target_etl_version,
+        },
+    )
+    return True
+
+
 def record_silver_replay_failure(
     db: Session,
     stage_id: uuid.UUID,
@@ -1059,35 +1099,19 @@ def record_silver_replay_failure(
 ) -> bool:
     """Count a failed replay in its own transaction; return True if the stage was dead-lettered.
 
-    Call after rolling back the failed stage so the attempt survives the failure. A stage that
-    failed under an older target ETL version starts counting from zero again, which is how a
-    new ETL release gives dead-lettered stages one more chance.
+    Locks the row, applies `_record_failure_locked` and commits, so the whole read-modify-write
+    cannot interleave with another runner. Call it on a session without pending work.
     """
-    stage = db.scalars(select(Stage).where(Stage.id == stage_id).with_for_update()).one_or_none()
-    if stage is None:
-        db.rollback()
-        return False
-    failed_version = stage.silver_replay_failed_etl_version
-    if failed_version is not None and failed_version < target_etl_version:
-        stage.silver_replay_attempts = 0
-        stage.silver_replay_dead_lettered_at = None
-    stage.silver_replay_attempts += 1
-    stage.silver_replay_last_error = summarize_replay_error(exc)
-    stage.silver_replay_failed_etl_version = target_etl_version
-    dead_lettered = stage.silver_replay_attempts >= SILVER_REPLAY_MAX_ATTEMPTS
-    if dead_lettered:
-        stage.silver_replay_dead_lettered_at = datetime.now(UTC)
-        write_audit_event(
-            db,
-            user_id=None,
-            project_id=stage.project_id,
-            event_type="platform.silver_replay_dead_lettered",
-            metadata={
-                "stage_id": str(stage.id),
-                "error_class": type(exc).__name__,
-                "attempts": stage.silver_replay_attempts,
-                "target_etl_version": target_etl_version,
-            },
+    stage = db.scalars(
+        select(Stage)
+        .where(Stage.id == stage_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    dead_lettered = False
+    if stage is not None:
+        dead_lettered = _record_failure_locked(
+            stage, db, exc, target_etl_version=target_etl_version
         )
     db.commit()
     return dead_lettered
@@ -1142,15 +1166,17 @@ def replay_one_stage(
 
     The stage row is locked (SKIP LOCKED; SQLite has no row locks) and re-checked against
     `silver_replay_candidate_clause`, so a stage another runner already finished is skipped.
+    The work runs inside a SAVEPOINT: on failure only the row changes made so far are undone and
+    the failure is recorded in the same transaction while the row is still locked, so another
+    runner cannot interleave between the failure and its bookkeeping.
     Work happens in two phases: first every artifact (Silver parquet, events, chart, LOD) is
     built in memory, then the objects are written and the row is committed. A failure while
     building therefore never touches the store. A failure during the write phase can leave
     objects of the new version next to the old DB row until a later replay succeeds; that
     window is the residual risk, since keys are fixed per stage and overwritten in place.
 
-    Commits or rolls back the caller's session. Failures are counted via
-    `record_silver_replay_failure`; the stage is dead-lettered after
-    `SILVER_REPLAY_MAX_ATTEMPTS`.
+    Commits the caller's session. A failed stage is counted and dead-lettered after
+    `SILVER_REPLAY_MAX_ATTEMPTS` failures.
     """
     stage = db.scalars(
         select(Stage)
@@ -1163,18 +1189,19 @@ def replay_one_stage(
         return StageReplayResult("skipped")
     project_id = stage.project_id
     try:
-        raw_bronze = store.get_bytes(stage.bronze_object_key)
-        artifacts = _build_stage_artifacts(stage, raw_bronze)
-        _write_stage_artifacts(store, stage, artifacts)
-        _apply_stage_artifacts(stage, artifacts, target_etl_version=target_etl_version)
-        db.commit()
+        with db.begin_nested():
+            raw_bronze = store.get_bytes(stage.bronze_object_key)
+            artifacts = _build_stage_artifacts(stage, raw_bronze)
+            _write_stage_artifacts(store, stage, artifacts)
+            _apply_stage_artifacts(stage, artifacts, target_etl_version=target_etl_version)
     except Exception as exc:
-        db.rollback()
         logger.warning("Bronze->Silver replay failed for stage %s: %s", stage_id, exc)
-        dead_lettered = record_silver_replay_failure(
-            db, stage_id, exc, target_etl_version=target_etl_version
+        dead_lettered = _record_failure_locked(
+            stage, db, exc, target_etl_version=target_etl_version
         )
+        db.commit()
         return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
+    db.commit()
     return StageReplayResult("replayed", project_id)
 
 
