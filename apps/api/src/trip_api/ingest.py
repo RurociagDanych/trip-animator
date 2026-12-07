@@ -1492,9 +1492,12 @@ def replay_one_stage(
     is fenced off at the write phase. The parser child of a timed-out parse may keep running
     after its stage was given up (`parse_track_with_timeout`), which is an open risk.
 
-    Leases and row locks only coordinate replay runners with each other. Row locks do not exist
-    on SQLite, and the stage update and split endpoints do not take the row lock, so an edit
-    that lands while a replay builds is not detected.
+    Under the write lock the keys, trim and project of the row are compared with what the build
+    started from; after a split or trim edit the result is dropped, the attempt refunded and the
+    stage reported as skipped, so a later run builds it again. Leases and row locks only
+    coordinate replay runners with each other. Row locks do not exist on SQLite, and the stage
+    update and split endpoints do not take the row lock, so there an edit between the check and
+    the commit is not detected.
     """
     try:
         leased = _acquire_lease(
@@ -1514,6 +1517,7 @@ def replay_one_stage(
         return StageReplayResult("dead_lettered", _project_of(db, stage_id))
     stage = leased.stage
     project_id = stage.project_id
+    snapshot = _replay_inputs(stage)
     object_keys = _replay_object_keys(stage)
     phase = "read"
     try:
@@ -1525,6 +1529,12 @@ def replay_one_stage(
         if locked is None or not _holds_lease(locked, leased):
             db.rollback()
             return StageReplayResult("skipped")
+        if _replay_inputs(locked) != snapshot:
+            locked.silver_replay_attempts = max(locked.silver_replay_attempts - 1, 0)
+            locked.silver_replay_leased_until = None
+            db.commit()
+            return StageReplayResult("skipped")
+        object_keys = _replay_object_keys(locked)
         _write_stage_artifacts(store, locked, artifacts)
         if not _stage_exists(db, stage_id):
             db.rollback()
@@ -1572,6 +1582,17 @@ def replay_one_stage(
             return StageReplayResult("deferred", project_id)
         return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
     return StageReplayResult("replayed", project_id)
+
+
+def _replay_inputs(stage: Stage) -> tuple[object, ...]:
+    """Return what the build depends on, to tell whether the stage was edited meanwhile."""
+    return (
+        stage.silver_object_key,
+        stage.bronze_object_key,
+        stage.trim_start_s,
+        stage.trim_end_s,
+        stage.project_id,
+    )
 
 
 def _replay_object_keys(stage: Stage) -> list[str]:

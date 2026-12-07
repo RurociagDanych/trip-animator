@@ -1083,6 +1083,38 @@ def test_stage_deleted_while_building_gets_no_objects_written(
     assert [k for k in _replay_object_keys(stage) if harness.store.exists(k)] == []
 
 
+def test_stage_trimmed_while_building_is_not_written_and_stays_eligible(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    stage = _stage(harness, sid)
+    real_build = ingest._build_stage_artifacts
+
+    def build_then_user_trims(stage_row: Stage, raw: bytes) -> object:
+        built = real_build(stage_row, raw)
+        with harness.session_factory() as other:
+            row = other.get(Stage, sid)
+            assert row is not None
+            row.trim_end_s = 5.0
+            other.commit()
+        return built
+
+    monkeypatch.setattr(ingest, "_build_stage_artifacts", build_then_user_trims)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["replayed_count"] == 0
+    assert stats["deferred_count"] == 0
+    assert [k for k in _replay_object_keys(stage) if harness.store.exists(k)] == []
+    after = _stage(harness, sid)
+    assert after.etl_version == 0
+    assert after.silver_replay_attempts == 0
+    assert after.silver_replay_deferrals == 0
+    assert after.silver_replay_leased_until is None
+    with harness.session_factory() as db:
+        assert select_silver_replay_candidate_ids(db, TARGET) == [sid]
+
+
 def test_stage_deleted_while_writing_has_its_objects_removed(
     harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
