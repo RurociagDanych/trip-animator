@@ -29,10 +29,9 @@ from trip_airflow.runtime import resolve_gold_output_dir
 
 _PARITY_TOLERANCE = 1e-6
 _MANIFEST_FILE = ".silver_cache_manifest.json"
-# A retire race (trim, split, delete between reading the refs and downloading) costs one or two
-# objects, so more misses under an unchanged key mean the store and the database disagree. The
-# build then fails instead of publishing a Gold DB that silently lacks those stages. The larger
-# of the two limits applies so that a small deployment is not held to a fraction of a handful.
+# A retire race (trim, split, delete during staging) costs one or two objects; more misses under
+# an unchanged key mean store and database disagree, so the build fails rather than publish a Gold
+# DB missing those stages. The larger limit applies so small deployments are not held to 10%.
 GOLD_MAX_MISSING_STAGES = 5
 GOLD_MAX_MISSING_FRACTION = 0.1
 logger = logging.getLogger(__name__)
