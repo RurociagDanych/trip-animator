@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -33,7 +34,6 @@ from trip_telemetry import (
     StageTrackInput,
     SummitNames,
     align_photos_to_stages,
-    apply_non_destructive_trim,
     build_chart_cache_from_parquet,
     build_chart_cache_payload,
     build_is_older,
@@ -103,6 +103,26 @@ _DEFAULT_CHART_CACHE_POINTS = 1200
 
 def current_etl_version() -> int:
     return int(CURRENT_ETL_VERSION)
+
+
+def new_stage_silver_key(
+    project_id: uuid.UUID,
+    stage_id: uuid.UUID,
+    *,
+    previous_key: str | None = None,
+) -> str:
+    """Return a rotated Silver parquet key `silver/{project_id}/{stage_id}_<hex8>.parquet`.
+
+    When `previous_key` is provided, retries suffix generation so the returned key never
+    collides with the stage's current Silver key.
+    """
+    for _ in range(16):
+        candidate = f"silver/{project_id}/{stage_id}_{uuid.uuid4().hex[:8]}.parquet"
+        if candidate != previous_key:
+            return candidate
+    raise RuntimeError(
+        f"Could not generate a distinct Silver key for stage {stage_id} after 16 attempts"
+    )
 
 
 def stage_lod_cache_key(project_id: uuid.UUID, stage_id: uuid.UUID) -> str:
@@ -729,6 +749,48 @@ def _build_split_part_blobs(
     return silver_bytes, lod_gz, chart_gz, events_bytes
 
 
+class CommitOutcome(StrEnum):
+    """What a fresh read says about a commit that raised."""
+
+    COMMITTED = "committed"
+    NOT_COMMITTED = "not_committed"
+    UNKNOWN = "unknown"
+
+
+def resolve_failed_commit(
+    db: Session, stage_id: uuid.UUID, *, new_silver_key: str, error: BaseException
+) -> CommitOutcome:
+    """Tell whether a commit that raised still landed, by re-reading the stage's Silver key.
+
+    A lost acknowledgement leaves the server-side commit in place, so callers must not delete
+    the new Silver object on the error alone. A failed read returns UNKNOWN: keep every object
+    and leave it to the orphan sweep.
+    """
+    try:
+        db.rollback()
+        current_key = db.scalar(select(Stage.silver_object_key).where(Stage.id == stage_id))
+    except Exception:
+        logger.warning(
+            "Could not tell whether the commit for stage %s landed; keeping its Silver objects",
+            stage_id,
+            exc_info=True,
+        )
+        return CommitOutcome.UNKNOWN
+    finally:
+        try:
+            db.rollback()
+        except Exception:
+            logger.debug("Rollback after the commit outcome read failed", exc_info=True)
+    if current_key == new_silver_key:
+        logger.warning(
+            "Commit for stage %s raised but landed; treating it as committed",
+            stage_id,
+            exc_info=error,
+        )
+        return CommitOutcome.COMMITTED
+    return CommitOutcome.NOT_COMMITTED
+
+
 def rollback_split_stage_artifacts(store: ObjectStore, prepared: PreparedSplitArtifacts) -> None:
     for key in (
         prepared.part1_silver_key,
@@ -750,6 +812,7 @@ def prepare_split_stage_artifacts(
     split_distance_m: float | None = None,
     split_elapsed_s: float | None = None,
 ) -> PreparedSplitArtifacts:
+    """Build and upload Silver and cache artifacts for splitting a stage into two parts."""
     part1_id = stage.id
     part2_id = uuid.uuid4()
     project_id = stage.project_id
@@ -774,7 +837,7 @@ def prepare_split_stage_artifacts(
 
     # Compute keys and version before building caches so prebuilt payloads match DB rows.
     etl_version = current_etl_version()
-    part1_silver_key = f"silver/{project_id}/{part1_id}_{part2_id.hex[:8]}.parquet"
+    part1_silver_key = new_stage_silver_key(project_id, part1_id, previous_key=source_silver_key)
     part2_silver_key = f"silver/{project_id}/{part2_id}.parquet"
     part2_lod_key = stage_lod_cache_key(project_id, part2_id)
     part2_chart_key = stage_chart_cache_key(project_id, part2_id)
@@ -975,69 +1038,6 @@ def ingest_parsed_track(
         auto_align_photos=auto_align_photos,
         max_stages_per_project=max_stages_per_project,
     )
-
-
-def recompute_stage_trim_artifacts(
-    db: Session,
-    store: ObjectStore,
-    stage: Stage,
-    *,
-    trim_start_s: float | None,
-    trim_end_s: float | None,
-) -> tuple[bytes, bytes]:
-    with materialize_silver_parquet(store, stage) as parquet_path:
-        df = pl.read_parquet(parquet_path)
-        trimmed_df, summary = apply_non_destructive_trim(
-            df,
-            trim_start_s=trim_start_s,
-            trim_end_s=trim_end_s,
-        )
-        with tempfile.TemporaryDirectory(prefix="trip_trim_") as tmpdir:
-            tmp_parquet = write_silver_parquet(trimmed_df, Path(tmpdir) / f"{stage.id}.parquet")
-            store.put_bytes(
-                stage.silver_object_key,
-                tmp_parquet.read_bytes(),
-                content_type="application/vnd.apache.parquet",
-            )
-            lod_gz = build_lod_cache_from_parquet(
-                tmp_parquet,
-                trim_start_s=trim_start_s,
-                trim_end_s=trim_end_s,
-                silver_object_key=stage.silver_object_key,
-                etl_version=stage.etl_version,
-            )
-            chart_gz = build_stage_chart_cache_bytes(
-                tmp_parquet,
-                trim_start_s=trim_start_s,
-                trim_end_s=trim_end_s,
-                silver_object_key=stage.silver_object_key,
-                etl_version=stage.etl_version,
-            )
-            try:
-                _persist_stage_events_sidecar(
-                    store,
-                    stage.project_id,
-                    stage.id,
-                    tmp_parquet,
-                    trim_start_s=trim_start_s,
-                    trim_end_s=trim_end_s,
-                    silver_object_key=stage.silver_object_key,
-                    etl_version=stage.etl_version,
-                )
-            except Exception as exc:
-                logger.warning("Failed to rebuild events sidecar for %s: %s", stage.id, exc)
-
-    stage.point_count = summary.point_count
-    stage.distance_m = summary.distance_m
-    stage.elevation_gain_m = summary.elevation_gain_m
-    stage.elevation_loss_m = summary.elevation_loss_m
-    stage.moving_seconds = summary.moving_seconds
-    stage.elapsed_seconds = summary.elapsed_seconds
-    stage.min_lat = summary.min_lat
-    stage.max_lat = summary.max_lat
-    stage.min_lon = summary.min_lon
-    stage.max_lon = summary.max_lon
-    return lod_gz, chart_gz
 
 
 def get_silver_total_elapsed_s(store: ObjectStore, stage: Stage) -> float:

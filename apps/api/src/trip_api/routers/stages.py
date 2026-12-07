@@ -45,6 +45,7 @@ from trip_api.schemas import (
     StageUpdateRequest,
 )
 from trip_api.services import (
+    CommitOutcome,
     align_project_photos,
     build_stage_chart_cache_bytes,
     delete_objects_by_prefix,
@@ -52,12 +53,14 @@ from trip_api.services import (
     get_project_stages,
     get_silver_total_elapsed_s,
     materialize_silver_parquet,
+    new_stage_silver_key,
     persist_or_delete_stage_chart_cache,
     persist_or_delete_stage_lod_cache,
     persist_prepared_stage,
     prepare_split_stage_artifacts,
     prepare_stage_artifacts,
     project_to_out,
+    resolve_failed_commit,
     rollback_split_stage_artifacts,
     stage_chart_cache_key,
     stage_events_cache_key,
@@ -384,7 +387,9 @@ def _build_trim_artifacts(
         trim_end_s=trim_end_s,
     )
     # Generate the new Silver key first so prebuilt caches stamp the exact committed key.
-    silver_key = f"silver/{stage.project_id}/{stage.id}_{uuid.uuid4().hex[:8]}.parquet"
+    silver_key = new_stage_silver_key(
+        stage.project_id, stage.id, previous_key=stage.silver_object_key
+    )
     events_bytes: bytes | None = None
     with tempfile.TemporaryDirectory(prefix="trip_trim_") as tmpdir:
         tmp_parquet = write_silver_parquet(trimmed_df, Path(tmpdir) / f"{stage.id}.parquet")
@@ -597,7 +602,20 @@ def update_stage(
                 "activity_type": stage.activity_type,
             },
         )
-        db.commit()
+        try:
+            db.commit()
+        except Exception as exc:
+            if trim_build is None:
+                raise
+            outcome = resolve_failed_commit(
+                db, stage_id, new_silver_key=trim_build.silver_key, error=exc
+            )
+            # An UNKNOWN outcome keeps the new Silver; if the commit landed, caches still carry the
+            # old provenance stamp and rebuild on the next read.
+            if outcome is CommitOutcome.UNKNOWN:
+                trim_build = None
+            if outcome is not CommitOutcome.COMMITTED:
+                raise
         committed = True
     except Exception:
         if not committed:
@@ -667,6 +685,7 @@ def split_stage(
 
     old_part1_silver_key: str | None = None
     committed = False
+    prepared_keys_kept = False
     try:
         locked_project = _lock_project_row(db, project.id)
         if locked_project is None:
@@ -796,12 +815,22 @@ def split_stage(
                 "part2_name": p2_name,
             },
         )
-        db.commit()
+        try:
+            db.commit()
+        except Exception as exc:
+            outcome = resolve_failed_commit(
+                db, stage_id, new_silver_key=prepared.part1_silver_key, error=exc
+            )
+            if outcome is CommitOutcome.UNKNOWN:
+                prepared_keys_kept = True
+            if outcome is not CommitOutcome.COMMITTED:
+                raise
         committed = True
     except Exception:
         if not committed:
             db.rollback()
-            rollback_split_stage_artifacts(store, prepared)
+            if not prepared_keys_kept:
+                rollback_split_stage_artifacts(store, prepared)
         raise
 
     db.refresh(stage)

@@ -39,12 +39,16 @@ from trip_api.db import IngestJob, OAuthConnection, Project, Stage, User, VaultA
 from trip_api.deps import ensure_utc
 from trip_api.security import validate_outbound_url
 from trip_api.services import (
+    CommitOutcome,
     align_project_photos,
     build_stage_chart_cache_bytes,
+    delete_objects_by_prefix,
     ingest_parsed_track,
+    new_stage_silver_key,
     persist_or_delete_stage_chart_cache,
     persist_or_delete_stage_lod_cache,
     prepare_stage_artifacts,
+    resolve_failed_commit,
     stage_chart_cache_key,
     stage_events_cache_key,
     stage_lod_cache_key,
@@ -365,13 +369,16 @@ def _claim_ingest_jobs(
 
 
 def _delete_stage_and_artifacts(db: Session, store: ObjectStore, stage: Stage) -> None:
+    """Delete a stage row and commit, then remove its objects outside the row lock."""
+    project_id = stage.project_id
+    stage_id = stage.id
     bronze_key = stage.bronze_object_key
     keys = [
         stage.silver_object_key,
-        stage_lod_cache_key(stage.project_id, stage.id),
-        stage_chart_cache_key(stage.project_id, stage.id),
-        stage_timeline_cache_key(stage.project_id, stage.id),
-        stage_events_cache_key(stage.project_id, stage.id),
+        stage_lod_cache_key(project_id, stage_id),
+        stage_chart_cache_key(project_id, stage_id),
+        stage_timeline_cache_key(project_id, stage_id),
+        stage_events_cache_key(project_id, stage_id),
     ]
     db.delete(stage)
     db.flush()
@@ -380,11 +387,13 @@ def _delete_stage_and_artifacts(db: Session, store: ObjectStore, stage: Stage) -
     )
     if shared_bronze is None:
         keys.insert(0, bronze_key)
+    db.commit()
     for key in keys:
         try:
             store.delete(key)
         except Exception:
             logger.warning("Failed deleting stage artifact %s", key)
+    delete_objects_by_prefix(store, f"silver/{project_id}/{stage_id}")
 
 
 def _catalog_target_is_current(
@@ -877,6 +886,7 @@ def process_pending_ingest_jobs(
 class _StageArtifacts:
     """Everything one replay produces, held in memory until all objects are written."""
 
+    silver_object_key: str
     silver_parquet: bytes
     events_parquet: bytes | None
     summit_names: SummitNames
@@ -921,6 +931,9 @@ def _build_stage_artifacts(
         trim_start_s=stage.trim_start_s,
         trim_end_s=stage.trim_end_s,
     )
+    new_silver_key = new_stage_silver_key(
+        stage.project_id, stage.id, previous_key=stage.silver_object_key
+    )
     with tempfile.TemporaryDirectory(prefix="trip_replay_") as tmpdir:
         tmp_path = Path(tmpdir)
         pq_path = write_silver_parquet(df, tmp_path / f"{stage.id}.parquet")
@@ -933,14 +946,14 @@ def _build_stage_artifacts(
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
             summit_names=names,
-            silver_object_key=stage.silver_object_key,
+            silver_object_key=new_silver_key,
             etl_version=target_etl_version,
         )
         chart_gz = build_stage_chart_cache_bytes(
             pq_path,
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
-            silver_object_key=stage.silver_object_key,
+            silver_object_key=new_silver_key,
             etl_version=target_etl_version,
         )
         silver_parquet = pq_path.read_bytes()
@@ -961,7 +974,7 @@ def _build_stage_artifacts(
             active_tuples,
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
-            silver_object_key=stage.silver_object_key,
+            silver_object_key=new_silver_key,
             etl_version=target_etl_version,
         )
         if active_tuples
@@ -980,6 +993,7 @@ def _build_stage_artifacts(
     ):
         warnings.append(split_exclusion)
     return _StageArtifacts(
+        silver_object_key=new_silver_key,
         silver_parquet=silver_parquet,
         events_parquet=events_parquet,
         summit_names=names,
@@ -993,9 +1007,9 @@ def _build_stage_artifacts(
 
 
 def _write_stage_artifacts(store: ObjectStore, stage: Stage, artifacts: _StageArtifacts) -> None:
-    """Write the built objects over the stage's fixed keys; Silver goes first."""
+    """Write the built objects: Silver to its rotated key first, then the stage's cache keys."""
     store.put_bytes(
-        stage.silver_object_key,
+        artifacts.silver_object_key,
         artifacts.silver_parquet,
         content_type="application/vnd.apache.parquet",
     )
@@ -1015,6 +1029,7 @@ def _apply_stage_artifacts(
     summary = artifacts.summary
     if stage.source_type != "strava" and stage.source_format != "strava":
         stage.source_format = artifacts.source_format
+    stage.silver_object_key = artifacts.silver_object_key
     stage.bronze_sha256 = artifacts.bronze_sha256
     stage.etl_version = target_etl_version
     stage.point_count = summary.point_count
@@ -1487,9 +1502,15 @@ def replay_one_stage(
     was deleted or whose lease expired therefore never writes, and a deleter waits for the
     write phase instead of racing it. SQLite has no row locks, so there a stage deleted
     during the write phase is detected afterwards and its objects are removed again.
-    A failure while building never touches the store. A failure or crash during the write phase
-    can leave objects of the new version next to the old DB row until a later replay succeeds
-    (keys are fixed per stage and overwritten in place); that window is the residual risk.
+    A failure while building never touches the store. Silver is written to a fresh rotated key
+    (`silver/{project_id}/{stage_id}_<hex8>.parquet`), derived caches are stamped with
+    `(new_silver_key, target_etl_version)`, and `stage.silver_object_key` switches atomically
+    under the `Stage FOR NO KEY UPDATE` lock (preserving the project-before-stage lock order
+    with edits). Any pre-commit failure rolls back the row and best-effort deletes the
+    uncommitted new Silver key. The superseded old Silver key is deleted best-effort only after
+    `db.commit()` (logged on error). A hard crash (SIGKILL/OOM) between Silver upload and
+    commit, or a failed post-commit delete of the old key, can leave an unreferenced Silver
+    parquet until swept by delete-path prefix sweeps or the daily maintenance orphan cleanup.
 
     Deterministic failures (parse, build, missing Bronze) keep the counted attempt and, at the
     limit, dead-letter the stage. Infrastructure failures refund it and schedule a retry with
@@ -1533,7 +1554,12 @@ def replay_one_stage(
     stage = leased.stage
     project_id = stage.project_id
     snapshot = _replay_inputs(stage)
-    object_keys = _replay_object_keys(stage)
+    old_silver_key = stage.silver_object_key
+    new_silver_key: str | None = None
+    cache_keys = _replay_cache_keys(stage)
+    wrote_new_silver = False
+    committing = False
+    replay_committed = False
     phase = "read"
     try:
         raw_bronze = store.get_bytes(stage.bronze_object_key)
@@ -1549,11 +1575,14 @@ def replay_one_stage(
             locked.silver_replay_leased_until = None
             db.commit()
             return StageReplayResult("skipped")
-        object_keys = _replay_object_keys(locked)
+        old_silver_key = locked.silver_object_key
+        new_silver_key = artifacts.silver_object_key
+        cache_keys = _replay_cache_keys(locked)
+        wrote_new_silver = True
         _write_stage_artifacts(store, locked, artifacts)
         if not _stage_exists(db, stage_id):
             db.rollback()
-            _discard_replay_objects(store, object_keys)
+            _discard_replay_objects(store, [new_silver_key, *cache_keys])
             return StageReplayResult("skipped")
         try:
             with db.begin_nested():
@@ -1566,14 +1595,46 @@ def replay_one_stage(
                 locked, db, exc, target_etl_version=target_etl_version
             )
             db.commit()
+            if new_silver_key != old_silver_key:
+                _delete_replay_object(store, new_silver_key, "uncommitted replay Silver object")
             return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
+        committing = True
         db.commit()
+        replay_committed = True
     except Exception as exc:
         logger.warning("Bronze->Silver replay failed for stage %s: %s", stage_id, exc)
         db.rollback()
-        if phase == "write" and not _stage_exists(db, stage_id):
-            _discard_replay_objects(store, object_keys)
-            return StageReplayResult("skipped")
+        owns_new_silver = (
+            wrote_new_silver
+            and not replay_committed
+            and new_silver_key is not None
+            and new_silver_key != old_silver_key
+        )
+        if owns_new_silver and committing:
+            assert new_silver_key is not None
+            outcome = resolve_failed_commit(db, stage_id, new_silver_key=new_silver_key, error=exc)
+            if outcome is CommitOutcome.COMMITTED:
+                _delete_replay_object(store, old_silver_key, "superseded replay Silver object")
+                return StageReplayResult("replayed", project_id)
+            owns_new_silver = outcome is CommitOutcome.NOT_COMMITTED
+        if owns_new_silver:
+            assert new_silver_key is not None
+            _delete_replay_object(store, new_silver_key, "uncommitted replay Silver object")
+        if phase == "write":
+            try:
+                stage_exists = _stage_exists(db, stage_id)
+            except (OperationalError, InterfaceError) as check_exc:
+                logger.warning(
+                    "Could not check whether stage %s still exists after replay failure: %s",
+                    stage_id,
+                    check_exc,
+                    exc_info=True,
+                )
+                db.rollback()
+                return StageReplayResult("deferred", project_id)
+            if not stage_exists:
+                _discard_replay_objects(store, cache_keys)
+                return StageReplayResult("skipped")
         try:
             if _is_replay_outage(exc, phase=phase):
                 if not _defer_stage(
@@ -1596,6 +1657,8 @@ def replay_one_stage(
             db.rollback()
             return StageReplayResult("deferred", project_id)
         return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
+    if new_silver_key is not None and old_silver_key != new_silver_key:
+        _delete_replay_object(store, old_silver_key, "superseded replay Silver object")
     return StageReplayResult("replayed", project_id)
 
 
@@ -1610,14 +1673,21 @@ def _replay_inputs(stage: Stage) -> tuple[object, ...]:
     )
 
 
-def _replay_object_keys(stage: Stage) -> list[str]:
-    """Return every object key a replay writes for the stage, read before the row can vanish."""
+def _replay_cache_keys(stage: Stage) -> list[str]:
+    """Return fixed cache keys a replay writes for the stage, read before the row can vanish."""
     return [
-        stage.silver_object_key,
         stage_events_cache_key(stage.project_id, stage.id),
         stage_chart_cache_key(stage.project_id, stage.id),
         stage_lod_cache_key(stage.project_id, stage.id),
     ]
+
+
+def _delete_replay_object(store: ObjectStore, key: str, what: str) -> None:
+    """Best-effort delete of one replay object, logging on failure without raising."""
+    try:
+        store.delete(key)
+    except Exception:
+        logger.warning("Failed deleting %s %s", what, key, exc_info=True)
 
 
 def _stage_exists(db: Session, stage_id: uuid.UUID) -> bool:
