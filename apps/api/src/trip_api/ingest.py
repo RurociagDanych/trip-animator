@@ -1373,16 +1373,19 @@ def replay_one_stage(
     `SILVER_REPLAY_MAX_ATTEMPTS` such runs, without parsing it again.
 
     The work has two phases: every artifact (Silver parquet, events, chart, LOD) is built in
-    memory first, then the objects are written and the row is committed under a fresh row lock.
+    memory first without any lock, then the row is locked (`FOR UPDATE`), the lease verified
+    and the objects written, and that lock is held until the commit. A runner whose stage
+    was deleted or whose lease expired therefore never writes, and a deleter waits for the
+    write phase instead of racing it. SQLite has no row locks, so there a stage deleted
+    during the write phase is detected afterwards and its objects are removed again.
     A failure while building never touches the store. A failure or crash during the write phase
     can leave objects of the new version next to the old DB row until a later replay succeeds
     (keys are fixed per stage and overwritten in place); that window is the residual risk.
 
     Deterministic failures (parse, build, missing Bronze) keep the counted attempt and, at the
     limit, dead-letter the stage. Infrastructure failures (`is_infrastructure_error` while
-    reading or writing) refund it and schedule a retry with backoff instead. The final
-    transaction re-checks that the lease is still ours; a runner that lost it discards its
-    result. Commits or rolls back the caller's session.
+    reading or writing) refund it and schedule a retry with backoff instead. Commits or
+    rolls back the caller's session.
 
     Leases and row locks only coordinate replay runners with each other. Row locks do not exist
     on SQLite, and the stage update and split endpoints do not take the row lock, so an edit
@@ -1395,17 +1398,21 @@ def replay_one_stage(
         return StageReplayResult("dead_lettered", _project_of(db, stage_id))
     stage = leased.stage
     project_id = stage.project_id
+    object_keys = _replay_object_keys(stage)
     phase = "read"
     try:
         raw_bronze = store.get_bytes(stage.bronze_object_key)
         phase = "build"
         artifacts = _build_stage_artifacts(stage, raw_bronze)
         phase = "write"
-        _write_stage_artifacts(store, stage, artifacts)
-        phase = "commit"
         locked = _lock_stage(db, stage_id)
         if locked is None or not _holds_lease(locked, leased):
             db.rollback()
+            return StageReplayResult("skipped")
+        _write_stage_artifacts(store, locked, artifacts)
+        if not _stage_exists(db, stage_id):
+            db.rollback()
+            _discard_replay_objects(store, object_keys)
             return StageReplayResult("skipped")
         try:
             with db.begin_nested():
@@ -1425,6 +1432,9 @@ def replay_one_stage(
     except Exception as exc:
         logger.warning("Bronze->Silver replay failed for stage %s: %s", stage_id, exc)
         db.rollback()
+        if phase == "write" and not _stage_exists(db, stage_id):
+            _discard_replay_objects(store, object_keys)
+            return StageReplayResult("skipped")
         if phase != "build" and is_infrastructure_error(exc):
             _defer_stage(db, stage_id, exc, target_etl_version=target_etl_version)
             return StageReplayResult("deferred", project_id)
@@ -1438,6 +1448,33 @@ def replay_one_stage(
         db.commit()
         return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
     return StageReplayResult("replayed", project_id)
+
+
+def _replay_object_keys(stage: Stage) -> list[str]:
+    """Return every object key a replay writes for the stage, read before the row can vanish."""
+    return [
+        stage.silver_object_key,
+        stage_events_cache_key(stage.project_id, stage.id),
+        stage_chart_cache_key(stage.project_id, stage.id),
+        stage_lod_cache_key(stage.project_id, stage.id),
+    ]
+
+
+def _stage_exists(db: Session, stage_id: uuid.UUID) -> bool:
+    return db.scalar(select(Stage.id).where(Stage.id == stage_id)) is not None
+
+
+def _discard_replay_objects(store: ObjectStore, keys: Sequence[str]) -> None:
+    """Best-effort delete of objects a replay wrote for a stage that was deleted meanwhile.
+
+    The deleter already removed its objects, so what the replay wrote afterwards would stay
+    behind as orphaned private GPS data.
+    """
+    for key in keys:
+        try:
+            store.delete(key)
+        except Exception:
+            logger.warning("Failed deleting orphaned replay object %s", key, exc_info=True)
 
 
 def _project_of(db: Session, stage_id: uuid.UUID) -> uuid.UUID | None:

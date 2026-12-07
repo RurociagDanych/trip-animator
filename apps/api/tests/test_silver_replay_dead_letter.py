@@ -24,7 +24,11 @@ from trip_api.ingest import (
     replay_outdated_silver_stages,
     silver_replay_backoff,
 )
-from trip_api.services import stage_chart_cache_key, stage_lod_cache_key
+from trip_api.services import (
+    stage_chart_cache_key,
+    stage_events_cache_key,
+    stage_lod_cache_key,
+)
 from trip_telemetry import TrackParseError, parse_track_bytes
 
 if TYPE_CHECKING:
@@ -766,9 +770,69 @@ def test_runner_that_lost_its_lease_does_not_apply_its_result(
 
     assert stats["replayed_count"] == 0
     assert _stage(harness, sid).etl_version == 0
+    assert not harness.store.exists(_stage(harness, sid).silver_object_key)
 
 
-def test_replay_parses_bronze_in_the_isolated_timeout_parser(
+def _replay_object_keys(stage: Stage) -> list[str]:
+    return [
+        stage.silver_object_key,
+        stage_chart_cache_key(stage.project_id, stage.id),
+        stage_lod_cache_key(stage.project_id, stage.id),
+        stage_events_cache_key(stage.project_id, stage.id),
+    ]
+
+
+def test_stage_deleted_while_building_gets_no_objects_written(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    stage = _stage(harness, sid)
+    real_build = ingest._build_stage_artifacts
+
+    def build_then_user_deletes(stage_row: Stage, raw: bytes) -> object:
+        built = real_build(stage_row, raw)
+        with harness.session_factory() as other:
+            row = other.get(Stage, sid)
+            assert row is not None
+            ingest._delete_stage_and_artifacts(other, harness.store, row)
+            other.commit()
+        return built
+
+    monkeypatch.setattr(ingest, "_build_stage_artifacts", build_then_user_deletes)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["replayed_count"] == 0
+    assert [k for k in _replay_object_keys(stage) if harness.store.exists(k)] == []
+
+
+def test_stage_deleted_while_writing_has_its_objects_removed(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    stage = _stage(harness, sid)
+    real_put = harness.store.put_bytes
+    deleted: list[bool] = []
+
+    def put_and_delete_after_silver(key: str, *args: object, **kwargs: object) -> None:
+        real_put(key, *args, **kwargs)  # type: ignore[arg-type]
+        if not deleted:
+            deleted.append(True)
+            with harness.session_factory() as other:
+                row = other.get(Stage, sid)
+                assert row is not None
+                ingest._delete_stage_and_artifacts(other, harness.store, row)
+                other.commit()
+
+    monkeypatch.setattr(harness.store, "put_bytes", put_and_delete_after_silver)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["replayed_count"] == 0
+    assert [k for k in _replay_object_keys(stage) if harness.store.exists(k)] == []
+
+
+def test_replay_bronze_in_the_isolated_timeout_parser(
     harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
