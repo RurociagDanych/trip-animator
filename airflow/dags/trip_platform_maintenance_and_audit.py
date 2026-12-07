@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from airflow.sdk import Param, dag, task
+from trip_airflow.maintenance_audit import ORPHAN_SILVER_MIN_AGE_HOURS
 from trip_airflow.maintenance_audit import (
     reconcile_postgres_and_object_store as reconcile_postgres_and_object_store_fn,
 )
@@ -31,7 +32,8 @@ from trip_airflow.runtime import open_runtime
     params={
         "dry_run": Param(False, type="boolean"),
         "delete_orphans": Param(False, type="boolean"),
-        "orphan_min_age_hours": Param(24, type="integer", minimum=0),
+        "delete_silver_orphans": Param(True, type="boolean"),
+        "orphan_min_age_hours": Param(ORPHAN_SILVER_MIN_AGE_HOURS, type="integer", minimum=0),
         "fail_on_missing": Param(True, type="boolean"),
         "fail_on_corrupt": Param(True, type="boolean"),
     },
@@ -60,7 +62,10 @@ def trip_platform_maintenance_and_audit() -> None:
                     rt.store,
                     dry_run=bool(params.get("dry_run", False)),
                     delete_orphans=bool(params.get("delete_orphans", False)),
-                    orphan_min_age_hours=int(params.get("orphan_min_age_hours", 24)),
+                    delete_silver_orphans=bool(params.get("delete_silver_orphans", True)),
+                    orphan_min_age_hours=int(
+                        params.get("orphan_min_age_hours", ORPHAN_SILVER_MIN_AGE_HOURS)
+                    ),
                     fail_on_missing=bool(params.get("fail_on_missing", True)),
                 )
         return {

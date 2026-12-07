@@ -7,6 +7,7 @@ from trip_airflow.dbt_gold import (
     validate_gold_marts,
 )
 from trip_airflow.maintenance_audit import (
+    ORPHAN_SILVER_MIN_AGE_HOURS,
     ReconciliationError,
     SilverAuditError,
     reconcile_postgres_and_object_store,
@@ -27,6 +28,7 @@ from trip_airflow.strava_sync import (
 )
 
 __all__ = [
+    "ORPHAN_SILVER_MIN_AGE_HOURS",
     "AirflowRuntime",
     "ReconciliationError",
     "SilverAuditError",

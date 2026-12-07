@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 import shutil
 import tempfile
 import uuid
@@ -14,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 import duckdb
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+from trip_api.db import Stage
 from trip_object_store import GOLD_DUCKDB_KEY, ObjectStore, S3ObjectStore
 from trip_telemetry import (
     DbtBuildError,
@@ -23,9 +25,7 @@ from trip_telemetry import (
 )
 
 from trip_airflow.runtime import resolve_gold_output_dir
-from trip_airflow.storage_helpers import list_object_keys
 
-SILVER_PARQUET_KEY_RE = re.compile(r"^silver/(?P<project_id>[^/]+)/(?P<stage_id>[^/]+)\.parquet$")
 _PARITY_TOLERANCE = 1e-6
 _MANIFEST_FILE = ".silver_cache_manifest.json"
 logger = logging.getLogger(__name__)
@@ -40,42 +40,49 @@ class SilverParquetRef:
     stage_id: str
 
 
-def _list_silver_parquet_refs(store: ObjectStore) -> list[SilverParquetRef]:
+def _list_active_stage_silver_refs(db: Session) -> list[SilverParquetRef]:
+    rows = db.execute(
+        select(Stage.project_id, Stage.id, Stage.silver_object_key)
+        .where(Stage.silver_object_key != "")
+        .order_by(Stage.project_id.asc(), Stage.id.asc())
+    ).all()
     refs: list[SilverParquetRef] = []
-    for key in list_object_keys(store, prefix="silver/"):
-        if key.endswith("_events.parquet"):
+    for project_id, stage_id, key in rows:
+        clean_key = key.strip()
+        if not clean_key:
             continue
-        match = SILVER_PARQUET_KEY_RE.match(key)
-        if match is None:
-            continue
-        project_id = match.group("project_id")
-        stage_id = match.group("stage_id")
-        if project_id in {".", ".."} or stage_id in {".", ".."}:
-            continue
-        refs.append(SilverParquetRef(key=key, project_id=project_id, stage_id=stage_id))
+        refs.append(
+            SilverParquetRef(
+                key=clean_key,
+                project_id=str(project_id),
+                stage_id=str(stage_id),
+            )
+        )
     return refs
 
 
-def _list_silver_object_tokens(store: ObjectStore) -> dict[str, str]:
-    """Return `{key: version_token}` using S3 ETags when available, else mtime ISO."""
+def _list_silver_object_tokens(
+    store: ObjectStore,
+    active_keys: set[str],
+) -> dict[str, str]:
     tokens: dict[str, str] = {}
     for info in store.iter_objects("silver/"):
         key = info.key
-        if key.endswith("_events.parquet"):
-            continue
-        if SILVER_PARQUET_KEY_RE.match(key) is None:
+        if key not in active_keys:
             continue
         lm_str = info.last_modified.isoformat() if info.last_modified is not None else ""
         if info.etag is not None:
             tokens[key] = f"{info.etag}:{info.size}:{lm_str}"
+        elif lm_str:
+            tokens[key] = f"{info.size}:{lm_str}"
         else:
-            tokens[key] = lm_str or "unknown"
+            tokens[key] = "unknown"
     return dict(sorted(tokens.items()))
 
 
-def discover_silver_parquets(store: ObjectStore) -> dict[str, int]:
-    """Discover Silver GeoParquet objects and return sanitized summary counts for XCom."""
-    refs = _list_silver_parquet_refs(store)
+def discover_silver_parquets(db: Session) -> dict[str, int]:
+    """Discover active stage Silver GeoParquet keys from Postgres and return XCom counts."""
+    refs = _list_active_stage_silver_refs(db)
     return {
         "silver_count": len(refs),
         "stage_ids_count": len({ref.stage_id for ref in refs}),
@@ -88,7 +95,6 @@ def _sync_silver_cache_deltas(
     refs: list[SilverParquetRef],
     cache_dir: Path,
 ) -> tuple[int, int]:
-    """Incrementally sync only changed/added Silver Parquets into `cache_dir`."""
     cache_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = cache_dir / _MANIFEST_FILE
     prev_manifest: dict[str, str] = {}
@@ -100,35 +106,41 @@ def _sync_silver_cache_deltas(
         except Exception:
             prev_manifest = {}
 
-    tokens = _list_silver_object_tokens(store)
     active_keys = {ref.key for ref in refs}
+    tokens = _list_silver_object_tokens(store, active_keys)
     cache_root = cache_dir.resolve()
 
-    for old_key in set(prev_manifest) - active_keys:
-        match = SILVER_PARQUET_KEY_RE.match(old_key)
-        if match is not None:
-            stale_file = (
-                cache_dir / match.group("project_id") / f"{match.group('stage_id')}.parquet"
-            ).resolve()
-            if stale_file.is_relative_to(cache_root) and stale_file.is_file():
-                stale_file.unlink(missing_ok=True)
+    staged_targets: list[tuple[SilverParquetRef, str, Path]] = []
+    expected_dests: set[Path] = set()
+    for ref in refs:
+        rel_path = f"{ref.project_id}/{ref.stage_id}.parquet"
+        dest = (cache_dir / rel_path).resolve()
+        if not dest.is_relative_to(cache_root):
+            raise ValueError(f"Unsafe staged path for Silver key {ref.key!r}")
+        staged_targets.append((ref, rel_path, dest))
+        expected_dests.add(dest)
+
+    # Sweep any stale or pre-upgrade parquet files so dbt never globs superseded stage files.
+    for existing in cache_dir.rglob("*.parquet"):
+        if not existing.parent.resolve().is_relative_to(cache_root):
+            continue
+        if existing.is_symlink() or existing.resolve() not in expected_dests:
+            existing.unlink(missing_ok=True)
 
     downloaded = 0
     reused = 0
     new_manifest: dict[str, str] = {}
 
-    for ref in refs:
-        dest = (cache_dir / ref.project_id / f"{ref.stage_id}.parquet").resolve()
-        if not dest.is_relative_to(cache_root):
-            raise ValueError(f"Unsafe staged path for Silver key {ref.key!r}")
+    for ref, rel_path, dest in staged_targets:
         tok = tokens.get(ref.key, "")
-        if tok and tok != "unknown" and prev_manifest.get(ref.key) == tok and dest.is_file():
+        manifest_val = f"{ref.key}|{tok}" if tok and tok != "unknown" else ""
+        if manifest_val and prev_manifest.get(rel_path) == manifest_val and dest.is_file():
             reused += 1
         else:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(store.get_bytes(ref.key))
             downloaded += 1
-        new_manifest[ref.key] = tok
+        new_manifest[rel_path] = manifest_val
 
     manifest_path.write_text(json.dumps(new_manifest, sort_keys=True), encoding="utf-8")
     return downloaded, reused
@@ -156,6 +168,7 @@ def _seeded_db_problem(db_path: Path) -> str | None:
 
 
 def materialize_gold_marts(
+    db: Session,
     store: ObjectStore,
     *,
     gold_dir: Path | str | None = None,
@@ -164,7 +177,7 @@ def materialize_gold_marts(
     summit_names: SummitNamesLoader | None = None,
     gold_key: str = GOLD_DUCKDB_KEY,
 ) -> dict[str, Any]:
-    """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and swap in a valid DB.
+    """Delta-stage active stage Silver GeoParquets, run incremental dbt Gold build, and swap DB.
 
     The built DB is staged next to the target and validated there; only a candidate that passes
     replaces the previous DB, so a failed validation leaves the served Gold DB untouched.
@@ -174,9 +187,11 @@ def materialize_gold_marts(
     `MARKED_TRAILS_BASE_URL`, a published build or a file in it, Climbs get no Summit Names and
     the run still succeeds.
     """
-    refs = _list_silver_parquet_refs(store)
+    refs = _list_active_stage_silver_refs(db)
+    # Release the read transaction before S3 downloads and the dbt subprocess run.
+    db.rollback()
     if not refs:
-        raise ValueError("No Silver Parquet objects found under 'silver/'")
+        raise ValueError("No Silver Parquet objects referenced by active stages")
 
     resolved_gold_dir = resolve_gold_output_dir(gold_dir)
     resolved_gold_dir.mkdir(parents=True, exist_ok=True)
