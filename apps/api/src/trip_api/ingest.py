@@ -1166,35 +1166,15 @@ def _dead_letter_locked(
 
 
 def _record_failure_locked(
-    stage: Stage,
-    db: Session,
-    exc: BaseException,
-    *,
-    target_etl_version: int,
-    attempt_already_counted: bool = False,
+    stage: Stage, db: Session, exc: BaseException, *, target_etl_version: int
 ) -> bool:
-    """Count a failure on a stage whose row the caller holds locked; return True on dead-letter.
+    """Record a failure of the replay the caller holds the lease of; return True on dead-letter.
 
-    A leased replay counted its attempt up front (`attempt_already_counted`); a late report
-    from outside counts here. Does nothing when the stage no longer needs a replay (another
-    runner finished it) or is already dead-lettered for this target, so a late report can
-    neither stamp error fields onto a healthy stage nor count twice. The audit event fires only
-    on the transition. A stage that failed under an older target starts counting from zero,
-    which is how a new ETL release gives dead-lettered stages one more chance; a lower target
-    never lowers the recorded version.
+    The attempt was counted when the lease was taken, so this only stores the error and
+    dead-letters the stage once the attempts reach the limit. The audit event therefore fires
+    exactly once, on the transition. The caller has the row locked and has verified the lease.
     """
-    if _needs_no_replay(stage, target_etl_version):
-        return False
-    failed_version = stage.silver_replay_failed_etl_version
-    if failed_version is not None and failed_version < target_etl_version:
-        stage.silver_replay_attempts = 0
-        stage.silver_replay_dead_lettered_at = None
-    elif stage.silver_replay_dead_lettered_at is not None:
-        return False
-    if not attempt_already_counted:
-        stage.silver_replay_attempts += 1
     stage.silver_replay_last_error = summarize_replay_error(exc)
-    stage.silver_replay_failed_etl_version = max(failed_version or 0, target_etl_version)
     stage.silver_replay_leased_until = None
     if stage.silver_replay_attempts < SILVER_REPLAY_MAX_ATTEMPTS:
         return False
@@ -1339,28 +1319,6 @@ def _defer_stage(
     _defer_locked(stage, exc, target_etl_version=target_etl_version, now=datetime.now(UTC))
     db.commit()
     return True
-
-
-def record_silver_replay_failure(
-    db: Session,
-    stage_id: uuid.UUID,
-    exc: BaseException,
-    *,
-    target_etl_version: int,
-) -> bool:
-    """Count a failed replay in its own transaction; return True if the stage was dead-lettered.
-
-    Locks the row, applies `_record_failure_locked` and commits, so the whole read-modify-write
-    cannot interleave with another runner. Call it on a session without pending work.
-    """
-    stage = _lock_stage(db, stage_id)
-    dead_lettered = False
-    if stage is not None:
-        dead_lettered = _record_failure_locked(
-            stage, db, exc, target_etl_version=target_etl_version
-        )
-    db.commit()
-    return dead_lettered
 
 
 def _dead_lettered_clause(target_etl_version: int) -> ColumnElement[bool]:
@@ -1546,11 +1504,7 @@ def replay_one_stage(
                 raise
             logger.warning("Applying the replay of stage %s failed: %s", stage_id, exc)
             dead_lettered = _record_failure_locked(
-                locked,
-                db,
-                exc,
-                target_etl_version=target_etl_version,
-                attempt_already_counted=True,
+                locked, db, exc, target_etl_version=target_etl_version
             )
             db.commit()
             return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
@@ -1570,7 +1524,7 @@ def replay_one_stage(
             db.rollback()
             return StageReplayResult("skipped")
         dead_lettered = _record_failure_locked(
-            locked, db, exc, target_etl_version=target_etl_version, attempt_already_counted=True
+            locked, db, exc, target_etl_version=target_etl_version
         )
         db.commit()
         return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)

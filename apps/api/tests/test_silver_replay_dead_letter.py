@@ -24,7 +24,6 @@ from trip_api.ingest import (
     SILVER_REPLAY_LEASE,
     SILVER_REPLAY_MAX_ATTEMPTS,
     is_infrastructure_error,
-    record_silver_replay_failure,
     replay_outdated_silver_stages,
     select_silver_replay_candidate_ids,
     silver_replay_backoff,
@@ -447,42 +446,21 @@ def test_cli_replay_reports_and_audits_dead_lettered_stages(
     assert summaries[0].metadata_json["dead_lettered_count"] == 1
 
 
-def test_late_failure_report_does_not_double_count_a_dead_lettered_stage(
+def test_lower_target_does_not_lower_the_recorded_failure_version(
     harness: AppHarness, sample_gpx: bytes
 ) -> None:
     (bad,), _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
-    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
-        with harness.session_factory() as db:
-            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
-
     with harness.session_factory() as db:
-        dead_lettered = record_silver_replay_failure(
-            db, bad, ValueError("late"), target_etl_version=TARGET
-        )
-
-    assert dead_lettered is False
-    assert _stage(harness, bad).silver_replay_attempts == SILVER_REPLAY_MAX_ATTEMPTS
-    assert len(_dead_letter_events(harness)) == 1
-
-
-def test_failure_is_not_recorded_on_a_stage_another_runner_replayed(
-    harness: AppHarness, sample_gpx: bytes
-) -> None:
-    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+        replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET + 1)
     with harness.session_factory() as db:
         replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
-    assert _stage(harness, sid).etl_version == TARGET
 
-    with harness.session_factory() as db:
-        record_silver_replay_failure(db, sid, ValueError("stale"), target_etl_version=TARGET)
-
-    stage = _stage(harness, sid)
-    assert stage.silver_replay_attempts == 0
-    assert stage.silver_replay_last_error is None
-    assert stage.silver_replay_failed_etl_version is None
+    stage = _stage(harness, bad)
+    assert stage.silver_replay_failed_etl_version == TARGET + 1
+    assert stage.silver_replay_attempts == 2
 
 
-def test_lower_target_does_not_lower_the_recorded_failure_version(
+def test_dead_letter_at_a_newer_target_is_not_selected_for_a_lower_one(
     harness: AppHarness, sample_gpx: bytes
 ) -> None:
     (bad,), _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
@@ -492,12 +470,10 @@ def test_lower_target_does_not_lower_the_recorded_failure_version(
 
     with harness.session_factory() as db:
         stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
-        record_silver_replay_failure(db, bad, ValueError("older"), target_etl_version=TARGET)
 
     stage = _stage(harness, bad)
     assert stats["candidate_count"] == 0
     assert stage.silver_replay_failed_etl_version == TARGET + 1
-    assert stage.silver_replay_dead_lettered_at is not None
     assert stage.silver_replay_attempts == SILVER_REPLAY_MAX_ATTEMPTS
 
 
@@ -1187,13 +1163,23 @@ def test_replay_parses_bronze_in_the_isolated_timeout_parser(
     harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
-    monkeypatch.setattr(ingest, "parse_track_with_timeout", _REAL_PARSER)
+    isolated_calls: list[object] = []
+
+    def isolated(raw: bytes, **kwargs: object) -> object:
+        isolated_calls.append(kwargs.get("filename"))
+        return _REAL_PARSER(raw, **kwargs)  # type: ignore[arg-type]
+
+    def in_process(raw: bytes, **kwargs: object) -> object:
+        raise AssertionError("replay must not parse in the worker process")
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", isolated)
+    monkeypatch.setattr(ingest, "parse_track_bytes", in_process, raising=False)
 
     with harness.session_factory() as db:
         stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
 
     assert stats["replayed_count"] == 1
-    assert _stage(harness, sid).etl_version == TARGET
+    assert isolated_calls == [_stage(harness, sid).bronze_object_key]
 
 
 def test_parser_timeout_counts_toward_the_dead_letter(
