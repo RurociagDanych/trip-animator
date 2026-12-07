@@ -1293,6 +1293,24 @@ def test_dbt_gold_pipeline_invalidates_legacy_unversioned_silver_cache_manifest(
     assert run2["cached_count"] == 2
 
 
+def test_dbt_gold_pipeline_sweeps_leftover_staging_temp_files(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("sweep-tmp@example.com")
+    project = airflow_harness.create_project(user.id, "Sweep Trip")
+    stage = airflow_harness.ingest_sample_stage(project, name="Sweep Stage")
+    cache_project_dir = airflow_harness.gold_dir / ".silver_cache" / str(project.id)
+    cache_project_dir.mkdir(parents=True)
+    leftover = cache_project_dir / f".{stage.id}.parquet.tmp.deadbeef"
+    leftover.write_bytes(b"partial")
+
+    with airflow_harness.session_factory() as db:
+        materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+
+    assert not leftover.exists()
+    assert (cache_project_dir / f"{stage.id}.parquet").is_file()
+
+
 class _RetiringStore(FakeObjectStore):
     """Fake store that runs a hook the first time a given key is requested, then reports it gone."""
 

@@ -165,6 +165,10 @@ def _sync_silver_cache_deltas(
             continue
         if existing.is_symlink() or existing.resolve() not in expected_dests:
             existing.unlink(missing_ok=True)
+    # A crash between the temp write and os.replace leaves a temp file no later run would remove.
+    for leftover in cache_dir.rglob(".*.tmp.*"):
+        if leftover.is_file() or leftover.is_symlink():
+            leftover.unlink(missing_ok=True)
 
     downloaded = 0
     reused = 0
