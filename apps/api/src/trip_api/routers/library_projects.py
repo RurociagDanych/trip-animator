@@ -13,6 +13,7 @@ from io import BytesIO
 from typing import Any, Literal
 
 import polars as pl
+import pyarrow as pa  # type: ignore[import-untyped]
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
@@ -569,7 +570,7 @@ def _copy_artifacts(
     stages: list[Stage],
     artifacts: list[tuple[bytes, bytes]],
 ) -> list[str]:
-    created_keys: list[str] = []
+    prepared_uploads: list[tuple[Stage, bytes, bytes]] = []
     try:
         for stage, (bronze_bytes, silver_bytes) in zip(stages, artifacts, strict=True):
             rewritten_silver_bytes = rewrite_silver_parquet_ids(
@@ -577,6 +578,16 @@ def _copy_artifacts(
                 trip_id=str(stage.project_id),
                 stage_id=str(stage.id),
             )
+            prepared_uploads.append((stage, bronze_bytes, rewritten_silver_bytes))
+    except (ValueError, OSError, pa.ArrowException) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Activity source artifacts are unavailable",
+        ) from exc
+
+    created_keys: list[str] = []
+    try:
+        for stage, bronze_bytes, rewritten_silver_bytes in prepared_uploads:
             created_keys.extend((stage.bronze_object_key, stage.silver_object_key))
             bronze_content_type = {
                 "gpx": "application/gpx+xml",

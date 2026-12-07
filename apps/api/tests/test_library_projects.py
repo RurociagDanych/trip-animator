@@ -982,3 +982,59 @@ def test_library_import_rewrites_silver_stage_ids_and_preserves_geoparquet_metad
 
     assert harness.store.get_bytes(source_stage.silver_object_key) == source_geo_bytes
     assert harness.store.get_bytes(standalone_silver_key) == standalone_geo_bytes
+
+
+def test_library_multi_activity_import_maps_rewrite_failure_to_409_without_partial_writes(
+    harness: AppHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trip_api.routers import library_projects as library_projects_mod
+
+    user = harness.create_user("rewrite-fail-409@example.test")
+    activity_1_id, _ = _seed_activity(harness, user.id)
+    activity_2_id, _ = _seed_activity(harness, user.id)
+    client, csrf = harness.login_client(user.email)
+
+    before_objects = {path for path in harness.store.root_dir.rglob("*") if path.is_file()}
+    with harness.session_factory() as db:
+        before_projects = len(list(db.scalars(select(Project.id)).all()))
+        before_stages = len(list(db.scalars(select(Stage.id)).all()))
+
+    real_rewrite = library_projects_mod.rewrite_silver_parquet_ids
+    rewrite_calls = 0
+
+    def fail_second_rewrite(parquet_bytes: bytes, *, trip_id: str, stage_id: str) -> bytes:
+        nonlocal rewrite_calls
+        rewrite_calls += 1
+        if rewrite_calls == 2:
+            raise ValueError("Silver Parquet contains duplicate 'trip_id' columns")
+        return real_rewrite(parquet_bytes, trip_id=trip_id, stage_id=stage_id)
+
+    put_calls: list[str] = []
+    real_put_bytes = harness.store.put_bytes
+
+    def spy_put_bytes(
+        key: str, data: bytes, *, content_type: str = "application/octet-stream"
+    ) -> None:
+        put_calls.append(key)
+        real_put_bytes(key, data, content_type=content_type)
+
+    monkeypatch.setattr(library_projects_mod, "rewrite_silver_parquet_ids", fail_second_rewrite)
+    monkeypatch.setattr(harness.store, "put_bytes", spy_put_bytes)
+
+    response = client.post(
+        "/api/v1/library/projects",
+        json={
+            "title": "Failing rewrite batch",
+            "activity_ids": [str(activity_1_id), str(activity_2_id)],
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 409, response.text
+    assert rewrite_calls == 2
+    assert put_calls == []
+    assert {path for path in harness.store.root_dir.rglob("*") if path.is_file()} == before_objects
+    with harness.session_factory() as db:
+        assert len(list(db.scalars(select(Project.id)).all())) == before_projects
+        assert len(list(db.scalars(select(Stage.id)).all())) == before_stages
