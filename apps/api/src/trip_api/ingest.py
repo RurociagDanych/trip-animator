@@ -1224,12 +1224,21 @@ def _clear_for_operator(
     target_etl_version: int,
     operator: ReplayOperator | None,
 ) -> None:
-    """Drop the dead letter and backoff of a stage the operator asked to replay anyway."""
+    """Drop the dead letter and backoff of a stage the operator asked to replay anyway.
+
+    A stage whose attempts reached the limit without ever being reported is cleared and audited
+    like a dead letter: `_acquire_lease` would dead-letter it on the spot otherwise.
+    """
     was_dead_lettered = stage.silver_replay_dead_lettered_at is not None
-    if not was_dead_lettered and stage.silver_replay_next_attempt_at is None:
+    crash_looped = stage.silver_replay_attempts >= SILVER_REPLAY_MAX_ATTEMPTS
+    if (
+        not was_dead_lettered
+        and stage.silver_replay_attempts == 0
+        and stage.silver_replay_next_attempt_at is None
+    ):
         return
     clear_silver_replay_failure(stage)
-    if was_dead_lettered:
+    if was_dead_lettered or crash_looped:
         write_audit_event(
             db,
             user_id=None,

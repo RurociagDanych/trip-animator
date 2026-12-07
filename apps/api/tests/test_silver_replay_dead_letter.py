@@ -931,6 +931,32 @@ def test_clearing_without_an_actor_still_records_the_os_user(
     assert event.metadata_json["os_user"] == getpass.getuser()
 
 
+def test_include_dead_lettered_replays_a_crash_looped_stage_and_audits_the_clear(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    with harness.session_factory() as db:
+        row = db.get(Stage, sid)
+        assert row is not None
+        row.silver_replay_attempts = SILVER_REPLAY_MAX_ATTEMPTS
+        row.silver_replay_failed_etl_version = TARGET
+        db.commit()
+
+    report = run_replay_silver(
+        harness.settings,
+        target_etl_version=TARGET,
+        include_dead_lettered=True,
+        database_url=harness.settings.database_url,
+    )
+
+    assert report.replayed_stages == 1
+    stage = _stage(harness, sid)
+    assert stage.etl_version == TARGET
+    assert stage.silver_replay_attempts == 0
+    assert len(_cleared_events(harness)) == 1
+    assert _dead_letter_events(harness) == []
+
+
 def _expire_lease(h: AppHarness, stage_id: uuid.UUID) -> None:
     with h.session_factory() as db:
         row = db.get(Stage, stage_id)
