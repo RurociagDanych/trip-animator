@@ -32,6 +32,19 @@ from trip_airflow.storage_helpers import list_objects_with_mtime
 # sub-minute edit writes) with margin for clock skew and the daily schedule.
 ORPHAN_SILVER_MIN_AGE_HOURS = 24
 
+# Silver and Bronze live on storage without versioning, so a sweep pointed at a wrong, empty or
+# restored database must not be able to wipe it. Real orphans are a handful of failed writes per
+# day; a few hundred is already abnormal, and half of everything means the reference set is wrong.
+ORPHAN_SWEEP_MAX_OBJECTS = 1000
+ORPHAN_SWEEP_MAX_FRACTION = 0.5
+# Below this many eligible orphans the fraction says nothing: a small deployment legitimately has
+# most of its few objects orphaned, while a wrong reference set shows up in the absolute cap and
+# the empty-reference check, which stay unconditional.
+ORPHAN_SWEEP_FRACTION_MIN_CANDIDATES = 20
+# Prepare and copy writes land in storage before their database row commits, so a younger object
+# may still be in flight.
+ORPHAN_SILVER_FLOOR_HOURS = 1
+
 REQUIRED_SILVER_COLUMNS: frozenset[str] = frozenset(
     {
         "trip_id",
@@ -53,6 +66,10 @@ REQUIRED_SILVER_COLUMNS: frozenset[str] = frozenset(
 
 class ReconciliationError(RuntimeError):
     """Raised when required PostgreSQL-referenced blobs are missing in ObjectStore."""
+
+
+class OrphanSweepRefusedError(ReconciliationError):
+    """Raised when an orphan sweep is refused because deleting would look like mass deletion."""
 
 
 class SilverAuditError(RuntimeError):
@@ -109,11 +126,18 @@ def reconcile_postgres_and_object_store(
     delete_silver_orphans: bool = False,
     orphan_min_age_hours: int = ORPHAN_SILVER_MIN_AGE_HOURS,
     fail_on_missing: bool = True,
+    max_objects: int | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Reconcile project, library, and render records with stored objects."""
+    sweep_max_objects = ORPHAN_SWEEP_MAX_OBJECTS if max_objects is None else max_objects
     if orphan_min_age_hours < 0:
         raise ValueError("orphan_min_age_hours must be >= 0")
+    if delete_silver_orphans and orphan_min_age_hours < ORPHAN_SILVER_FLOOR_HOURS:
+        raise ValueError(
+            f"orphan_min_age_hours must be >= {ORPHAN_SILVER_FLOOR_HOURS} "
+            "when deleting Silver orphans"
+        )
 
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     orphan_cutoff = current_time - timedelta(hours=orphan_min_age_hours)
@@ -196,8 +220,17 @@ def reconcile_postgres_and_object_store(
         if not (active_job_prefixes and k.startswith(active_job_prefixes))
     )
 
+    missing_total = (
+        len(missing_bronze)
+        + len(missing_silver)
+        + len(missing_render)
+        + succeeded_missing_output_ref
+    )
+
     deleted_orphans_count = 0
     skipped_recent_orphans_count = 0
+    deletion_skipped_reason: str | None = None
+    refusal: str | None = None
 
     if not dry_run and (delete_orphans or delete_silver_orphans):
         if delete_orphans:
@@ -207,10 +240,14 @@ def reconcile_postgres_and_object_store(
                 + [(k, actual_silver[k]) for k in orphaned_lod]
                 + [(k, actual_outputs[k]) for k in orphaned_outputs]
             )
+            listed_total = len(actual_bronze) + len(actual_silver) + len(actual_outputs)
         else:
             orphan_candidates = [
                 (k, actual_silver[k]) for k in orphaned_silver if k.endswith(".parquet")
             ]
+            listed_total = sum(1 for k in actual_silver if k.endswith(".parquet"))
+
+        eligible_keys: list[str] = []
         for key, mtime in orphan_candidates:
             if orphan_min_age_hours == 0:
                 eligible = True
@@ -220,17 +257,37 @@ def reconcile_postgres_and_object_store(
                 eligible = False
 
             if eligible:
-                store.delete(key)
-                deleted_orphans_count += 1
+                eligible_keys.append(key)
             else:
                 skipped_recent_orphans_count += 1
 
-    missing_total = (
-        len(missing_bronze)
-        + len(missing_silver)
-        + len(missing_render)
-        + succeeded_missing_output_ref
-    )
+        if eligible_keys:
+            if missing_total > 0:
+                deletion_skipped_reason = (
+                    f"{missing_total} referenced object(s) are missing; "
+                    "the database and storage disagree"
+                )
+            elif not (expected_bronze or expected_silver):
+                refusal = "no Stage or library references found; the database may be wrong or empty"
+            elif len(eligible_keys) > sweep_max_objects:
+                refusal = (
+                    f"{len(eligible_keys)} orphans exceed the absolute cap of "
+                    f"{sweep_max_objects} objects"
+                )
+            elif (
+                len(eligible_keys) >= ORPHAN_SWEEP_FRACTION_MIN_CANDIDATES
+                and len(eligible_keys) > ORPHAN_SWEEP_MAX_FRACTION * listed_total
+            ):
+                refusal = (
+                    f"{len(eligible_keys)} of {listed_total} objects are orphans, above the "
+                    f"fraction cap of {ORPHAN_SWEEP_MAX_FRACTION:.0%}"
+                )
+            if refusal is not None:
+                deletion_skipped_reason = refusal
+            if deletion_skipped_reason is None:
+                for key in eligible_keys:
+                    store.delete(key)
+                    deleted_orphans_count += 1
 
     summary: dict[str, Any] = {
         "stages_checked": stages_checked,
@@ -251,8 +308,12 @@ def reconcile_postgres_and_object_store(
         "orphaned_outputs_count": len(orphaned_outputs),
         "deleted_orphans_count": deleted_orphans_count,
         "skipped_recent_orphans_count": skipped_recent_orphans_count,
+        "deletion_skipped_reason": deletion_skipped_reason,
         "dry_run": dry_run,
     }
+
+    if refusal is not None:
+        raise OrphanSweepRefusedError(f"Orphan sweep refused, nothing deleted: {refusal}")
 
     if fail_on_missing and missing_total > 0:
         raise ReconciliationError(

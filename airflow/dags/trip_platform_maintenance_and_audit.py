@@ -6,7 +6,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from airflow.sdk import Param, dag, task
-from trip_airflow.maintenance_audit import ORPHAN_SILVER_MIN_AGE_HOURS
+from trip_airflow.maintenance_audit import (
+    ORPHAN_SILVER_FLOOR_HOURS,
+    ORPHAN_SILVER_MIN_AGE_HOURS,
+    ORPHAN_SWEEP_MAX_OBJECTS,
+)
 from trip_airflow.maintenance_audit import (
     reconcile_postgres_and_object_store as reconcile_postgres_and_object_store_fn,
 )
@@ -33,7 +37,10 @@ from trip_airflow.runtime import open_runtime
         "dry_run": Param(False, type="boolean"),
         "delete_orphans": Param(False, type="boolean"),
         "delete_silver_orphans": Param(True, type="boolean"),
-        "orphan_min_age_hours": Param(ORPHAN_SILVER_MIN_AGE_HOURS, type="integer", minimum=0),
+        "orphan_min_age_hours": Param(
+            ORPHAN_SILVER_MIN_AGE_HOURS, type="integer", minimum=ORPHAN_SILVER_FLOOR_HOURS
+        ),
+        "orphan_sweep_max_objects": Param(ORPHAN_SWEEP_MAX_OBJECTS, type="integer", minimum=1),
         "fail_on_missing": Param(True, type="boolean"),
         "fail_on_corrupt": Param(True, type="boolean"),
     },
@@ -67,6 +74,9 @@ def trip_platform_maintenance_and_audit() -> None:
                         params.get("orphan_min_age_hours", ORPHAN_SILVER_MIN_AGE_HOURS)
                     ),
                     fail_on_missing=bool(params.get("fail_on_missing", True)),
+                    max_objects=int(
+                        params.get("orphan_sweep_max_objects", ORPHAN_SWEEP_MAX_OBJECTS)
+                    ),
                 )
         return {
             "stages_checked": full["stages_checked"],
@@ -80,10 +90,12 @@ def trip_platform_maintenance_and_audit() -> None:
             "orphaned_outputs_count": full["orphaned_outputs_count"],
             "deleted_orphans_count": full["deleted_orphans_count"],
             "skipped_recent_orphans_count": full["skipped_recent_orphans_count"],
+            "deletion_skipped_reason": full["deletion_skipped_reason"],
             "dry_run": full["dry_run"],
         }
 
-    @task
+    # The audit is independent of the sweep, so a refused sweep must not hide a corrupt Silver file.
+    @task(trigger_rule="all_done")
     def validate_silver_parquet_metadata(**context: Any) -> dict[str, Any]:
         params = context.get("params", {})
         with open_runtime() as rt:
