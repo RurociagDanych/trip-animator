@@ -1240,13 +1240,26 @@ def _acquire_lease(
 
 
 def _defer_stage(
-    db: Session, stage_id: uuid.UUID, exc: BaseException, *, target_etl_version: int
-) -> None:
-    """Lock the stage row in a fresh transaction and apply `_defer_locked`."""
+    db: Session,
+    stage_id: uuid.UUID,
+    exc: BaseException,
+    leased: _Lease,
+    *,
+    target_etl_version: int,
+) -> bool:
+    """Lock the stage row in a fresh transaction and apply `_defer_locked`; commits.
+
+    Returns False without touching the row when our lease is gone: an expired runner would
+    otherwise refund the attempt of the runner that took the stage over and clear its lease.
+    A dead-lettered stage is left alone for the same reason.
+    """
     stage = _lock_stage(db, stage_id)
-    if stage is not None:
-        _defer_locked(stage, exc, target_etl_version=target_etl_version, now=datetime.now(UTC))
+    if stage is None or not _holds_lease(stage, leased) or stage.silver_replay_dead_lettered_at:
+        db.rollback()
+        return False
+    _defer_locked(stage, exc, target_etl_version=target_etl_version, now=datetime.now(UTC))
     db.commit()
+    return True
 
 
 def record_silver_replay_failure(
@@ -1450,7 +1463,8 @@ def replay_one_stage(
             _discard_replay_objects(store, object_keys)
             return StageReplayResult("skipped")
         if _is_replay_outage(exc, phase=phase):
-            _defer_stage(db, stage_id, exc, target_etl_version=target_etl_version)
+            if not _defer_stage(db, stage_id, exc, leased, target_etl_version=target_etl_version):
+                return StageReplayResult("skipped")
             return StageReplayResult("deferred", project_id)
         locked = _lock_stage(db, stage_id)
         if locked is None or not _holds_lease(locked, leased):

@@ -842,6 +842,61 @@ def test_stage_deleted_while_writing_has_its_objects_removed(
     assert [k for k in _replay_object_keys(stage) if harness.store.exists(k)] == []
 
 
+def test_deferral_does_not_touch_a_stage_whose_lease_was_taken_over(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    other_until = datetime.now(UTC) + timedelta(minutes=30)
+
+    def get_after_takeover(key: str, *args: object, **kwargs: object) -> bytes:
+        with harness.session_factory() as other:
+            row = other.get(Stage, sid)
+            assert row is not None
+            row.silver_replay_leased_until = other_until
+            row.silver_replay_attempts = 2
+            other.commit()
+        raise ConnectionError("store blip")
+
+    monkeypatch.setattr(harness.store, "get_bytes", get_after_takeover)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["deferred_count"] == 0
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_attempts == 2
+    assert stage.silver_replay_leased_until is not None
+    assert ensure_utc(stage.silver_replay_leased_until) == other_until
+    assert stage.silver_replay_next_attempt_at is None
+    assert stage.silver_replay_deferrals == 0
+
+
+def test_deferral_does_not_overwrite_a_dead_lettered_stage(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+
+    def get_after_dead_letter(key: str, *args: object, **kwargs: object) -> bytes:
+        with harness.session_factory() as other:
+            row = other.get(Stage, sid)
+            assert row is not None
+            row.silver_replay_dead_lettered_at = datetime.now(UTC)
+            row.silver_replay_attempts = SILVER_REPLAY_MAX_ATTEMPTS
+            row.silver_replay_last_error = "ValueError: original cause"
+            row.silver_replay_failed_etl_version = TARGET
+            row.silver_replay_leased_until = None
+            other.commit()
+        raise ConnectionError("store blip")
+
+    monkeypatch.setattr(harness.store, "get_bytes", get_after_dead_letter)
+    with harness.session_factory() as db:
+        replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_last_error == "ValueError: original cause"
+    assert stage.silver_replay_attempts == SILVER_REPLAY_MAX_ATTEMPTS
+    assert stage.silver_replay_next_attempt_at is None
+
+
 @pytest.mark.parametrize(
     "failure",
     [OSError(errno.ENOSPC, "No space left on device"), MemoryError()],
