@@ -1311,6 +1311,68 @@ def test_dbt_gold_pipeline_sweeps_leftover_staging_temp_files(
     assert (cache_project_dir / f"{stage.id}.parquet").is_file()
 
 
+def test_dbt_gold_pipeline_rewrites_ids_for_a_moved_key_library_copy_and_its_source(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("moved-copy@example.com")
+    proj_src = airflow_harness.create_project(user.id, "Source Trip")
+    src_stage = airflow_harness.ingest_sample_stage(proj_src, name="Source Stage")
+    src_bytes = airflow_harness.store.get_bytes(src_stage.silver_object_key)
+
+    proj_copy = airflow_harness.create_project(user.id, "Copied Trip")
+    copy_stage_id = uuid.uuid4()
+    old_key = f"silver/{proj_copy.id}/{copy_stage_id}.parquet"
+    new_key = f"silver/{proj_copy.id}/{copy_stage_id}-moved.parquet"
+    # Legacy byte copy: still carries the source stage's ids.
+    airflow_harness.store.put_bytes(old_key, src_bytes)
+    with airflow_harness.session_factory() as db:
+        db.add(
+            Stage(
+                id=copy_stage_id,
+                project_id=proj_copy.id,
+                source_type=src_stage.source_type,
+                name="Copied Stage",
+                stage_order=1,
+                day_index=1,
+                bronze_object_key=f"bronze/{proj_copy.id}/{copy_stage_id}.gpx",
+                silver_object_key=old_key,
+                point_count=src_stage.point_count,
+                distance_m=src_stage.distance_m,
+            )
+        )
+        db.commit()
+
+    store = airflow_harness.store
+    original_get = store.get_bytes
+
+    def get_bytes(key: str) -> bytes:
+        if key == old_key:
+            # The copy's key is retired between listing the refs and downloading it.
+            store.put_bytes(new_key, src_bytes)
+            store.delete(old_key)
+            with airflow_harness.session_factory() as other:
+                other.get(Stage, copy_stage_id).silver_object_key = new_key  # type: ignore[union-attr]
+                other.commit()
+        return original_get(key)
+
+    store.get_bytes = get_bytes  # type: ignore[method-assign]
+    with airflow_harness.session_factory() as db:
+        mat = materialize_gold_marts(db, store, gold_dir=airflow_harness.gold_dir)
+
+    assert mat["silver_count"] == 2
+    assert mat["stage_ids_count"] == 2
+    validated = validate_gold_marts(gold_dir=airflow_harness.gold_dir, expected_stage_count=2)
+    assert validated["stage_count"] == 2
+    con = duckdb.connect(str(airflow_harness.gold_dir / "trip_analytics.duckdb"), read_only=True)
+    try:
+        rows = sorted(con.execute("SELECT trip_id, stage_id FROM mart_stage_summary").fetchall())
+    finally:
+        con.close()
+    assert rows == sorted(
+        [(str(proj_src.id), str(src_stage.id)), (str(proj_copy.id), str(copy_stage_id))]
+    )
+
+
 class _RetiringStore(FakeObjectStore):
     """Fake store that runs a hook the first time a given key is requested, then reports it gone."""
 
