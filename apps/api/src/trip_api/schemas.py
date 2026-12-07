@@ -612,8 +612,8 @@ class MetricSplitOut(BaseModel):
     distance_m: float
     elapsed_seconds: float
     moving_seconds: float
-    elevation_gain_m: float
-    elevation_loss_m: float
+    elevation_gain_m: float | None = None
+    elevation_loss_m: float | None = None
     avg_speed_mps: float
     avg_grade_pct: float | None = None
     avg_hr_bpm: float | None = None
