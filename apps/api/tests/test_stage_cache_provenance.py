@@ -405,6 +405,7 @@ def test_all_writers_stamp_provenance_accepted_with_zero_silver_reads(
         res = replay_one_stage(db, harness.store, part1_id, target_etl_version=target_ver)
         assert res.outcome == "replayed", res
     p1_replayed = _load_stage(harness, part1_id)
+    assert p1_replayed.silver_object_key != p1.silver_object_key
     reads = _spy_silver_reads(monkeypatch, harness, p1_replayed.silver_object_key)
     assert client.get(f"/api/v1/projects/{proj_id}/stages/{part1_id}/geometry").status_code == 200
     assert (
@@ -418,29 +419,6 @@ def test_all_writers_stamp_provenance_accepted_with_zero_silver_reads(
     services.invalidate_or_rebuild_stage_lod_cache(harness.store, p1_replayed)
     reads = _spy_silver_reads(monkeypatch, harness, p1_replayed.silver_object_key)
     assert client.get(f"/api/v1/projects/{proj_id}/stages/{part1_id}/geometry").status_code == 200
-    assert reads == []
-    monkeypatch.undo()
-
-    with harness.session_factory() as db:
-        p1_row = db.get(Stage, part1_id)
-        assert p1_row is not None
-        lod_gz, chart_gz = services.recompute_stage_trim_artifacts(
-            db,
-            harness.store,
-            p1_row,
-            trim_start_s=None,
-            trim_end_s=None,
-        )
-        services.persist_or_delete_stage_lod_cache(harness.store, p1_row, lod_gz)
-        services.persist_or_delete_stage_chart_cache(harness.store, p1_row, chart_gz)
-        db.commit()
-    reads = _spy_silver_reads(monkeypatch, harness, p1_replayed.silver_object_key)
-    assert client.get(f"/api/v1/projects/{proj_id}/stages/{part1_id}/geometry").status_code == 200
-    assert (
-        client.get(f"/api/v1/projects/{proj_id}/telemetry/chart?stage_id={part1_id}").status_code
-        == 200
-    )
-    assert client.get(f"/api/v1/projects/{proj_id}/analytics/highlights").status_code == 200
     assert reads == []
     monkeypatch.undo()
 

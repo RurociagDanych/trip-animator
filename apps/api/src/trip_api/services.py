@@ -33,7 +33,6 @@ from trip_telemetry import (
     StageTrackInput,
     SummitNames,
     align_photos_to_stages,
-    apply_non_destructive_trim,
     build_chart_cache_from_parquet,
     build_chart_cache_payload,
     build_is_older,
@@ -995,69 +994,6 @@ def ingest_parsed_track(
         auto_align_photos=auto_align_photos,
         max_stages_per_project=max_stages_per_project,
     )
-
-
-def recompute_stage_trim_artifacts(
-    db: Session,
-    store: ObjectStore,
-    stage: Stage,
-    *,
-    trim_start_s: float | None,
-    trim_end_s: float | None,
-) -> tuple[bytes, bytes]:
-    with materialize_silver_parquet(store, stage) as parquet_path:
-        df = pl.read_parquet(parquet_path)
-        trimmed_df, summary = apply_non_destructive_trim(
-            df,
-            trim_start_s=trim_start_s,
-            trim_end_s=trim_end_s,
-        )
-        with tempfile.TemporaryDirectory(prefix="trip_trim_") as tmpdir:
-            tmp_parquet = write_silver_parquet(trimmed_df, Path(tmpdir) / f"{stage.id}.parquet")
-            store.put_bytes(
-                stage.silver_object_key,
-                tmp_parquet.read_bytes(),
-                content_type="application/vnd.apache.parquet",
-            )
-            lod_gz = build_lod_cache_from_parquet(
-                tmp_parquet,
-                trim_start_s=trim_start_s,
-                trim_end_s=trim_end_s,
-                silver_object_key=stage.silver_object_key,
-                etl_version=stage.etl_version,
-            )
-            chart_gz = build_stage_chart_cache_bytes(
-                tmp_parquet,
-                trim_start_s=trim_start_s,
-                trim_end_s=trim_end_s,
-                silver_object_key=stage.silver_object_key,
-                etl_version=stage.etl_version,
-            )
-            try:
-                _persist_stage_events_sidecar(
-                    store,
-                    stage.project_id,
-                    stage.id,
-                    tmp_parquet,
-                    trim_start_s=trim_start_s,
-                    trim_end_s=trim_end_s,
-                    silver_object_key=stage.silver_object_key,
-                    etl_version=stage.etl_version,
-                )
-            except Exception as exc:
-                logger.warning("Failed to rebuild events sidecar for %s: %s", stage.id, exc)
-
-    stage.point_count = summary.point_count
-    stage.distance_m = summary.distance_m
-    stage.elevation_gain_m = summary.elevation_gain_m
-    stage.elevation_loss_m = summary.elevation_loss_m
-    stage.moving_seconds = summary.moving_seconds
-    stage.elapsed_seconds = summary.elapsed_seconds
-    stage.min_lat = summary.min_lat
-    stage.max_lat = summary.max_lat
-    stage.min_lon = summary.min_lon
-    stage.max_lon = summary.max_lon
-    return lod_gz, chart_gz
 
 
 def get_silver_total_elapsed_s(store: ObjectStore, stage: Stage) -> float:
