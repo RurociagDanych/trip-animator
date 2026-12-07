@@ -1254,8 +1254,7 @@ async def _deauthorize_strava_best_effort(
 class _AccountCleanupPlan:
     strava_access_token: str | None
     keys_to_delete: list[str]
-    remote_executions_to_cancel: list[str]
-    remote_jobs_to_cleanup: list[uuid.UUID]
+    job_cleanup: RenderJobCleanup
 
 
 def _authenticate_delete_account(
@@ -1392,8 +1391,7 @@ def _delete_account_records(
         return _AccountCleanupPlan(
             strava_access_token=strava_access_token,
             keys_to_delete=keys_to_delete,
-            remote_executions_to_cancel=job_cleanup.remote_executions_to_cancel,
-            remote_jobs_to_cleanup=job_cleanup.remote_jobs_to_cleanup,
+            job_cleanup=job_cleanup,
         )
 
 
@@ -1442,10 +1440,7 @@ async def delete_account(
         await asyncio.to_thread(
             cancel_remote_renders,
             render_backend,
-            RenderJobCleanup(
-                remote_executions_to_cancel=cleanup.remote_executions_to_cancel,
-                remote_jobs_to_cleanup=cleanup.remote_jobs_to_cleanup,
-            ),
+            cleanup.job_cleanup,
             context="account deletion",
         )
 

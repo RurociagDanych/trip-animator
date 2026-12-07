@@ -162,6 +162,7 @@ def test_delete_project_skips_cancel_for_finished_remote_job_but_cleans_staging(
 def test_delete_project_returns_204_when_cancel_and_store_delete_fail(
     api_harness: AppHarness,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     harness = api_harness
     user = harness.create_user("del-fail@example.com", _PASSWORD)
@@ -180,8 +181,13 @@ def test_delete_project_returns_204_when_cancel_and_store_delete_fail(
 
     monkeypatch.setattr(harness.store, "delete", flaky_delete)
 
-    _delete_project(harness, "del-fail@example.com", project_id)
+    with caplog.at_level("WARNING", logger="trip_api.render_cleanup"):
+        _delete_project(harness, "del-fail@example.com", project_id)
 
+    cancel_failures = [r for r in caplog.records if "Failed to cancel" in r.getMessage()]
+    assert len(cancel_failures) == 1
+    assert _EXEC_ARN in cancel_failures[0].getMessage()
+    assert cancel_failures[0].exc_info is not None
     assert backend.cleaned == [job_id]
     for key in keys[1:]:
         with pytest.raises(FileNotFoundError):
