@@ -4,6 +4,7 @@ import uuid
 from typing import TYPE_CHECKING
 
 import trip_api.services as services
+from trip_api.db import Stage
 from trip_api.services import stage_events_cache_key
 from trip_telemetry import (
     SummitFeature,
@@ -46,8 +47,18 @@ def test_split_while_names_are_pending_drops_the_old_events_sidecar(
     ).json()
     key = stage_events_cache_key(uuid.UUID(pid), uuid.UUID(stage["id"]))
     stale = harness.store.get_bytes(key)
+    with harness.session_factory() as db:
+        stage_row = db.get(Stage, uuid.UUID(stage["id"]))
+        assert stage_row is not None
+        silver_key = stage_row.silver_object_key
+        etl_ver = stage_row.etl_version
     assert parse_stage_events_parquet_bytes(
-        stale, trim_start_s=None, trim_end_s=None, summit_names=build_a
+        stale,
+        trim_start_s=None,
+        trim_end_s=None,
+        summit_names=build_a,
+        silver_object_key=silver_key,
+        etl_version=etl_ver,
     )
 
     monkeypatch.setattr(

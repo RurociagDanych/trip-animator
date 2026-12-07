@@ -1572,10 +1572,12 @@ def test_postgres_silver_replay_lease_and_savepoint_failure_recording(
         inner: list[dict[str, int]] = []
         real_build = ingest._build_stage_artifacts
 
-        def build_while_second_runner_looks(stage: Stage, raw: bytes) -> object:
+        def build_while_second_runner_looks(
+            stage: Stage, raw: bytes, *, target_etl_version: int
+        ) -> object:
             with sf() as other:
                 inner.append(replay_outdated_silver_stages(other, store, target_etl_version=50))
-            return real_build(stage, raw)
+            return real_build(stage, raw, target_etl_version=target_etl_version)
 
         monkeypatch.setattr(ingest, "_build_stage_artifacts", build_while_second_runner_looks)
         with sf() as db:
