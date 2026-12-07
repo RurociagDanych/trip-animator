@@ -176,7 +176,6 @@ def test_lod_cache_provenance_roundtrip_and_rejections() -> None:
         )
         is not None
     )
-    # Mismatch on silver_object_key only
     assert (
         parse_lod_cache_payload(
             payload,
@@ -187,7 +186,6 @@ def test_lod_cache_provenance_roundtrip_and_rejections() -> None:
         )
         is None
     )
-    # Mismatch on etl_version only
     assert (
         parse_lod_cache_payload(
             payload,
@@ -198,7 +196,6 @@ def test_lod_cache_provenance_roundtrip_and_rejections() -> None:
         )
         is None
     )
-    # Preserved trim-window mismatch
     assert (
         parse_lod_cache_payload(
             payload,
@@ -209,7 +206,6 @@ def test_lod_cache_provenance_roundtrip_and_rejections() -> None:
         )
         is None
     )
-    # Legacy payload without provenance misses cleanly without crashing
     legacy = gzip.compress(
         json.dumps(
             {
@@ -350,7 +346,6 @@ def test_events_parquet_provenance_roundtrip_and_rejections() -> None:
         is None
     )
 
-    # Legacy parquet without provenance metadata misses cleanly
     table = pq.read_table(io.BytesIO(raw))
     legacy_table = table.replace_schema_metadata(
         {
@@ -372,7 +367,6 @@ def test_events_parquet_provenance_roundtrip_and_rejections() -> None:
         is None
     )
 
-    # Corrupt JSON in metadata misses cleanly
     corrupt_table = table.replace_schema_metadata(
         {
             b"events_version": str(EVENTS_SIDECAR_VERSION).encode("utf-8"),
@@ -395,7 +389,6 @@ def test_events_parquet_provenance_roundtrip_and_rejections() -> None:
         is None
     )
 
-    # Bool etl_version in metadata is rejected
     bool_table = table.replace_schema_metadata(
         {
             b"events_version": str(EVENTS_SIDECAR_VERSION).encode("utf-8"),
