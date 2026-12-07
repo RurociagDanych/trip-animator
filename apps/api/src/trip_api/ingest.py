@@ -1022,9 +1022,14 @@ def _apply_stage_artifacts(
 # Only deterministic failures count (infrastructure faults are deferred, not counted), so the
 # limit just has to absorb a flaky parse: a corrupt Bronze file fails the same way every time.
 SILVER_REPLAY_MAX_ATTEMPTS = 3
-# A stage stays leased for as long as one DAG run may legitimately last: the replay task has
-# the same execution_timeout, so a hung worker is gone before its lease lets another runner in.
-SILVER_REPLAY_LEASE = timedelta(minutes=30)
+# Wall-clock limit of the Airflow replay task (`execution_timeout` in the DAG). One run handles
+# up to a batch of stages, so it needs well over the per-parse timeout.
+SILVER_REPLAY_EXECUTION_TIMEOUT = timedelta(minutes=30)
+# A stage stays leased as long as a DAG run may last plus a margin, so a run killed by the
+# timeout has stopped (the margin covers the kill and the final write) before its lease lets
+# another runner in. The CLI has no such bound: a runner that outlives its lease is fenced by
+# the lease check under the row lock (`replay_one_stage`), not by this timing.
+SILVER_REPLAY_LEASE = SILVER_REPLAY_EXECUTION_TIMEOUT + timedelta(minutes=5)
 # Five minutes gives a restarting store time to come back; doubling up to six hours keeps a long
 # outage from being probed every run while still retrying several times a day. The run already
 # stops at the first infrastructure failure, so a probe costs one request.
@@ -1413,6 +1418,11 @@ def replay_one_stage(
     backoff instead: `is_infrastructure_error` while reading or writing, and an `OSError` or
     `MemoryError` while building (`_is_replay_outage`), because those are limits of this
     worker, not of the stage. Commits or rolls back the caller's session.
+
+    The lease outlasts the DAG task's execution timeout (`SILVER_REPLAY_LEASE`), but the CLI
+    is not time-bounded; a CLI run slower than the lease loses the stage to another runner and
+    is fenced off at the write phase. The parser child of a timed-out parse may keep running
+    after its stage was given up (`parse_track_with_timeout`), which is an open risk.
 
     Leases and row locks only coordinate replay runners with each other. Row locks do not exist
     on SQLite, and the stage update and split endpoints do not take the row lock, so an edit

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from trip_api.ingest import (
-    SILVER_REPLAY_LEASE,
+    SILVER_REPLAY_EXECUTION_TIMEOUT,
     StravaUpstreamError,
     _claim_ingest_jobs,
     _delete_stage_and_artifacts,
@@ -16,7 +16,7 @@ from trip_api.ingest import (
 )
 
 __all__ = [
-    "SILVER_REPLAY_LEASE",
+    "SILVER_REPLAY_EXECUTION_TIMEOUT",
     "StravaUpstreamError",
     "_claim_ingest_jobs",
     "_delete_stage_and_artifacts",

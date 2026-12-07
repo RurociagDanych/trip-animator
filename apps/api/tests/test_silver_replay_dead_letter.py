@@ -19,6 +19,8 @@ from trip_api.cli import run_replay_silver
 from trip_api.db import AuditEvent, Project, Stage, create_db_engine
 from trip_api.deps import ensure_utc
 from trip_api.ingest import (
+    SILVER_REPLAY_EXECUTION_TIMEOUT,
+    SILVER_REPLAY_LEASE,
     SILVER_REPLAY_MAX_ATTEMPTS,
     is_infrastructure_error,
     record_silver_replay_failure,
@@ -578,6 +580,10 @@ def test_outage_stops_the_run_after_the_first_infrastructure_failure(
     assert stats["failed_count"] == 0
     untouched = [_stage(harness, sid) for sid in good_ids[1:]]
     assert all(s.silver_replay_next_attempt_at is None for s in untouched)
+
+
+def test_lease_outlasts_the_dag_execution_timeout_by_a_margin() -> None:
+    assert SILVER_REPLAY_LEASE == SILVER_REPLAY_EXECUTION_TIMEOUT + timedelta(minutes=5)
 
 
 def test_backoff_doubles_from_five_minutes_up_to_six_hours() -> None:

@@ -164,13 +164,13 @@ def test_pool_is_created_idempotently_in_airflow_init() -> None:
     assert "airflow pools set marked_trails_build 1" in compose
 
 
-def test_silver_replay_task_is_bounded_by_the_replay_lease(
+def test_silver_replay_task_is_bounded_by_the_replay_execution_timeout(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    from trip_api.ingest import SILVER_REPLAY_LEASE
+    from trip_api.ingest import SILVER_REPLAY_EXECUTION_TIMEOUT
 
     dagbag = _load_dagbag(tmp_path, monkeypatch)
 
     task = dagbag.dags["trip_silver_backfill"].get_task("replay_silver_stages")
 
-    assert task.execution_timeout == SILVER_REPLAY_LEASE
+    assert task.execution_timeout == SILVER_REPLAY_EXECUTION_TIMEOUT
