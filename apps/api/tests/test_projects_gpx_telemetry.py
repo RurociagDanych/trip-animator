@@ -1774,6 +1774,61 @@ def test_stage_delete_sweeps_orphan_silver_files_of_that_stage_only(
     assert harness.store.exists(sibling)
 
 
+def test_stage_delete_after_replay_leaves_no_silver_objects(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trip_api.ingest import replay_one_stage
+
+    client, headers, project_id, target_id = _upload_timed_stage(
+        harness, sample_gpx, "sweep-replayed-stage@example.com"
+    )
+    sibling_resp = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("sibling.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "2", "name": "Sibling"},
+        headers=headers,
+    )
+    assert sibling_resp.status_code == 201
+    sibling_id = sibling_resp.json()["id"]
+    sibling_silver_key = _silver_key_of(harness, sibling_id)
+    target_uuid = uuid.UUID(target_id)
+    initial_key = _silver_key_of(harness, target_id)
+
+    with harness.session_factory() as db:
+        row = db.get(Stage, target_uuid)
+        assert row is not None
+        first_ver = row.etl_version + 1
+        res1 = replay_one_stage(db, harness.store, target_uuid, target_etl_version=first_ver)
+        assert res1.outcome == "replayed"
+    first_replayed_key = _silver_key_of(harness, target_id)
+    assert first_replayed_key != initial_key
+    assert not harness.store.exists(initial_key)
+
+    real_delete = harness.store.delete
+
+    def fail_superseded_delete(key: str) -> None:
+        if key == first_replayed_key:
+            raise OSError("transient delete failure")
+        real_delete(key)
+
+    monkeypatch.setattr(harness.store, "delete", fail_superseded_delete)
+    with harness.session_factory() as db:
+        res2 = replay_one_stage(db, harness.store, target_uuid, target_etl_version=first_ver + 1)
+        assert res2.outcome == "replayed"
+    monkeypatch.undo()
+
+    second_replayed_key = _silver_key_of(harness, target_id)
+    assert second_replayed_key != first_replayed_key
+    assert harness.store.exists(first_replayed_key)
+    assert harness.store.exists(second_replayed_key)
+
+    response = client.delete(f"/api/v1/projects/{project_id}/stages/{target_id}", headers=headers)
+
+    assert response.status_code == 204
+    assert list(harness.store.iter_objects(f"silver/{project_id}/{target_id}")) == []
+    assert harness.store.exists(sibling_silver_key)
+
+
 def test_project_delete_sweeps_every_silver_file_of_the_project(
     harness: AppHarness, sample_gpx: bytes
 ) -> None:
