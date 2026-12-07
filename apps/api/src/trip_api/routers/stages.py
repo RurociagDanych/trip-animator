@@ -525,7 +525,7 @@ def update_stage(
         if stage is None:
             raise HTTPException(status_code=404, detail="Stage not found")
 
-        if trim_build is not None and (
+        if trim_fields_touched and (
             stage.silver_object_key != source_silver_key
             or stage.etl_version != source_etl_version
             or stage.trim_start_s != source_trim_start_s
@@ -549,16 +549,14 @@ def update_stage(
             stage.max_lat = summary.max_lat
             stage.min_lon = summary.min_lon
             stage.max_lon = summary.max_lon
+            stage.trim_start_s = next_start
+            stage.trim_end_s = next_end
         if body.name is not None:
             stage.name = body.name.strip()
         if body.day_index is not None:
             stage.day_index = body.day_index
         if body.activity_type is not None:
             stage.activity_type = body.activity_type
-        if "trim_start_s" in body.model_fields_set:
-            stage.trim_start_s = body.trim_start_s
-        if "trim_end_s" in body.model_fields_set:
-            stage.trim_end_s = body.trim_end_s
 
         write_audit_event(
             db,

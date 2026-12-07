@@ -1945,6 +1945,56 @@ def test_postgres_trim_build_does_not_hold_locks_that_block_a_split(
     assert silver_objects == live_keys
 
 
+def test_postgres_identical_trim_resend_does_not_clobber_a_concurrent_trim(
+    pg_app_factory: Any, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.routers.stages as stages_router
+
+    app, _settings, _engine, sf, _store = pg_app_factory()
+    _create_pg_user(sf, "resend@example.com")
+    client, csrf = _login_pg_client(app, "resend@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    assert client.patch(base, json={"trim_start_s": 90.0}, headers=headers).status_code == 200
+
+    real_lock = stages_router._lock_project_row
+    fired: list[bool] = []
+    inner: dict[str, int] = {}
+
+    def lock_after_a_concurrent_trim(db: Any, locked_project_id: uuid.UUID) -> Any:
+        if not fired:
+            fired.append(True)
+
+            def other_tab() -> None:
+                inner["status"] = client.patch(
+                    base, json={"trim_start_s": 30.0}, headers=headers
+                ).status_code
+
+            other = Thread(target=other_tab)
+            other.start()
+            other.join(60)
+        return real_lock(db, locked_project_id)
+
+    monkeypatch.setattr(stages_router, "_lock_project_row", lock_after_a_concurrent_trim)
+    resend = client.patch(base, json={"trim_start_s": 90.0, "name": "renamed"}, headers=headers)
+
+    # The resend started from the 90 s trim, which the other tab replaced, so it must not win.
+    assert inner == {"status": 200}
+    assert resend.status_code == 409
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        assert row.trim_start_s == 30.0
+        assert row.name == "S"
+
+
 def test_postgres_rename_patch_and_replay_dead_letter_do_not_deadlock(
     pg_app_factory: Any, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
