@@ -164,7 +164,10 @@ def materialize_gold_marts(
     summit_names: SummitNamesLoader | None = None,
     gold_key: str = GOLD_DUCKDB_KEY,
 ) -> dict[str, Any]:
-    """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and atomically swap DB.
+    """Delta-stage Silver GeoParquets, run incremental dbt Gold build, and swap in a valid DB.
+
+    The built DB is staged next to the target and validated there; only a candidate that passes
+    replaces the previous DB, so a failed validation leaves the served Gold DB untouched.
 
     The Climb models read the Summit Names file of the current Marked Trails build; the task
     waits for the loader to download it once into its local cache. Without
@@ -265,16 +268,18 @@ def materialize_gold_marts(
         if not built_db.is_file():
             raise FileNotFoundError("dbt build completed without producing trip_analytics.duckdb")
 
-        # Ensure WAL is checkpointed cleanly before atomic swap
+        # Ensure WAL is checkpointed cleanly before the candidate is copied
         chk_con = duckdb.connect(str(built_db))
         try:
             chk_con.execute("CHECKPOINT;")
         finally:
             chk_con.close()
 
+        # Same directory as the target so os.replace stays an atomic same-filesystem rename.
         staged_swap = resolved_gold_dir / f".trip_analytics.duckdb.tmp.{uuid.uuid4().hex}"
         try:
             shutil.copyfile(built_db, staged_swap)
+            _validate_gold_db(staged_swap, expected_stage_count=len(refs))
             os.replace(staged_swap, target_db)
         except Exception:
             if staged_swap.exists():
@@ -315,8 +320,12 @@ def validate_gold_marts(
     expected_stage_count: int | None = None,
 ) -> dict[str, Any]:
     """Validate Gold DuckDB marts for existence, completeness, non-negativity, and parity."""
-    resolved_gold_dir = resolve_gold_output_dir(gold_dir)
-    duckdb_path = resolved_gold_dir / "trip_analytics.duckdb"
+    duckdb_path = resolve_gold_output_dir(gold_dir) / "trip_analytics.duckdb"
+    return _validate_gold_db(duckdb_path, expected_stage_count=expected_stage_count)
+
+
+def _validate_gold_db(duckdb_path: Path, *, expected_stage_count: int | None) -> dict[str, Any]:
+    """Validate the Gold DuckDB file at `duckdb_path`; shared by candidates and the live DB."""
     if not duckdb_path.is_file():
         raise FileNotFoundError(f"Gold DuckDB database not found at {duckdb_path}")
 
