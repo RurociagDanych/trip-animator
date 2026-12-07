@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
 import shutil
 import subprocess
 import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,6 +27,8 @@ from trip_telemetry.pipeline import (
 )
 from trip_telemetry.ref_data import resolve_ref_data_dir
 from trip_telemetry.schemas import LodLevel
+
+logger = logging.getLogger(__name__)
 
 
 def _validate_trim_args(trim_start_s: float | None, trim_end_s: float | None) -> None:
@@ -757,6 +761,97 @@ def _resolve_dbt_executable() -> str:
     raise FileNotFoundError("dbt executable not found in active environment or PATH")
 
 
+_DBT_FAILED_STATUSES = frozenset({"error", "fail"})
+# DuckDB reports an incremental table whose columns no longer match the model as a Binder or
+# Catalog error. dbt exposes no structured code for it, so the model error message is all we have.
+_DBT_SCHEMA_DRIFT_RE = re.compile(r"\b(?:Binder|Catalog) Error\b")
+
+
+@dataclass(frozen=True)
+class DbtNodeFailure:
+    """One dbt node (model or test) that ended in `error` or `fail` in `run_results.json`."""
+
+    unique_id: str
+    status: str
+    message: str
+
+    @property
+    def drift_line(self) -> str | None:
+        """First Binder or Catalog error line of the message, or None when it has none."""
+        for line in self.message.splitlines():
+            if _DBT_SCHEMA_DRIFT_RE.search(line):
+                return line.strip()
+        return None
+
+    @property
+    def is_test(self) -> bool:
+        """Whether the node is a data test rather than a model."""
+        return self.unique_id.startswith("test.")
+
+
+class DbtBuildError(RuntimeError):
+    """A failed `dbt build`, with the failing nodes read from `run_results.json`."""
+
+    def __init__(
+        self, message: str, *, returncode: int, failures: tuple[DbtNodeFailure, ...]
+    ) -> None:
+        """Keep the exit code and the failing nodes next to the message."""
+        super().__init__(message)
+        self.returncode = returncode
+        self.failures = failures
+
+    @property
+    def fixable_by_full_refresh(self) -> bool:
+        """Whether rebuilding from an empty database can fix this failure.
+
+        A data assertion that fails (status `fail`) or an error that is not schema drift is a
+        problem of the data or the SQL, which a clean rebuild reproduces. A Binder or Catalog
+        error is drift between the stored tables and the models, whether it surfaces in a model
+        or in a test of a column the model added; a rebuild from scratch fixes that. Without any
+        failed node dbt did not get to run the project (compile error, crash), which a rebuild
+        does not change.
+
+        The match on the message is a trade-off, as dbt gives no structured code. It is too
+        broad for a SQL bug that DuckDB reports as a Binder error (one pointless rebuild, which
+        fails the same way), and too narrow for drift that DuckDB reports otherwise, such as a
+        Conversion Error after a column type change, which then fails the task.
+        """
+        return bool(self.failures) and all(
+            f.status == "error" and _DBT_SCHEMA_DRIFT_RE.search(f.message) is not None
+            for f in self.failures
+        )
+
+
+def _read_dbt_failures(run_results_path: Path) -> tuple[DbtNodeFailure, ...]:
+    try:
+        results = json.loads(run_results_path.read_text(encoding="utf-8"))["results"]
+        return tuple(
+            DbtNodeFailure(
+                unique_id=str(r["unique_id"]),
+                status=str(r["status"]),
+                message=str(r.get("message") or ""),
+            )
+            for r in results
+            if r.get("status") in _DBT_FAILED_STATUSES
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return ()
+
+
+def _dbt_error_block(stdout: str) -> str:
+    """Return the text dbt prints after `Encountered an error:`, up to the first blank line."""
+    lines = stdout.splitlines()
+    for i, line in enumerate(lines):
+        if line.rstrip().endswith("Encountered an error:"):
+            block: list[str] = []
+            for follow in lines[i + 1 :]:
+                if not follow.strip():
+                    break
+                block.append(follow.strip())
+            return ": " + " ".join(block) if block else ""
+    return ""
+
+
 _DBT_BUILD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 
 
@@ -835,6 +930,9 @@ def run_dbt_gold_build(
     ]
     if full_refresh:
         cmd.append("--full-refresh")
+    run_results_path = target_dir / "run_results.json"
+    # A leftover file from an earlier invocation would blame nodes that did not fail this time.
+    run_results_path.unlink(missing_ok=True)
     proc = subprocess.run(  # noqa: S603
         cmd,
         env=env,
@@ -844,8 +942,19 @@ def run_dbt_gold_build(
         timeout=timeout_seconds,
     )
     if proc.returncode != 0:
-        raise RuntimeError(
-            f"dbt build failed (exit {proc.returncode}):\n{proc.stdout}\n{proc.stderr}".strip()
+        failures = _read_dbt_failures(run_results_path)
+        summary = "; ".join(f"{f.unique_id} [{f.status}]: {f.message}" for f in failures)
+        header = f"dbt build failed (exit {proc.returncode})"
+        if summary:
+            header += f", failing nodes: {summary}"
+        else:
+            # dbt died before any node ran, so only its own error block says why.
+            header += _dbt_error_block(proc.stdout)
+        logger.warning("%s", header)
+        raise DbtBuildError(
+            f"{header}:\n{proc.stdout}\n{proc.stderr}".strip(),
+            returncode=proc.returncode,
+            failures=failures,
         )
 
     return {

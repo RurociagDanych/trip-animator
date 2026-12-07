@@ -41,6 +41,8 @@ from trip_telemetry.dem import (
     terrarium_rgb_to_meters,
 )
 from trip_telemetry.duckdb_queries import (
+    DbtBuildError,
+    DbtNodeFailure,
     build_chart_cache_from_parquet,
     build_lod_cache_from_parquet,
     query_map_geometry,
@@ -230,6 +232,8 @@ from trip_telemetry.tiles import (
 __all__ = [
     "STAGE_TIMELINE_MAX_POINTS",
     "ActivityType",
+    "DbtBuildError",
+    "DbtNodeFailure",
     "StageTelemetryRow",
     "StageTimelinePoint",
     "ByteStore",

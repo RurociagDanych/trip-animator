@@ -1,6 +1,8 @@
+import json
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -9,6 +11,7 @@ import pytest
 from trip_telemetry import (
     LOD_TOLERANCES_DEG,
     VALID_ACTIVITY_TYPES,
+    DbtBuildError,
     ParsedTrack,
     RenderSpecV2,
     TrackPoint,
@@ -447,6 +450,68 @@ def test_dbt_gold_climbs_splits_and_dwells_from_live_parquet(tmp_path: Path) -> 
         con.close()
 
 
+def test_dbt_gold_build_accepts_a_stage_without_elevation(tmp_path: Path) -> None:
+    base = datetime(2001, 7, 1, 8, 0, 0, tzinfo=UTC)
+    silver_dir = tmp_path / "silver"
+
+    def stage(stage_id: str, *, with_elevation: bool) -> None:
+        points = [
+            TrackPoint(
+                lat=0.120 + i * 0.0015,
+                lon=0.340,
+                elev_m=1000.0 + i * 10.0 if with_elevation else None,
+                ts_utc=base + timedelta(seconds=i * 60),
+                segment_idx=0,
+            )
+            for i in range(15)
+        ]
+        track = ParsedTrack(
+            name=stage_id,
+            points=points,
+            point_count=len(points),
+            segment_count=1,
+            has_timestamps=True,
+            has_elevation=with_elevation,
+        )
+        frame, _ = build_silver_dataframe(track, trip_id="trip-flat", stage_id=stage_id)
+        write_silver_parquet(frame, silver_dir / f"{stage_id}.parquet")
+
+    stage("stage-with-ele", with_elevation=True)
+    stage("stage-no-ele", with_elevation=False)
+
+    result = run_dbt_gold_build(silver_dir / "*.parquet", tmp_path / "gold")
+
+    con = duckdb.connect(str(result["duckdb_path"]), read_only=True)
+    try:
+        climb_stages = {r[0] for r in con.execute("SELECT stage_id FROM fct_climbs").fetchall()}
+        assert climb_stages == {"stage-with-ele"}
+        staged_elevation = dict(
+            con.execute(
+                "SELECT stage_id, count(elev_m) FROM stg_telemetry_points GROUP BY stage_id"
+            ).fetchall()
+        )
+        assert staged_elevation["stage-no-ele"] == 0
+        assert staged_elevation["stage-with-ele"] > 0
+        no_ele = con.execute(
+            "SELECT elevation_gain_m, elevation_loss_m FROM mart_stage_summary"
+            " WHERE stage_id = 'stage-no-ele'"
+        ).fetchall()
+        assert no_ele == [(0.0, 0.0)]
+        splits = con.execute(
+            "SELECT distance_m, elev_gain_m, elev_loss_m FROM fct_splits"
+            " WHERE stage_id = 'stage-no-ele'"
+        ).fetchall()
+        assert splits
+        assert all(d > 0.0 and g is None and loss is None for d, g, loss in splits)
+        with_ele = con.execute(
+            "SELECT elev_gain_m, elev_loss_m FROM fct_splits WHERE stage_id = 'stage-with-ele'"
+        ).fetchall()
+        assert with_ele
+        assert all(g is not None and loss is not None for g, loss in with_ele)
+    finally:
+        con.close()
+
+
 def test_lod_cache_tuple_parity_export_and_activity_inference(tmp_path: Path) -> None:
     track = _build_synthetic_climb_track(50)
     df, _ = build_silver_dataframe(track, trip_id="trip-cache", stage_id="stage-cache")
@@ -799,3 +864,105 @@ def test_dbt_gold_incremental_stage_add_zero_row_edit_and_delete(tmp_path: Path)
         assert career_totals[1] == summary_totals[1]
         assert daily_totals[2] == pytest.approx(summary_totals[2])
         assert career_totals[2] == pytest.approx(summary_totals[2])
+
+
+def _failed_dbt_run_with_results(
+    results: list[dict[str, str]],
+) -> Callable[..., subprocess.CompletedProcess[str]]:
+    def _run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        target = Path(cmd[cmd.index("--target-path") + 1])
+        target.mkdir(parents=True, exist_ok=True)
+        (target / "run_results.json").write_text(json.dumps({"results": results}))
+        return subprocess.CompletedProcess(cmd, 1, stdout="dbt stdout", stderr="")
+
+    return _run
+
+
+def test_dbt_build_error_names_the_failed_data_test(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    results = [
+        {"unique_id": "model.p.stg", "status": "success", "message": "OK"},
+        {
+            "unique_id": "test.p.not_null_stg_lat.abc",
+            "status": "fail",
+            "message": "Got 3 results, configured to fail if != 0",
+        },
+    ]
+    monkeypatch.setattr(subprocess, "run", _failed_dbt_run_with_results(results))
+    with caplog.at_level("WARNING"), pytest.raises(DbtBuildError) as err:
+        run_dbt_gold_build(tmp_path / "*.parquet", tmp_path / "gold")
+    assert "test.p.not_null_stg_lat.abc" in str(err.value)
+    assert "test.p.not_null_stg_lat.abc" in caplog.text
+    # The caller decides whether the failure is final, e.g. after a full refresh that recovers.
+    assert {r.levelname for r in caplog.records} == {"WARNING"}
+    assert [f.unique_id for f in err.value.failures] == ["test.p.not_null_stg_lat.abc"]
+    assert not err.value.fixable_by_full_refresh
+
+
+@pytest.mark.parametrize(
+    ("results", "fixable"),
+    [
+        ([], False),
+        ([{"unique_id": "model.p.m", "status": "error", "message": "Binder Error: x"}], True),
+        ([{"unique_id": "model.p.m", "status": "error", "message": "Parser Error: x"}], False),
+        (
+            [
+                {"unique_id": "model.p.m", "status": "error", "message": "Catalog Error: x"},
+                {"unique_id": "test.p.t.abc", "status": "error", "message": "Catalog Error: x"},
+            ],
+            True,
+        ),
+        (
+            [
+                {
+                    "unique_id": "test.p.not_null_m_trip_id.abc",
+                    "status": "error",
+                    "message": "Binder Error: Referenced column trip_id not found",
+                }
+            ],
+            True,
+        ),
+        (
+            [{"unique_id": "test.p.t.abc", "status": "error", "message": "Parser Error: x"}],
+            False,
+        ),
+        (
+            [{"unique_id": "test.p.t.abc", "status": "fail", "message": "Binder Error: x"}],
+            False,
+        ),
+    ],
+)
+def test_dbt_build_error_tells_stored_db_problems_from_data_problems(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    results: list[dict[str, str]],
+    fixable: bool,
+) -> None:
+    monkeypatch.setattr(subprocess, "run", _failed_dbt_run_with_results(results))
+    with pytest.raises(DbtBuildError) as err:
+        run_dbt_gold_build(tmp_path / "*.parquet", tmp_path / "gold")
+    assert err.value.fixable_by_full_refresh is fixable
+
+
+def test_dbt_build_error_without_failed_nodes_quotes_the_dbt_error_block(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    stdout = (
+        "10:00:00  Running with dbt=1.9\n"
+        "10:00:01  Encountered an error:\n"
+        "Compilation Error in model fct_splits (models/marts/fct_splits.sql)\n"
+        "  unexpected '}'\n"
+        "\n"
+        "10:00:01  Done.\n"
+    )
+
+    def _run(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 2, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _run)
+    with caplog.at_level("WARNING"), pytest.raises(DbtBuildError) as err:
+        run_dbt_gold_build(tmp_path / "*.parquet", tmp_path / "gold")
+    assert err.value.failures == ()
+    assert "Compilation Error in model fct_splits" in caplog.text
+    assert "Done." not in caplog.text

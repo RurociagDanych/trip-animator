@@ -38,6 +38,7 @@ bucketed AS (
         stage_id,
         (FLOOR(GREATEST(rel_dist_m, 0.0) / 1000.0)::INTEGER + 1) AS split_index,
         rel_dist_m,
+        elev_m,
         speed_mps,
         grade_pct,
         hr_bpm,
@@ -63,8 +64,14 @@ SELECT
     ROUND(MAX(rel_dist_m), 1)::DOUBLE AS end_dist_m,
     ROUND(GREATEST(MAX(rel_dist_m) - MIN(rel_dist_m), 0.0), 1)::DOUBLE AS distance_m,
     ROUND(SUM(d_sec), 1)::DOUBLE AS duration_s,
-    ROUND(SUM(CASE WHEN d_elev > 0 THEN d_elev ELSE 0.0 END), 1)::DOUBLE AS elev_gain_m,
-    ROUND(SUM(CASE WHEN d_elev < 0 THEN ABS(d_elev) ELSE 0.0 END), 1)::DOUBLE AS elev_loss_m,
+    CASE
+        WHEN COUNT(elev_m) = 0 THEN NULL
+        ELSE ROUND(SUM(CASE WHEN d_elev > 0 THEN d_elev ELSE 0.0 END), 1)::DOUBLE
+    END AS elev_gain_m,
+    CASE
+        WHEN COUNT(elev_m) = 0 THEN NULL
+        ELSE ROUND(SUM(CASE WHEN d_elev < 0 THEN ABS(d_elev) ELSE 0.0 END), 1)::DOUBLE
+    END AS elev_loss_m,
     ROUND(
         CASE
             WHEN SUM(d_sec) > 0 THEN GREATEST(MAX(rel_dist_m) - MIN(rel_dist_m), 0.0) / SUM(d_sec)

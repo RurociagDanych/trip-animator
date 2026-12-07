@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import socket
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,8 @@ from trip_api.db import (
 from trip_api.security import SsrfBlockedError, decrypt_secret, encrypt_secret
 from trip_api.services import stage_lod_cache_key
 from trip_telemetry import (
+    DbtBuildError,
+    DbtNodeFailure,
     SummitNamesLoader,
     build_silver_dataframe,
     parse_gpx_bytes,
@@ -658,7 +661,11 @@ def test_dbt_gold_task_replaces_the_stored_names_when_a_build_is_loaded(
 
 
 def _materialize_with_failing_incremental(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, summit_names: SummitNamesLoader
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    summit_names: SummitNamesLoader,
+    failures: tuple[DbtNodeFailure, ...] = (),
+    seeded: bytes | None = None,
 ) -> list[dict[str, Any]]:
     fake_store = FakeObjectStore()
     df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
@@ -666,13 +673,16 @@ def _materialize_with_failing_incremental(
     fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
     gold_dir = tmp_path / "gold"
     gold_dir.mkdir()
-    (gold_dir / "trip_analytics.duckdb").write_bytes(b"existing")
+    if seeded is None:
+        duckdb.connect(str(gold_dir / "trip_analytics.duckdb")).close()
+    else:
+        (gold_dir / "trip_analytics.duckdb").write_bytes(seeded)
     calls: list[dict[str, Any]] = []
 
     def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
         calls.append(kwargs)
         if not kwargs.get("full_refresh"):
-            raise RuntimeError("incremental failed")
+            raise DbtBuildError("incremental failed", returncode=1, failures=failures)
         duckdb.connect(str(Path(args[1]) / "trip_analytics.duckdb")).close()
         return {}
 
@@ -684,9 +694,9 @@ def _materialize_with_failing_incremental(
 def test_dbt_gold_task_reraises_a_failed_incremental_run_while_names_are_kept(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    with pytest.raises(RuntimeError, match="incremental failed"):
+    with pytest.raises(DbtBuildError, match="incremental failed"):
         _materialize_with_failing_incremental(
-            monkeypatch, tmp_path, _unreachable_summit_names_loader(tmp_path)
+            monkeypatch, tmp_path, _unreachable_summit_names_loader(tmp_path), seeded=b"existing"
         )
     assert (tmp_path / "gold" / "trip_analytics.duckdb").read_bytes() == b"existing"
 
@@ -694,7 +704,115 @@ def test_dbt_gold_task_reraises_a_failed_incremental_run_while_names_are_kept(
 def test_dbt_gold_task_still_falls_back_to_a_full_refresh_when_a_build_is_loaded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    drift = DbtNodeFailure("model.trip_telemetry_gold.fct_splits", "error", "Binder Error: x")
     calls = _materialize_with_failing_incremental(
-        monkeypatch, tmp_path, _summit_names_loader(tmp_path)
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path), (drift,)
     )
     assert [bool(call.get("full_refresh")) for call in calls] == [False, True]
+
+
+def test_dbt_gold_task_falls_back_to_one_full_refresh_for_an_unusable_seeded_db(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    drift = DbtNodeFailure(
+        "model.trip_telemetry_gold.fct_splits",
+        "error",
+        "Binder Error: table fct_splits has 12 columns but 13 values were supplied",
+    )
+    with caplog.at_level("WARNING"):
+        calls = _materialize_with_failing_incremental(
+            monkeypatch, tmp_path, _summit_names_loader(tmp_path), (drift,)
+        )
+    assert [bool(call.get("full_refresh")) for call in calls] == [False, True]
+    assert any(
+        r.levelname == "WARNING"
+        and "full refresh" in r.getMessage()
+        and drift.unique_id in r.getMessage()
+        and "Binder Error: table fct_splits has 12 columns" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_dbt_gold_task_reraises_a_failure_before_any_node_ran_without_a_full_refresh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+    duckdb.connect(str(gold_dir / "trip_analytics.duckdb")).close()
+    calls: list[dict[str, Any]] = []
+
+    def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        raise DbtBuildError("Compilation Error in model m", returncode=2, failures=())
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    with pytest.raises(DbtBuildError, match="Compilation Error"):
+        materialize_gold_marts(
+            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+        )
+    assert [bool(call.get("full_refresh")) for call in calls] == [False]
+
+
+def test_dbt_gold_task_runs_one_full_refresh_when_the_seeded_db_cannot_be_opened(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING"):
+        calls = _materialize_with_failing_incremental(
+            monkeypatch, tmp_path, _summit_names_loader(tmp_path), seeded=b"not a duckdb file"
+        )
+    assert [bool(call.get("full_refresh")) for call in calls] == [True]
+    assert any(
+        r.levelname == "WARNING"
+        and "Seeded Gold DuckDB" in r.getMessage()
+        and "not" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        DbtNodeFailure(
+            "test.trip_telemetry_gold.not_null_stg_telemetry_points_lat.abc",
+            "fail",
+            "Got 3 results, configured to fail if != 0",
+        ),
+        DbtNodeFailure(
+            "model.trip_telemetry_gold.mart_stage_summary",
+            "error",
+            "Out of Range Error: Overflow in multiplication",
+        ),
+    ],
+)
+def test_dbt_gold_task_propagates_data_test_and_model_failures_without_a_full_refresh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: DbtNodeFailure
+) -> None:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+    duckdb.connect(str(gold_dir / "trip_analytics.duckdb")).close()
+    calls: list[dict[str, Any]] = []
+
+    def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        raise DbtBuildError(
+            f"dbt build failed (exit 1), failing nodes: {failure.unique_id}",
+            returncode=1,
+            failures=(failure,),
+        )
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    with pytest.raises(DbtBuildError, match=re.escape(failure.unique_id)):
+        materialize_gold_marts(
+            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+        )
+    assert len(calls) == 1
+    assert not calls[0].get("full_refresh")
+    assert (gold_dir / "trip_analytics.duckdb").is_file()
