@@ -28,6 +28,7 @@ from trip_api.schemas import (
 )
 from trip_api.services import (
     audit_event_to_out,
+    delete_objects_by_prefix,
     get_owned_project,
     get_project_stages,
     materialize_silver_parquets,
@@ -259,6 +260,7 @@ def delete_project(
             store.delete(key)
         except Exception:
             logger.warning("Failed to delete object key %s during project cleanup", key)
+    delete_objects_by_prefix(store, f"silver/{project_id}/")
 
     return Response(status_code=204)
 

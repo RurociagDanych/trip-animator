@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import trip_api.routers.stages as stages_router
@@ -1521,3 +1521,295 @@ def test_stage_split_concurrent_change_returns_409_and_strava_delete_keeps_share
         db.commit()
         with pytest.raises(FileNotFoundError):
             harness.store.resolve_existing_path(shared_bronze_key)
+
+
+def _upload_timed_stage(
+    harness: AppHarness, sample_gpx: bytes, email: str
+) -> tuple[Any, dict[str, str], str, str]:
+    harness.create_user(email)
+    client, csrf = harness.login_client(email)
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        headers=headers,
+    ).json()["id"]
+    return client, headers, project_id, stage_id
+
+
+def _silver_key_of(harness: AppHarness, stage_id: str) -> str:
+    with harness.session_factory() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        return row.silver_object_key
+
+
+def _record_store_calls(harness: AppHarness, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    for name in (
+        "get_bytes",
+        "get_file",
+        "resolve_existing_path",
+        "open_stream",
+        "put_bytes",
+        "put_file",
+        "copy",
+        "delete",
+    ):
+        real = getattr(harness.store, name)
+
+        def spy(*args: Any, _real: Any = real, _name: str = name, **kwargs: Any) -> Any:
+            calls.append(_name)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(harness.store, name, spy)
+    return calls
+
+
+def test_stage_trim_writes_silver_to_a_new_key_and_drops_the_old_one(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "trim-newkey@example.com"
+    )
+    old_key = _silver_key_of(harness, stage_id)
+
+    response = client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 60.0, "trim_end_s": 120.0},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    new_key = _silver_key_of(harness, stage_id)
+    assert new_key != old_key
+    assert harness.store.exists(new_key)
+    assert not harness.store.exists(old_key)
+
+
+def test_stage_edit_without_a_silver_rebuild_does_not_touch_the_object_store(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "rename-nos3@example.com"
+    )
+    url = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    assert (
+        client.patch(
+            url, json={"trim_start_s": 60.0, "trim_end_s": 120.0}, headers=headers
+        ).status_code
+        == 200
+    )
+    calls = _record_store_calls(harness, monkeypatch)
+
+    renamed = client.patch(url, json={"name": "Renamed"}, headers=headers)
+    same_trim = client.patch(
+        url,
+        json={"name": "Again", "trim_start_s": 60.0, "trim_end_s": 120.0},
+        headers=headers,
+    )
+
+    assert renamed.status_code == 200 and renamed.json()["name"] == "Renamed"
+    assert same_trim.status_code == 200 and same_trim.json()["name"] == "Again"
+    assert calls == []
+
+
+def test_stage_trim_rejected_when_the_stage_changed_meanwhile_leaves_no_object_behind(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "trim-conflict@example.com"
+    )
+    old_key = _silver_key_of(harness, stage_id)
+    objects_before = {info.key for info in harness.store.iter_objects("")}
+    real_materialize = stages_router.materialize_silver_parquet
+
+    def materialize_then_replay(*args: Any, **kwargs: Any) -> Any:
+        with harness.session_factory() as other:
+            row = other.get(Stage, uuid.UUID(stage_id))
+            assert row is not None
+            row.etl_version += 1
+            other.commit()
+        return real_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "materialize_silver_parquet", materialize_then_replay)
+
+    response = client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 60.0, "trim_end_s": 120.0},
+        headers=headers,
+    )
+
+    assert response.status_code == 409
+    assert _silver_key_of(harness, stage_id) == old_key
+    assert {info.key for info in harness.store.iter_objects("")} == objects_before
+    with harness.session_factory() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        assert row.trim_start_s is None and row.trim_end_s is None
+
+
+def _retire_silver_key(harness: AppHarness, stage_id: str, *, repoint: bool) -> None:
+    """Delete the stage's Silver object, optionally moving the row to a copy first."""
+    with harness.session_factory() as other:
+        row = other.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        old_key = row.silver_object_key
+        if repoint:
+            row.silver_object_key = f"silver/{row.project_id}/{row.id}_moved.parquet"
+            harness.store.put_bytes(row.silver_object_key, harness.store.get_bytes(old_key))
+            other.commit()
+        harness.store.delete(old_key)
+
+
+@pytest.mark.parametrize("step", ["bounds_check", "build"])
+@pytest.mark.parametrize("key_changed", [True, False])
+def test_stage_trim_with_a_missing_silver_key_conflicts_only_when_the_key_moved(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    key_changed: bool,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, f"trim-missing-{step}-{key_changed}@example.com"
+    )
+    quiet_client = TestClient(
+        harness.app, raise_server_exceptions=False, cookies=dict(client.cookies)
+    )
+
+    def retire_then(real: Any) -> Any:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            _retire_silver_key(harness, stage_id, repoint=key_changed)
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    target = (
+        "get_silver_total_elapsed_s" if step == "bounds_check" else "materialize_silver_parquet"
+    )
+    monkeypatch.setattr(stages_router, target, retire_then(getattr(stages_router, target)))
+
+    response = quiet_client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 60.0, "trim_end_s": 120.0},
+        headers=headers,
+    )
+
+    assert response.status_code == (409 if key_changed else 500)
+
+
+def test_stage_trim_beyond_the_duration_with_a_missing_unchanged_silver_key_stays_422(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "trim-missing-422@example.com"
+    )
+    real = stages_router.get_silver_total_elapsed_s
+
+    def retire_then_measure(*args: Any, **kwargs: Any) -> Any:
+        _retire_silver_key(harness, stage_id, repoint=False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "get_silver_total_elapsed_s", retire_then_measure)
+
+    response = client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 1_000_000.0},
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+
+
+def test_stage_trim_beyond_the_duration_with_a_moved_silver_key_conflicts(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "trim-moved-409@example.com"
+    )
+    real = stages_router.get_silver_total_elapsed_s
+
+    def move_then_measure(*args: Any, **kwargs: Any) -> Any:
+        _retire_silver_key(harness, stage_id, repoint=True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "get_silver_total_elapsed_s", move_then_measure)
+
+    response = client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 1_000_000.0},
+        headers=headers,
+    )
+
+    assert response.status_code == 409
+
+
+def _put_orphan_silver(harness: AppHarness, project_id: str, stage_id: str) -> tuple[str, str]:
+    """Store a superseded-looking Silver file of the stage and one of an unrelated stage."""
+    orphan = f"silver/{project_id}/{stage_id}_deadbeef.parquet"
+    sibling = f"silver/{project_id}/{uuid.uuid4()}.parquet"
+    harness.store.put_bytes(orphan, b"orphan")
+    harness.store.put_bytes(sibling, b"sibling")
+    return orphan, sibling
+
+
+def test_stage_delete_sweeps_orphan_silver_files_of_that_stage_only(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "sweep-stage@example.com"
+    )
+    orphan, sibling = _put_orphan_silver(harness, project_id, stage_id)
+    live_key = _silver_key_of(harness, stage_id)
+
+    response = client.delete(f"/api/v1/projects/{project_id}/stages/{stage_id}", headers=headers)
+
+    assert response.status_code == 204
+    assert not harness.store.exists(live_key)
+    assert not harness.store.exists(orphan)
+    assert harness.store.exists(sibling)
+
+
+def test_project_delete_sweeps_every_silver_file_of_the_project(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "sweep-project@example.com"
+    )
+    orphan, sibling = _put_orphan_silver(harness, project_id, stage_id)
+    other_project = f"silver/{uuid.uuid4()}/{uuid.uuid4()}.parquet"
+    harness.store.put_bytes(other_project, b"other")
+
+    response = client.delete(f"/api/v1/projects/{project_id}", headers=headers)
+
+    assert response.status_code == 204
+    assert list(harness.store.iter_objects(f"silver/{project_id}/")) == []
+    assert not harness.store.exists(orphan) and not harness.store.exists(sibling)
+    assert harness.store.exists(other_project)
+
+
+def test_account_delete_sweeps_every_silver_file_of_the_users_projects(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "sweep-account@example.com"
+    )
+    orphan, sibling = _put_orphan_silver(harness, project_id, stage_id)
+    other_project = f"silver/{uuid.uuid4()}/{uuid.uuid4()}.parquet"
+    harness.store.put_bytes(other_project, b"other")
+
+    response = client.request(
+        "DELETE",
+        "/api/v1/auth/me",
+        json={"current_password": "correct-horse-battery-staple"},
+        headers=headers,
+    )
+
+    assert response.status_code == 204, response.text
+    assert list(harness.store.iter_objects(f"silver/{project_id}/")) == []
+    assert not harness.store.exists(orphan) and not harness.store.exists(sibling)
+    assert harness.store.exists(other_project)

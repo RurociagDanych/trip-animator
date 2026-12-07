@@ -1494,10 +1494,12 @@ def replay_one_stage(
 
     Under the write lock the keys, trim and project of the row are compared with what the build
     started from; after a split or trim edit the result is dropped, the attempt refunded and the
-    stage reported as skipped, so a later run builds it again. Leases and row locks only
-    coordinate replay runners with each other. Row locks do not exist on SQLite, and the stage
-    update and split endpoints do not take the row lock, so there an edit between the check and
-    the commit is not detected.
+    stage reported as skipped, so a later run builds it again. Leases only coordinate
+    replay runners with each other. The stage update (trim) and split endpoints build without
+    locks, then take the same row lock (project first) and compare the stage with what they
+    built from, answering 409 on a change, so an edit and a replay of one stage cannot both
+    apply. Row locks do not exist on SQLite, so there an edit between the check and the commit
+    is not detected.
     """
     try:
         leased = _acquire_lease(

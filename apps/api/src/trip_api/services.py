@@ -110,6 +110,24 @@ def stage_chart_cache_key(project_id: uuid.UUID, stage_id: uuid.UUID) -> str:
     return f"silver/{project_id}/{stage_id}.chart.json.gz"
 
 
+def delete_objects_by_prefix(store: ObjectStore, prefix: str) -> None:
+    """Delete every object whose key starts with `prefix`, logging instead of raising.
+
+    Sweeps Silver files that a failed best-effort delete or a crash left behind, which the
+    database no longer references.
+    """
+    try:
+        keys = [info.key for info in store.iter_objects(prefix)]
+    except Exception:
+        logger.warning("Failed to list objects under %s", prefix)
+        return
+    for key in keys:
+        try:
+            store.delete(key)
+        except Exception:
+            logger.warning("Failed to delete object key %s under %s", key, prefix)
+
+
 def stage_events_cache_key(project_id: uuid.UUID, stage_id: uuid.UUID) -> str:
     return f"silver/{project_id}/{stage_id}_events.parquet"
 
@@ -957,6 +975,11 @@ def recompute_stage_trim_artifacts(
 
 
 def get_silver_total_elapsed_s(store: ObjectStore, stage: Stage) -> float:
+    """Return the Silver time span in seconds, or `stage.elapsed_seconds` if it is unreadable.
+
+    A missing object still raises `FileNotFoundError`: callers must tell a retired key from a
+    damaged file.
+    """
     try:
         with materialize_silver_parquet(store, stage) as parquet_path:
             df = pl.read_parquet(parquet_path, columns=["ts_utc"])
@@ -966,6 +989,8 @@ def get_silver_total_elapsed_s(store: ObjectStore, stage: Stage) -> float:
             max_ts = df.get_column("ts_utc").max()
             if isinstance(min_ts, datetime) and isinstance(max_ts, datetime):
                 return max((max_ts - min_ts).total_seconds(), 0.0)
+    except FileNotFoundError:
+        raise
     except Exception as exc:
         logger.debug("Falling back to stage.elapsed_seconds for %s: %s", stage.id, exc)
     return stage.elapsed_seconds

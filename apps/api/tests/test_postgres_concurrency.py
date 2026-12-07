@@ -4,6 +4,7 @@ import base64
 import hashlib
 import os
 import socket
+import time
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -1754,3 +1755,306 @@ def test_postgres_silver_replay_write_lock_does_not_block_foreign_key_writes(
         assert not writer.is_alive()
     finally:
         engine.dispose()
+
+
+def _wait_for_lock_waiter(engine: Any, timeout_s: float = 20.0) -> bool:
+    """Poll until some backend of the test database waits on a lock, or the timeout passes."""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        with engine.connect() as conn:
+            waiting = conn.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            )
+        if waiting:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.mark.parametrize("edit", ["update", "split"])
+def test_postgres_stage_edit_waits_for_the_silver_replay_row_lock(
+    pg_app_factory: Any,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: str,
+) -> None:
+    import trip_api.routers.stages as stages_router
+    from trip_api.ingest import replay_outdated_silver_stages
+
+    app, _settings, engine, sf, store = pg_app_factory()
+    _create_pg_user(sf, "edit-vs-replay@example.com")
+    client, csrf = _login_pg_client(app, "edit-vs-replay@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        row.etl_version = 0
+        db.commit()
+
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    statuses: list[int] = []
+    etl_versions_seen_by_edit: list[int] = []
+
+    def committed_etl_version() -> int:
+        with sf() as other:
+            return int(other.scalar(select(Stage.etl_version).where(Stage.id == stage_id)) or 0)
+
+    real_materialize = stages_router.materialize_silver_parquet
+    real_prepare = stages_router.prepare_split_stage_artifacts
+
+    def materialize_and_record(*args: Any, **kwargs: Any) -> Any:
+        etl_versions_seen_by_edit.append(committed_etl_version())
+        return real_materialize(*args, **kwargs)
+
+    def prepare_and_record(*args: Any, **kwargs: Any) -> Any:
+        etl_versions_seen_by_edit.append(committed_etl_version())
+        return real_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "materialize_silver_parquet", materialize_and_record)
+    monkeypatch.setattr(stages_router, "prepare_split_stage_artifacts", prepare_and_record)
+
+    def run_edit() -> None:
+        if edit == "update":
+            response = client.patch(base, json={"trim_start_s": 0.5}, headers=headers)
+        else:
+            response = client.post(
+                f"{base}/split", json={"split_distance_m": 300.0}, headers=headers
+            )
+        statuses.append(response.status_code)
+
+    editor = Thread(target=run_edit)
+    blocked_while_writing: list[bool] = []
+    real_put = store.put_bytes
+    started: list[bool] = []
+
+    def put_while_edit_waits(key: str, *args: object, **kwargs: object) -> None:
+        real_put(key, *args, **kwargs)  # type: ignore[arg-type]
+        if not started:
+            started.append(True)
+            editor.start()
+            blocked_while_writing.append(_wait_for_lock_waiter(engine) and editor.is_alive())
+
+    monkeypatch.setattr(store, "put_bytes", put_while_edit_waits)
+    with sf() as db:
+        stats = replay_outdated_silver_stages(db, store, target_etl_version=50)
+    editor.join(timeout=30.0)
+
+    assert blocked_while_writing == [True]
+    assert stats["replayed_count"] == 1
+    assert not editor.is_alive()
+    # Both edits built from the pre-replay Silver, so the replay committed in between wins.
+    assert statuses == [409]
+    if edit == "update":
+        assert etl_versions_seen_by_edit == [0]
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        assert row.etl_version == 50
+        assert row.trim_start_s is None
+        live_silver = row.silver_object_key
+    silver_objects = {
+        info.key
+        for info in store.iter_objects(f"silver/{project_id}/")
+        if info.key.endswith(".parquet") and not info.key.endswith("_events.parquet")
+    }
+    assert silver_objects == {live_silver}
+
+
+def test_postgres_trim_build_does_not_hold_locks_that_block_a_split(
+    pg_app_factory: Any, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.routers.stages as stages_router
+
+    app, _settings, engine, sf, store = pg_app_factory()
+    _create_pg_user(sf, "trim-vs-split@example.com")
+    client, csrf = _login_pg_client(app, "trim-vs-split@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+
+    trim_building = Event()
+    release_trim = Event()
+    real_materialize = stages_router.materialize_silver_parquet
+
+    def slow_materialize(*args: Any, **kwargs: Any) -> Any:
+        trim_building.set()
+        assert release_trim.wait(60)
+        return real_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "materialize_silver_parquet", slow_materialize)
+
+    outcomes: dict[str, object] = {}
+
+    def run(name: str, fn: Any) -> None:
+        try:
+            outcomes[name] = fn().status_code
+        except Exception as exc:  # TestClient re-raises server errors
+            outcomes[name] = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+
+    trim = Thread(
+        target=run,
+        args=("trim", lambda: client.patch(base, json={"trim_start_s": 0.5}, headers=headers)),
+    )
+    trim.start()
+    assert trim_building.wait(20)
+
+    # A split of the same stage must finish while the trim is still building its Silver.
+    split = Thread(
+        target=run,
+        args=(
+            "split",
+            lambda: client.post(f"{base}/split", json={"split_distance_m": 300.0}, headers=headers),
+        ),
+    )
+    split.start()
+    split.join(15)
+    split_finished_during_build = not split.is_alive()
+    release_trim.set()
+    trim.join(30)
+    split.join(30)
+
+    assert split_finished_during_build, outcomes
+    assert not any("eadlock" in str(v) for v in outcomes.values()), outcomes
+    assert outcomes == {"split": 200, "trim": 409}
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        assert row.trim_start_s is None
+        live_keys = {s.silver_object_key for s in db.scalars(select(Stage))}
+    silver_objects = {
+        info.key
+        for info in store.iter_objects(f"silver/{project_id}/")
+        if info.key.endswith(".parquet") and not info.key.endswith("_events.parquet")
+    }
+    assert silver_objects == live_keys
+
+
+def test_postgres_identical_trim_resend_does_not_clobber_a_concurrent_trim(
+    pg_app_factory: Any, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.routers.stages as stages_router
+
+    app, _settings, _engine, sf, _store = pg_app_factory()
+    _create_pg_user(sf, "resend@example.com")
+    client, csrf = _login_pg_client(app, "resend@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    assert client.patch(base, json={"trim_start_s": 90.0}, headers=headers).status_code == 200
+
+    real_lock = stages_router._lock_project_row
+    fired: list[bool] = []
+    inner: dict[str, int] = {}
+
+    def lock_after_a_concurrent_trim(db: Any, locked_project_id: uuid.UUID) -> Any:
+        if not fired:
+            fired.append(True)
+
+            def other_tab() -> None:
+                inner["status"] = client.patch(
+                    base, json={"trim_start_s": 30.0}, headers=headers
+                ).status_code
+
+            other = Thread(target=other_tab)
+            other.start()
+            other.join(60)
+        return real_lock(db, locked_project_id)
+
+    monkeypatch.setattr(stages_router, "_lock_project_row", lock_after_a_concurrent_trim)
+    resend = client.patch(base, json={"trim_start_s": 90.0, "name": "renamed"}, headers=headers)
+
+    # The resend started from the 90 s trim, which the other tab replaced, so it must not win.
+    assert inner == {"status": 200}
+    assert resend.status_code == 409
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        assert row.trim_start_s == 30.0
+        assert row.name == "S"
+
+
+def test_postgres_rename_patch_and_replay_dead_letter_do_not_deadlock(
+    pg_app_factory: Any, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.ingest as ingest
+
+    app, _settings, engine, sf, store = pg_app_factory()
+    _create_pg_user(sf, "dead-letter@example.com")
+    client, csrf = _login_pg_client(app, "dead-letter@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        row.silver_replay_attempts = ingest.SILVER_REPLAY_MAX_ATTEMPTS
+        row.silver_replay_leased_until = None
+        target = row.etl_version + 50
+        db.commit()
+
+    replay_holds_stage = Event()
+    real_audit = ingest.write_audit_event
+
+    def audit_once_the_patch_waits(db: Any, **kwargs: Any) -> Any:
+        replay_holds_stage.set()
+        assert _wait_for_lock_waiter(engine)
+        return real_audit(db, **kwargs)
+
+    monkeypatch.setattr(ingest, "write_audit_event", audit_once_the_patch_waits)
+    outcomes: dict[str, object] = {}
+
+    def replay() -> None:
+        try:
+            with sf() as db:
+                result = ingest.replay_one_stage(
+                    db, store, uuid.UUID(stage_id), target_etl_version=target
+                )
+                outcomes["replay"] = result.outcome
+        except Exception as exc:
+            outcomes["replay"] = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+
+    def rename() -> None:
+        try:
+            outcomes["patch"] = client.patch(
+                base, json={"name": "renamed"}, headers=headers
+            ).status_code
+        except Exception as exc:
+            outcomes["patch"] = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+
+    replayer = Thread(target=replay)
+    replayer.start()
+    assert replay_holds_stage.wait(20)
+    renamer = Thread(target=rename)
+    renamer.start()
+    replayer.join(30)
+    renamer.join(30)
+
+    assert outcomes == {"replay": "dead_lettered", "patch": 200}
