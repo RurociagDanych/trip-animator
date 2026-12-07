@@ -417,6 +417,8 @@ def build_lod_cache_from_parquet(
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
     unwrap_antimeridian: bool = True,
+    silver_object_key: str,
+    etl_version: int,
 ) -> bytes:
     """Extract coordinates from Silver Parquet via DuckDB and build `.lod.json.gz` cache bytes."""
     tuples = _read_geometry_tuples(
@@ -429,6 +431,8 @@ def build_lod_cache_from_parquet(
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
         unwrap_antimeridian=unwrap_antimeridian,
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
     )
 
 
@@ -438,6 +442,8 @@ def build_chart_cache_from_parquet(
     max_points: int = 800,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> bytes:
     """Query LTTB telemetry profile via DuckDB and build `.chart.json.gz` cache bytes."""
     profile = query_telemetry_profile(
@@ -451,6 +457,8 @@ def build_chart_cache_from_parquet(
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
         max_points=max_points,
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
     )
 
 

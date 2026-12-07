@@ -3,6 +3,7 @@ from __future__ import annotations
 import errno
 import getpass
 import gzip
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -307,10 +308,13 @@ def test_dag_and_cli_replay_produce_identical_results(
         assert getattr(dag, column) == getattr(cli, column), column
     assert split[0] in cli.warnings_json
     for key_of in (stage_lod_cache_key, stage_chart_cache_key):
-        dag_cache = harness.store.get_bytes(key_of(dag.project_id, dag.id))
-        cli_cache = harness.store.get_bytes(key_of(cli.project_id, cli.id))
-        # The gzip header embeds the write time, so compare the payloads.
-        assert gzip.decompress(dag_cache) == gzip.decompress(cli_cache)
+        dag_raw = harness.store.get_bytes(key_of(dag.project_id, dag.id))
+        cli_raw = harness.store.get_bytes(key_of(cli.project_id, cli.id))
+        dag_cache = json.loads(gzip.decompress(dag_raw))
+        cli_cache = json.loads(gzip.decompress(cli_raw))
+        assert dag_cache.pop("silver_object_key") == dag.silver_object_key
+        assert cli_cache.pop("silver_object_key") == cli.silver_object_key
+        assert dag_cache == cli_cache
 
 
 def test_stages_before_a_hard_crash_stay_committed(
@@ -1066,8 +1070,8 @@ def test_stage_deleted_while_building_gets_no_objects_written(
     stage = _stage(harness, sid)
     real_build = ingest._build_stage_artifacts
 
-    def build_then_user_deletes(stage_row: Stage, raw: bytes) -> object:
-        built = real_build(stage_row, raw)
+    def build_then_user_deletes(stage_row: Stage, raw: bytes, *, target_etl_version: int) -> object:
+        built = real_build(stage_row, raw, target_etl_version=target_etl_version)
         with harness.session_factory() as other:
             row = other.get(Stage, sid)
             assert row is not None
@@ -1090,8 +1094,8 @@ def test_stage_trimmed_while_building_is_not_written_and_stays_eligible(
     stage = _stage(harness, sid)
     real_build = ingest._build_stage_artifacts
 
-    def build_then_user_trims(stage_row: Stage, raw: bytes) -> object:
-        built = real_build(stage_row, raw)
+    def build_then_user_trims(stage_row: Stage, raw: bytes, *, target_etl_version: int) -> object:
+        built = real_build(stage_row, raw, target_etl_version=target_etl_version)
         with harness.session_factory() as other:
             row = other.get(Stage, sid)
             assert row is not None

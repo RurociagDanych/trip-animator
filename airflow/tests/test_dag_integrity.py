@@ -101,12 +101,14 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     assert maint_dag.get_task("reconcile_postgres_and_object_store").downstream_task_ids == {
         "validate_silver_parquet_metadata"
     }
-    from trip_airflow.maintenance_audit import ORPHAN_SILVER_MIN_AGE_HOURS
+    from trip_airflow.maintenance_audit import ORPHAN_SILVER_MIN_AGE_HOURS, ORPHAN_SWEEP_MAX_OBJECTS
 
     assert maint_dag.params["dry_run"] is False
     assert maint_dag.params["delete_orphans"] is False
     assert maint_dag.params["delete_silver_orphans"] is True
     assert maint_dag.params["orphan_min_age_hours"] == ORPHAN_SILVER_MIN_AGE_HOURS
+    assert maint_dag.get_task("validate_silver_parquet_metadata").trigger_rule == "all_done"
+    assert maint_dag.params["orphan_sweep_max_objects"] == ORPHAN_SWEEP_MAX_OBJECTS
     assert maint_dag.params["fail_on_missing"] is True
     assert maint_dag.params["fail_on_corrupt"] is True
 
@@ -127,6 +129,51 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     params_blob = json.dumps({k: maint_dag.params[k] for k in maint_dag.params})
     for marker in forbidden_markers:
         assert marker not in params_blob
+
+
+def test_reconcile_task_reports_why_deletion_was_skipped(tmp_path: Path, monkeypatch: Any) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    dagbag = _load_dagbag(tmp_path, monkeypatch)
+    task = dagbag.dags["trip_platform_maintenance_and_audit"].get_task(
+        "reconcile_postgres_and_object_store"
+    )
+    callable_globals = task.python_callable.__globals__
+    counts = {
+        key: 0
+        for key in (
+            "stages_checked",
+            "render_jobs_checked",
+            "missing_bronze_count",
+            "missing_silver_count",
+            "missing_render_count",
+            "orphaned_bronze_count",
+            "orphaned_silver_count",
+            "orphaned_lod_count",
+            "orphaned_outputs_count",
+            "deleted_orphans_count",
+            "skipped_recent_orphans_count",
+        )
+    }
+    full = {**counts, "dry_run": False, "deletion_skipped_reason": "2 referenced object(s) missing"}
+
+    @contextmanager
+    def fake_runtime() -> Any:
+        @contextmanager
+        def session() -> Any:
+            yield object()
+
+        yield SimpleNamespace(store=object(), session_factory=session)
+
+    monkeypatch.setitem(callable_globals, "open_runtime", fake_runtime)
+    monkeypatch.setitem(
+        callable_globals, "reconcile_postgres_and_object_store_fn", lambda *a, **k: full
+    )
+
+    result = task.python_callable(params={})
+
+    assert result["deletion_skipped_reason"] == "2 referenced object(s) missing"
 
 
 def test_marked_trails_build_dag_is_manual_single_run_with_its_own_pool(

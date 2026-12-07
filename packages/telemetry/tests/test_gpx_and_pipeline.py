@@ -728,39 +728,68 @@ def test_lod_geometry_and_cache_edge_cases() -> None:
     with pytest.raises(ValueError, match="zero trackpoints"):
         build_lod_geojson_feature([], lod="low", tolerance_deg=0.001)
     with pytest.raises(ValueError, match="zero trackpoints"):
-        build_lod_cache_payload([])
+        build_lod_cache_payload([], silver_object_key="silver/p/s.parquet", etl_version=1)
 
-    gz_valid = build_lod_cache_payload(loop_tuples, trim_start_s=10.0, trim_end_s=50.0)
+    gz_valid = build_lod_cache_payload(
+        loop_tuples,
+        trim_start_s=10.0,
+        trim_end_s=50.0,
+        silver_object_key="silver/p/s.parquet",
+        etl_version=1,
+    )
     assert (
-        extract_lod_feature_from_cache(gz_valid, "low", trim_start_s=10.0, trim_end_s=50.0)
+        extract_lod_feature_from_cache(
+            gz_valid,
+            "low",
+            trim_start_s=10.0,
+            trim_end_s=50.0,
+            silver_object_key="silver/p/s.parquet",
+            etl_version=1,
+        )
         is not None
     )
     assert (
-        extract_lod_feature_from_cache(gz_valid, "low", trim_start_s=10.0, trim_end_s=60.0) is None
+        extract_lod_feature_from_cache(
+            gz_valid,
+            "low",
+            trim_start_s=10.0,
+            trim_end_s=60.0,
+            silver_object_key="silver/p/s.parquet",
+            etl_version=1,
+        )
+        is None
     )
 
     for bad_payload in (
-        {"v": 999, "lods": {}},
+        {"v": 999, "silver_object_key": "silver/p/s.parquet", "etl_version": 1, "lods": {}},
         {
             "v": LOD_CACHE_SCHEMA_VERSION,
+            "silver_object_key": "silver/p/s.parquet",
+            "etl_version": 1,
             "trim_start_s": "not-a-float",
             "trim_end_s": 50.0,
             "lods": {},
         },
         {
             "v": LOD_CACHE_SCHEMA_VERSION,
+            "silver_object_key": "silver/p/s.parquet",
+            "etl_version": 1,
             "trim_start_s": 10.0,
             "trim_end_s": 50.0,
             "lods": "not-a-dict",
         },
         {
             "v": LOD_CACHE_SCHEMA_VERSION,
+            "silver_object_key": "silver/p/s.parquet",
+            "etl_version": 1,
             "trim_start_s": 10.0,
             "trim_end_s": 50.0,
             "lods": {"low": {"type": "NotFeature"}},
         },
         {
             "v": LOD_CACHE_SCHEMA_VERSION,
+            "silver_object_key": "silver/p/s.parquet",
+            "etl_version": 1,
             "trim_start_s": 10.0,
             "trim_end_s": 50.0,
             "lods": {"low": {"type": "Feature", "geometry": "bad", "properties": {}}},
@@ -768,7 +797,14 @@ def test_lod_geometry_and_cache_edge_cases() -> None:
     ):
         raw_gz = gzip.compress(json.dumps(bad_payload).encode("utf-8"))
         assert (
-            extract_lod_feature_from_cache(raw_gz, "low", trim_start_s=10.0, trim_end_s=50.0)
+            extract_lod_feature_from_cache(
+                raw_gz,
+                "low",
+                trim_start_s=10.0,
+                trim_end_s=50.0,
+                silver_object_key="silver/p/s.parquet",
+                etl_version=1,
+            )
             is None
         )
 

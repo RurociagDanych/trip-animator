@@ -41,6 +41,7 @@ from trip_telemetry import (
     build_lod_cache_payload,
     build_silver_dataframe,
     build_stage_events_parquet,
+    cache_provenance_matches,
     extract_lod_feature_from_cache,
     extract_stage_highlights,
     normalize_activity_type,
@@ -51,6 +52,8 @@ from trip_telemetry import (
     query_telemetry_profile,
     serialize_stage_events_parquet_bytes,
     split_silver_dataframe,
+    trim_values_match,
+    validate_cache_provenance,
     write_silver_parquet,
 )
 from trip_telemetry.schemas import SilverTelemetrySummary
@@ -411,12 +414,17 @@ def build_stage_chart_cache_bytes(
     max_points: int = _DEFAULT_CHART_CACHE_POINTS,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> bytes:
+    """Build `.chart.json.gz` bytes stamped with Silver provenance for a stage."""
     return build_chart_cache_from_parquet(
         parquet_path,
         max_points=max_points,
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
     )
 
 
@@ -444,6 +452,8 @@ def _persist_stage_events_sidecar(
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
     summit_names: SummitNames | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> None:
     names = summit_names if summit_names is not None else current_summit_names()
     with tempfile.TemporaryDirectory(prefix="trip_events_") as tmpdir:
@@ -455,6 +465,8 @@ def _persist_stage_events_sidecar(
             trim_start_s=trim_start_s,
             trim_end_s=trim_end_s,
             summit_names=names,
+            silver_object_key=silver_object_key,
+            etl_version=etl_version,
         )
         if out_path.exists():
             store_stage_events(store, project_id, stage_id, out_path.read_bytes(), names)
@@ -553,6 +565,7 @@ def align_project_photos(
 @dataclass(frozen=True, slots=True)
 class PreparedStageArtifacts:
     stage_id: uuid.UUID
+    etl_version: int
     full_sha256: str
     bronze_key: str
     silver_key: str
@@ -583,6 +596,7 @@ def prepare_stage_artifacts(
     bronze_content_type: str,
 ) -> PreparedStageArtifacts:
     stage_id = uuid.uuid4()
+    etl_version = current_etl_version()
     full_sha256 = hashlib.sha256(raw_bronze_bytes).hexdigest()
     digest = full_sha256[:16]
     bronze_key = f"bronze/{project_id}/{stage_id}/{digest}.{bronze_ext}"
@@ -606,20 +620,36 @@ def prepare_stage_artifacts(
             content_type="application/vnd.apache.parquet",
         )
         try:
-            chart_gz_bytes = build_stage_chart_cache_bytes(parquet_path)
+            chart_gz_bytes = build_stage_chart_cache_bytes(
+                parquet_path,
+                silver_object_key=silver_key,
+                etl_version=etl_version,
+            )
             store.put_bytes(chart_key, chart_gz_bytes, content_type="application/gzip")
         except Exception as exc:
             logger.warning("Could not write chart cache for stage %s: %s", stage_id, exc)
         try:
-            _persist_stage_events_sidecar(store, project_id, stage_id, parquet_path)
+            _persist_stage_events_sidecar(
+                store,
+                project_id,
+                stage_id,
+                parquet_path,
+                silver_object_key=silver_key,
+                etl_version=etl_version,
+            )
         except Exception as exc:
             logger.warning("Could not write events sidecar for stage %s: %s", stage_id, exc)
 
-    lod_gz_bytes = build_lod_cache_payload(parsed.points)
+    lod_gz_bytes = build_lod_cache_payload(
+        parsed.points,
+        silver_object_key=silver_key,
+        etl_version=etl_version,
+    )
     store.put_bytes(lod_key, lod_gz_bytes, content_type="application/gzip")
 
     return PreparedStageArtifacts(
         stage_id=stage_id,
+        etl_version=etl_version,
         full_sha256=full_sha256,
         bronze_key=bronze_key,
         silver_key=silver_key,
@@ -635,6 +665,7 @@ def prepare_stage_artifacts(
 class PreparedSplitArtifacts:
     part1_id: uuid.UUID
     part2_id: uuid.UUID
+    etl_version: int
     source_silver_key: str
     source_trim_start_s: float | None
     source_trim_end_s: float | None
@@ -668,14 +699,32 @@ def _build_split_part_blobs(
     tmpdir: Path,
     part_id: uuid.UUID,
     part_df: pl.DataFrame,
+    *,
+    silver_object_key: str,
+    etl_version: int,
 ) -> tuple[bytes, bytes, bytes, bytes | None]:
     parquet_path = write_silver_parquet(part_df, tmpdir / f"{part_id}.parquet")
     silver_bytes = parquet_path.read_bytes()
-    lod_gz = build_lod_cache_from_parquet(parquet_path)
-    chart_gz = build_stage_chart_cache_bytes(parquet_path)
+    lod_gz = build_lod_cache_from_parquet(
+        parquet_path,
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
+    )
+    chart_gz = build_stage_chart_cache_bytes(
+        parquet_path,
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
+    )
     events_path = tmpdir / f"{part_id}_events.parquet"
     names = current_summit_names()
-    build_stage_events_parquet(parquet_path, events_path, stage_id=str(part_id), summit_names=names)
+    build_stage_events_parquet(
+        parquet_path,
+        events_path,
+        stage_id=str(part_id),
+        summit_names=names,
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
+    )
     events_bytes = events_path.read_bytes() if events_path.exists() and not names.pending else None
     return silver_bytes, lod_gz, chart_gz, events_bytes
 
@@ -723,24 +772,35 @@ def prepare_split_stage_artifacts(
     part1_started_at = _extract_first_ts_utc(part1_df)
     part2_started_at = _extract_first_ts_utc(part2_df)
 
-    with tempfile.TemporaryDirectory(prefix="trip_split_") as tmpdir:
-        tmp_root = Path(tmpdir)
-        p1_silver, p1_lod, p1_chart, p1_events = _build_split_part_blobs(
-            tmp_root, part1_id, part1_df
-        )
-        p2_silver, p2_lod, p2_chart, p2_events = _build_split_part_blobs(
-            tmp_root, part2_id, part2_df
-        )
-
+    # Compute keys and version before building caches so prebuilt payloads match DB rows.
+    etl_version = current_etl_version()
     part1_silver_key = f"silver/{project_id}/{part1_id}_{part2_id.hex[:8]}.parquet"
     part2_silver_key = f"silver/{project_id}/{part2_id}.parquet"
     part2_lod_key = stage_lod_cache_key(project_id, part2_id)
     part2_chart_key = stage_chart_cache_key(project_id, part2_id)
     part2_events_key = stage_events_cache_key(project_id, part2_id)
 
+    with tempfile.TemporaryDirectory(prefix="trip_split_") as tmpdir:
+        tmp_root = Path(tmpdir)
+        p1_silver, p1_lod, p1_chart, p1_events = _build_split_part_blobs(
+            tmp_root,
+            part1_id,
+            part1_df,
+            silver_object_key=part1_silver_key,
+            etl_version=etl_version,
+        )
+        p2_silver, p2_lod, p2_chart, p2_events = _build_split_part_blobs(
+            tmp_root,
+            part2_id,
+            part2_df,
+            silver_object_key=part2_silver_key,
+            etl_version=etl_version,
+        )
+
     prepared = PreparedSplitArtifacts(
         part1_id=part1_id,
         part2_id=part2_id,
+        etl_version=etl_version,
         source_silver_key=source_silver_key,
         source_trim_start_s=source_trim_start_s,
         source_trim_end_s=source_trim_end_s,
@@ -836,7 +896,7 @@ def persist_prepared_stage(
         project_id=project.id,
         source_type=source_type,
         source_format=resolved_format,
-        etl_version=current_etl_version(),
+        etl_version=prepared.etl_version,
         bronze_sha256=prepared.full_sha256,
         activity_type=resolved_activity,
         external_source_id=external_source_id,
@@ -943,11 +1003,15 @@ def recompute_stage_trim_artifacts(
                 tmp_parquet,
                 trim_start_s=trim_start_s,
                 trim_end_s=trim_end_s,
+                silver_object_key=stage.silver_object_key,
+                etl_version=stage.etl_version,
             )
             chart_gz = build_stage_chart_cache_bytes(
                 tmp_parquet,
                 trim_start_s=trim_start_s,
                 trim_end_s=trim_end_s,
+                silver_object_key=stage.silver_object_key,
+                etl_version=stage.etl_version,
             )
             try:
                 _persist_stage_events_sidecar(
@@ -957,6 +1021,8 @@ def recompute_stage_trim_artifacts(
                     tmp_parquet,
                     trim_start_s=trim_start_s,
                     trim_end_s=trim_end_s,
+                    silver_object_key=stage.silver_object_key,
+                    etl_version=stage.etl_version,
                 )
             except Exception as exc:
                 logger.warning("Failed to rebuild events sidecar for %s: %s", stage.id, exc)
@@ -1043,6 +1109,8 @@ def validate_and_build_stage_lod_cache(
             parquet_path,
             trim_start_s=trim_start_s,
             trim_end_s=trim_end_s,
+            silver_object_key=stage.silver_object_key,
+            etl_version=stage.etl_version,
         )
 
 
@@ -1156,6 +1224,8 @@ def build_stage_geometry_feature(
             lod,
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
+            silver_object_key=stage.silver_object_key,
+            etl_version=stage.etl_version,
         )
     except FileNotFoundError:
         feature = None
@@ -1170,6 +1240,8 @@ def build_stage_geometry_feature(
                     parquet_path,
                     trim_start_s=stage.trim_start_s,
                     trim_end_s=stage.trim_end_s,
+                    silver_object_key=stage.silver_object_key,
+                    etl_version=stage.etl_version,
                 )
                 try:
                     store.put_bytes(lod_key, gz_bytes, content_type="application/gzip")
@@ -1180,6 +1252,8 @@ def build_stage_geometry_feature(
                     lod,
                     trim_start_s=stage.trim_start_s,
                     trim_end_s=stage.trim_end_s,
+                    silver_object_key=stage.silver_object_key,
+                    etl_version=stage.etl_version,
                 )
             if has_trim:
                 trimmed_kpis = query_stage_kpis(
@@ -1250,9 +1324,15 @@ def build_timeline_cache_payload(
     *,
     trim_start_s: float | None,
     trim_end_s: float | None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> bytes:
+    """Serialize stage timeline points into a gzip-compressed cache payload with provenance."""
+    validate_cache_provenance(silver_object_key, etl_version)
     envelope = {
         "v": TIMELINE_CACHE_SCHEMA_VERSION,
+        "silver_object_key": silver_object_key,
+        "etl_version": etl_version,
         "trim_start_s": trim_start_s,
         "trim_end_s": trim_end_s,
         "points": [[pt.cum_dist_m, pt.ts_ms] for pt in points],
@@ -1266,12 +1346,24 @@ def parse_timeline_cache_payload(
     *,
     trim_start_s: float | None,
     trim_end_s: float | None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> list[TelemetryTimelinePointOut] | None:
+    """Decompress and validate a stage timeline cache payload against provenance and trim."""
     try:
         data = json.loads(gzip.decompress(raw_gz_bytes).decode("utf-8"))
         if not isinstance(data, dict) or data.get("v") != TIMELINE_CACHE_SCHEMA_VERSION:
             return None
-        if data.get("trim_start_s") != trim_start_s or data.get("trim_end_s") != trim_end_s:
+        if not cache_provenance_matches(
+            data.get("silver_object_key"),
+            data.get("etl_version"),
+            silver_object_key=silver_object_key,
+            etl_version=etl_version,
+        ):
+            return None
+        if not trim_values_match(data.get("trim_start_s"), trim_start_s):
+            return None
+        if not trim_values_match(data.get("trim_end_s"), trim_end_s):
             return None
         pts = data["points"]
         if not isinstance(pts, list):
@@ -1293,6 +1385,8 @@ def _build_stage_timeline(
             store.get_bytes(cache_key),
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
+            silver_object_key=stage.silver_object_key,
+            etl_version=stage.etl_version,
         )
     except Exception:
         points = None
@@ -1311,7 +1405,11 @@ def _build_stage_timeline(
             store.put_bytes(
                 cache_key,
                 build_timeline_cache_payload(
-                    points, trim_start_s=stage.trim_start_s, trim_end_s=stage.trim_end_s
+                    points,
+                    trim_start_s=stage.trim_start_s,
+                    trim_end_s=stage.trim_end_s,
+                    silver_object_key=stage.silver_object_key,
+                    etl_version=stage.etl_version,
                 ),
                 content_type="application/gzip",
             )
@@ -1365,6 +1463,8 @@ def _load_or_build_stage_chart_profile(
                 store.get_bytes(chart_key),
                 trim_start_s=stage.trim_start_s,
                 trim_end_s=stage.trim_end_s,
+                silver_object_key=stage.silver_object_key,
+                etl_version=stage.etl_version,
             )
         except Exception:
             profile = None
@@ -1386,6 +1486,8 @@ def _load_or_build_stage_chart_profile(
                         trim_start_s=stage.trim_start_s,
                         trim_end_s=stage.trim_end_s,
                         max_points=_DEFAULT_CHART_CACHE_POINTS,
+                        silver_object_key=stage.silver_object_key,
+                        etl_version=stage.etl_version,
                     )
                     store.put_bytes(chart_key, chart_gz, content_type="application/gzip")
                 except Exception:
@@ -1435,6 +1537,8 @@ def _read_stage_events(
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
             summit_names=summit_names,
+            silver_object_key=stage.silver_object_key,
+            etl_version=stage.etl_version,
         )
     except Exception:
         return None
@@ -1480,7 +1584,11 @@ def _load_or_build_stage_events(
         try:
             store.put_bytes(
                 events_key,
-                serialize_stage_events_parquet_bytes(bundle),
+                serialize_stage_events_parquet_bytes(
+                    bundle,
+                    silver_object_key=stage.silver_object_key,
+                    etl_version=stage.etl_version,
+                ),
                 content_type="application/vnd.apache.parquet",
             )
         except Exception:

@@ -30,13 +30,11 @@ def generate_route() -> bytes:
         latitude = 46.58 + 0.045 * progress + 0.003 * math.sin(6 * math.pi * progress)
         longitude = 7.96 + 0.075 * progress + 0.008 * math.sin(4 * math.pi * progress)
         elevation = 1100 + 650 * progress + 90 * math.sin(4 * math.pi * progress)
-        point = ET.SubElement(
-            segment, tag("trkpt"), lat=f"{latitude:.7f}", lon=f"{longitude:.7f}"
-        )
+        point = ET.SubElement(segment, tag("trkpt"), lat=f"{latitude:.7f}", lon=f"{longitude:.7f}")
         ET.SubElement(point, tag("ele")).text = f"{elevation:.2f}"
         ET.SubElement(point, tag("time")).text = (
-            start + timedelta(seconds=5 * index)
-        ).isoformat().replace("+00:00", "Z")
+            (start + timedelta(seconds=5 * index)).isoformat().replace("+00:00", "Z")
+        )
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 

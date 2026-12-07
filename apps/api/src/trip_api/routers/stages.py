@@ -47,7 +47,6 @@ from trip_api.schemas import (
 from trip_api.services import (
     align_project_photos,
     build_stage_chart_cache_bytes,
-    current_etl_version,
     delete_objects_by_prefix,
     get_owned_project,
     get_project_stages,
@@ -369,6 +368,7 @@ def _build_trim_artifacts(
     *,
     trim_start_s: float | None,
     trim_end_s: float | None,
+    etl_version: int,
 ) -> _TrimBuild:
     """Read the stage's Silver, build the trimmed one and its caches, and store the Silver.
 
@@ -383,15 +383,25 @@ def _build_trim_artifacts(
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
     )
+    # Generate the new Silver key first so prebuilt caches stamp the exact committed key.
+    silver_key = f"silver/{stage.project_id}/{stage.id}_{uuid.uuid4().hex[:8]}.parquet"
     events_bytes: bytes | None = None
     with tempfile.TemporaryDirectory(prefix="trip_trim_") as tmpdir:
         tmp_parquet = write_silver_parquet(trimmed_df, Path(tmpdir) / f"{stage.id}.parquet")
         silver_bytes = tmp_parquet.read_bytes()
         lod_gz = build_lod_cache_from_parquet(
-            tmp_parquet, trim_start_s=trim_start_s, trim_end_s=trim_end_s
+            tmp_parquet,
+            trim_start_s=trim_start_s,
+            trim_end_s=trim_end_s,
+            silver_object_key=silver_key,
+            etl_version=etl_version,
         )
         chart_gz = build_stage_chart_cache_bytes(
-            tmp_parquet, trim_start_s=trim_start_s, trim_end_s=trim_end_s
+            tmp_parquet,
+            trim_start_s=trim_start_s,
+            trim_end_s=trim_end_s,
+            silver_object_key=silver_key,
+            etl_version=etl_version,
         )
         events_path = Path(tmpdir) / f"{stage.id}_events.parquet"
         names = current_summit_names()
@@ -402,10 +412,11 @@ def _build_trim_artifacts(
             trim_start_s=trim_start_s,
             trim_end_s=trim_end_s,
             summit_names=names,
+            silver_object_key=silver_key,
+            etl_version=etl_version,
         )
         if events_path.exists() and not names.pending:
             events_bytes = events_path.read_bytes()
-    silver_key = f"silver/{stage.project_id}/{stage.id}_{uuid.uuid4().hex[:8]}.parquet"
     store.put_bytes(silver_key, silver_bytes, content_type="application/vnd.apache.parquet")
     return _TrimBuild(
         summary=summary,
@@ -522,7 +533,11 @@ def update_stage(
         if trim_changed:
             try:
                 trim_build = _build_trim_artifacts(
-                    store, stage, trim_start_s=next_start, trim_end_s=next_end
+                    store,
+                    stage,
+                    trim_start_s=next_start,
+                    trim_end_s=next_end,
+                    etl_version=source_etl_version,
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -706,7 +721,7 @@ def split_stage(
         for following in following_stages:
             following.stage_order += 1
 
-        etl_ver = current_etl_version()
+        etl_ver = prepared.etl_version
         p1_sum = prepared.part1_summary
         stage.name = p1_name
         stage.silver_object_key = prepared.part1_silver_key

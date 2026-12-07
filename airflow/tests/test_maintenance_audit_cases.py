@@ -15,6 +15,7 @@ import pytest
 from sqlalchemy import select
 from trip_airflow.maintenance_audit import (
     ORPHAN_SILVER_MIN_AGE_HOURS,
+    OrphanSweepRefusedError,
     ReconciliationError,
     SilverAuditError,
     reconcile_postgres_and_object_store,
@@ -693,3 +694,181 @@ def test_reconciliation_delete_silver_orphans_enforces_age_and_reference_safety(
     assert object_exists(airflow_harness.store, old_orphan_bronze)
     assert object_exists(airflow_harness.store, old_orphan_output)
     assert object_exists(airflow_harness.store, old_orphan_timeline)
+
+
+def _put_old_silver(harness: AirflowTaskHarness, key: str, *, hours: int = 48) -> None:
+    harness.store.put_bytes(key, b"synthetic silver")
+    ts = (datetime.now(UTC) - timedelta(hours=hours)).timestamp()
+    os.utime(harness.store.resolve_existing_path(key), (ts, ts))
+
+
+def test_silver_sweep_deletes_nothing_when_a_referenced_object_is_missing(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("sweep-missing@example.com")
+    proj = airflow_harness.create_project(user.id, "Sweep Missing")
+    keep = airflow_harness.ingest_sample_stage(proj, name="Kept")
+    gone = airflow_harness.ingest_sample_stage(proj, name="Gone")
+    airflow_harness.store.delete(gone.silver_object_key)
+    orphan = f"silver/{proj.id}/old-orphan.parquet"
+    _put_old_silver(airflow_harness, orphan)
+
+    with airflow_harness.session_factory() as db:
+        with pytest.raises(ReconciliationError, match="missing"):
+            reconcile_postgres_and_object_store(
+                db, airflow_harness.store, delete_silver_orphans=True
+            )
+    assert object_exists(airflow_harness.store, orphan)
+    assert object_exists(airflow_harness.store, keep.silver_object_key)
+
+    with airflow_harness.session_factory() as db:
+        summary = reconcile_postgres_and_object_store(
+            db, airflow_harness.store, delete_silver_orphans=True, fail_on_missing=False
+        )
+    assert summary["deleted_orphans_count"] == 0
+    assert "missing" in summary["deletion_skipped_reason"]
+    assert object_exists(airflow_harness.store, orphan)
+
+
+def test_silver_sweep_refuses_an_empty_reference_set(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    orphans = [f"silver/{uuid.uuid4()}/old-{i}.parquet" for i in range(3)]
+    for key in orphans:
+        _put_old_silver(airflow_harness, key)
+
+    with airflow_harness.session_factory() as db:
+        with pytest.raises(OrphanSweepRefusedError, match="no Stage or library references"):
+            reconcile_postgres_and_object_store(
+                db, airflow_harness.store, delete_silver_orphans=True
+            )
+    assert all(object_exists(airflow_harness.store, key) for key in orphans)
+
+
+def test_silver_sweep_refuses_when_orphans_exceed_the_fraction_cap(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("sweep-fraction@example.com")
+    proj = airflow_harness.create_project(user.id, "Sweep Fraction")
+    airflow_harness.ingest_sample_stage(proj, name="Only referenced stage")
+    orphans = [f"silver/{proj.id}/old-{i}.parquet" for i in range(40)]
+    for key in orphans:
+        _put_old_silver(airflow_harness, key)
+
+    with airflow_harness.session_factory() as db:
+        with pytest.raises(OrphanSweepRefusedError, match="fraction"):
+            reconcile_postgres_and_object_store(
+                db, airflow_harness.store, delete_silver_orphans=True
+            )
+    assert all(object_exists(airflow_harness.store, key) for key in orphans)
+
+
+def test_silver_sweep_small_deployment_deletes_majority_orphans(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("sweep-small@example.com")
+    proj = airflow_harness.create_project(user.id, "Sweep Small")
+    airflow_harness.ingest_sample_stage(proj, name="Only referenced stage")
+    orphans = [f"silver/{proj.id}/old-{i}.parquet" for i in range(2)]
+    for key in orphans:
+        _put_old_silver(airflow_harness, key)
+
+    with airflow_harness.session_factory() as db:
+        summary = reconcile_postgres_and_object_store(
+            db, airflow_harness.store, delete_silver_orphans=True
+        )
+    assert summary["deleted_orphans_count"] == 2
+    assert not any(object_exists(airflow_harness.store, key) for key in orphans)
+
+
+def test_silver_sweep_fraction_ignores_sidecars_in_the_denominator(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("sweep-denominator@example.com")
+    proj = airflow_harness.create_project(user.id, "Sweep Denominator")
+    for i in range(4):
+        airflow_harness.ingest_sample_stage(proj, name=f"Stage {i}")
+    orphans = [f"silver/{proj.id}/old-{i}.parquet" for i in range(24)]
+    for key in orphans:
+        _put_old_silver(airflow_harness, key)
+    for i in range(60):
+        airflow_harness.store.put_bytes(f"silver/{proj.id}/sidecar-{i}.lod.json.gz", b"x")
+
+    with airflow_harness.session_factory() as db:
+        with pytest.raises(OrphanSweepRefusedError, match="fraction"):
+            reconcile_postgres_and_object_store(
+                db, airflow_harness.store, delete_silver_orphans=True
+            )
+    assert all(object_exists(airflow_harness.store, key) for key in orphans)
+
+
+def test_silver_sweep_max_objects_argument_overrides_the_absolute_cap(
+    airflow_harness: AirflowTaskHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("trip_airflow.maintenance_audit.ORPHAN_SWEEP_MAX_OBJECTS", 2)
+    user = airflow_harness.create_user("sweep-override@example.com")
+    proj = airflow_harness.create_project(user.id, "Sweep Override")
+    for i in range(10):
+        airflow_harness.ingest_sample_stage(proj, name=f"Stage {i}")
+    orphans = [f"silver/{proj.id}/old-{i}.parquet" for i in range(3)]
+    for key in orphans:
+        _put_old_silver(airflow_harness, key)
+
+    with airflow_harness.session_factory() as db:
+        summary = reconcile_postgres_and_object_store(
+            db, airflow_harness.store, delete_silver_orphans=True, max_objects=5
+        )
+    assert summary["deleted_orphans_count"] == 3
+
+
+def test_silver_sweep_refuses_when_orphans_exceed_the_absolute_cap(
+    airflow_harness: AirflowTaskHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("trip_airflow.maintenance_audit.ORPHAN_SWEEP_MAX_OBJECTS", 2)
+    user = airflow_harness.create_user("sweep-absolute@example.com")
+    proj = airflow_harness.create_project(user.id, "Sweep Absolute")
+    for i in range(10):
+        airflow_harness.ingest_sample_stage(proj, name=f"Stage {i}")
+    orphans = [f"silver/{proj.id}/old-{i}.parquet" for i in range(3)]
+    for key in orphans:
+        _put_old_silver(airflow_harness, key)
+
+    with airflow_harness.session_factory() as db:
+        with pytest.raises(OrphanSweepRefusedError, match="absolute"):
+            reconcile_postgres_and_object_store(
+                db, airflow_harness.store, delete_silver_orphans=True
+            )
+    assert all(object_exists(airflow_harness.store, key) for key in orphans)
+
+
+def test_silver_sweep_within_caps_still_deletes_old_orphans(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("sweep-ok@example.com")
+    proj = airflow_harness.create_project(user.id, "Sweep OK")
+    for i in range(4):
+        airflow_harness.ingest_sample_stage(proj, name=f"Stage {i}")
+    orphan = f"silver/{proj.id}/old-orphan.parquet"
+    _put_old_silver(airflow_harness, orphan)
+
+    with airflow_harness.session_factory() as db:
+        summary = reconcile_postgres_and_object_store(
+            db, airflow_harness.store, delete_silver_orphans=True
+        )
+    assert summary["deleted_orphans_count"] == 1
+    assert summary["deletion_skipped_reason"] is None
+    assert not object_exists(airflow_harness.store, orphan)
+
+
+@pytest.mark.parametrize("hours", [0, -1])
+def test_silver_sweep_enforces_a_minimum_orphan_age(
+    airflow_harness: AirflowTaskHarness, hours: int
+) -> None:
+    with airflow_harness.session_factory() as db:
+        with pytest.raises(ValueError, match="orphan_min_age_hours"):
+            reconcile_postgres_and_object_store(
+                db,
+                airflow_harness.store,
+                delete_silver_orphans=True,
+                orphan_min_age_hours=hours,
+            )

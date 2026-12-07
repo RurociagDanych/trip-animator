@@ -122,8 +122,11 @@ def _project_with_stage(h: AppHarness) -> uuid.UUID:
 
 
 def _recorded_build_id(h: AppHarness, project_id: uuid.UUID, stage_id: uuid.UUID) -> str | None:
+    stage = _stages(h, project_id)[0]
     bundle = parse_stage_events_parquet_bytes(
-        h.store.get_bytes(stage_events_cache_key(project_id, stage_id))
+        h.store.get_bytes(stage_events_cache_key(project_id, stage_id)),
+        silver_object_key=stage.silver_object_key,
+        etl_version=stage.etl_version,
     )
     assert bundle is not None
     return bundle.summit_names_build_id
@@ -351,10 +354,22 @@ def test_persisting_events_without_a_local_build_drops_the_old_sidecar(
     assert h.store.exists(key)
     with materialize_silver_parquet(h.store, stage) as path:
         _persist_stage_events_sidecar(
-            h.store, project_id, stage_id, path, summit_names=SummitNames.empty(pending=True)
+            h.store,
+            project_id,
+            stage_id,
+            path,
+            summit_names=SummitNames.empty(pending=True),
+            silver_object_key=stage.silver_object_key,
+            etl_version=stage.etl_version,
         )
         assert not h.store.exists(key)
         _persist_stage_events_sidecar(
-            h.store, project_id, stage_id, path, summit_names=_names("2026-11-30")
+            h.store,
+            project_id,
+            stage_id,
+            path,
+            summit_names=_names("2026-11-30"),
+            silver_object_key=stage.silver_object_key,
+            etl_version=stage.etl_version,
         )
     assert _recorded_build_id(h, project_id, stage_id) == "2026-11-30"

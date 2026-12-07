@@ -18,6 +18,11 @@ from trip_telemetry.analytics import (
     snap_photo_pin,
     solve_camera_clock_skew,
 )
+from trip_telemetry.cache_provenance import (
+    cache_provenance_matches,
+    trim_values_match,
+    validate_cache_provenance,
+)
 from trip_telemetry.credits import (
     CINEMATIC_STOP_TRANSITION_SECONDS,
     CREDIT_BASELINE_COST,
@@ -375,6 +380,7 @@ __all__ = [
     "build_silver_dataframe",
     "build_silver_from_strava",
     "build_stage_events_parquet",
+    "cache_provenance_matches",
     "compute_chronological_new_tile_counts",
     "compute_color_legend_stops",
     "compute_max_cluster",
@@ -434,7 +440,9 @@ __all__ = [
     "tile_bounds_wgs84",
     "tile_center_wgs84",
     "tile_key",
+    "trim_values_match",
     "unpack_tile_key",
     "unwrap_longitudes",
+    "validate_cache_provenance",
     "write_silver_parquet",
 ]

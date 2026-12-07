@@ -129,7 +129,9 @@ def test_duckdb_missing_and_corrupt_parquet_files(tmp_path: Path) -> None:
         with pytest.raises(duckdb.Error):
             query_stage_export_points(bad_path)
         with pytest.raises(duckdb.Error):
-            build_lod_cache_from_parquet(bad_path)
+            build_lod_cache_from_parquet(
+                bad_path, silver_object_key="silver/p/bad.parquet", etl_version=1
+            )
 
 
 def test_duckdb_empty_tables_and_missing_columns(tmp_path: Path) -> None:
@@ -152,7 +154,9 @@ def test_duckdb_empty_tables_and_missing_columns(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="No telemetry points found"):
         query_map_geometry(empty_pq, lod="low")
     with pytest.raises(ValueError, match="No telemetry points found"):
-        build_lod_cache_from_parquet(empty_pq)
+        build_lod_cache_from_parquet(
+            empty_pq, silver_object_key="silver/p/empty.parquet", etl_version=1
+        )
 
     valid_pq = write_silver_parquet(df, tmp_path / "valid.parquet")
     with pytest.raises(ValueError, match="Trim window excludes all telemetry points"):
@@ -526,13 +530,38 @@ def test_lod_cache_tuple_parity_export_and_activity_inference(tmp_path: Path) ->
     )
     assert feat_tuple == feat_tp
 
-    gz_from_pts = build_lod_cache_payload(track.points)
-    gz_from_pq = build_lod_cache_from_parquet(pq_path)
-    feat_cached = extract_lod_feature_from_cache(gz_from_pq, "medium")
+    gz_from_pts = build_lod_cache_payload(
+        track.points, silver_object_key="silver/p/s.parquet", etl_version=1
+    )
+    gz_from_pq = build_lod_cache_from_parquet(
+        pq_path, silver_object_key="silver/p/s.parquet", etl_version=1
+    )
+    feat_cached = extract_lod_feature_from_cache(
+        gz_from_pq, "medium", silver_object_key="silver/p/s.parquet", etl_version=1
+    )
     assert feat_cached == feat_tp
-    assert extract_lod_feature_from_cache(gz_from_pts, "low") is not None
-    assert extract_lod_feature_from_cache(gz_from_pq, "medium", trim_start_s=10.0) is None
-    assert extract_lod_feature_from_cache(b"not-gzip", "medium") is None
+    assert (
+        extract_lod_feature_from_cache(
+            gz_from_pts, "low", silver_object_key="silver/p/s.parquet", etl_version=1
+        )
+        is not None
+    )
+    assert (
+        extract_lod_feature_from_cache(
+            gz_from_pq,
+            "medium",
+            trim_start_s=10.0,
+            silver_object_key="silver/p/s.parquet",
+            etl_version=1,
+        )
+        is None
+    )
+    assert (
+        extract_lod_feature_from_cache(
+            b"not-gzip", "medium", silver_object_key="silver/p/s.parquet", etl_version=1
+        )
+        is None
+    )
 
     export_pts = query_stage_export_points(pq_path, trim_start_s=0.0, trim_end_s=100.0)
     assert len(export_pts) == 11
