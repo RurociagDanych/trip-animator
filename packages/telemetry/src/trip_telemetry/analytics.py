@@ -17,6 +17,11 @@ import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 from pydantic import BaseModel, Field
 
+from trip_telemetry.cache_provenance import (
+    cache_provenance_matches,
+    trim_values_match,
+    validate_cache_provenance,
+)
 from trip_telemetry.gpx_parser import EARTH_RADIUS_M, haversine_distance_m
 from trip_telemetry.ref_data import resolve_ref_data_dir
 from trip_telemetry.schemas import (
@@ -741,10 +746,16 @@ def extract_stage_highlights(
     )
 
 
-def serialize_stage_events_parquet_bytes(bundle: StageEventsBundle) -> bytes:
+def serialize_stage_events_parquet_bytes(
+    bundle: StageEventsBundle,
+    *,
+    silver_object_key: str,
+    etl_version: int,
+) -> bytes:
     """Serialize a StageEventsBundle to ZSTD-compressed `_events.parquet` bytes."""
     import io
 
+    validate_cache_provenance(silver_object_key, etl_version)
     rows_type: list[str] = ["bundle"]
     rows_id: list[str] = [bundle.stage_id]
     rows_payload: list[str] = [bundle.model_dump_json()]
@@ -776,6 +787,8 @@ def serialize_stage_events_parquet_bytes(bundle: StageEventsBundle) -> bytes:
     )
     meta = {
         b"events_version": str(EVENTS_SIDECAR_VERSION).encode("utf-8"),
+        b"silver_object_key": json.dumps(silver_object_key).encode("utf-8"),
+        b"etl_version": json.dumps(etl_version).encode("utf-8"),
         b"trim_start_s": json.dumps(bundle.trim_start_s).encode("utf-8"),
         b"trim_end_s": json.dumps(bundle.trim_end_s).encode("utf-8"),
     }
@@ -794,6 +807,8 @@ def build_stage_events_parquet(
     trim_end_s: float | None = None,
     ref_dir: Path | None = None,
     summit_names: SummitNames | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> StageEventsBundle:
     """Compute stage analytics and write `_events.parquet` sidecar to disk."""
     bundle = extract_stage_highlights(
@@ -805,19 +820,14 @@ def build_stage_events_parquet(
         summit_names=summit_names,
     )
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_bytes(serialize_stage_events_parquet_bytes(bundle))
+    output_path.write_bytes(
+        serialize_stage_events_parquet_bytes(
+            bundle,
+            silver_object_key=silver_object_key,
+            etl_version=etl_version,
+        )
+    )
     return bundle
-
-
-def _trim_match(a: Any, b: float | None) -> bool:
-    if a is None and b is None:
-        return True
-    if a is None or b is None:
-        return False
-    try:
-        return math.isclose(float(a), float(b), rel_tol=0.0, abs_tol=1e-6)
-    except (TypeError, ValueError):
-        return False
 
 
 def parse_stage_events_parquet_bytes(
@@ -826,8 +836,10 @@ def parse_stage_events_parquet_bytes(
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
     summit_names: SummitNames | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> StageEventsBundle | None:
-    """Read and validate a `_events.parquet` sidecar payload against expected trim bounds.
+    """Read and validate a `_events.parquet` sidecar payload against Silver provenance and trim.
 
     When `summit_names` has a build, a bundle computed with an older build, or with none, is
     rejected so that the caller recomputes it. A bundle of the same or of a newer build is
@@ -841,13 +853,30 @@ def parse_stage_events_parquet_bytes(
         meta = table.schema.metadata or {}
         if meta.get(b"events_version") != str(EVENTS_SIDECAR_VERSION).encode("utf-8"):
             return None
+        cached_silver_key = (
+            json.loads(meta[b"silver_object_key"].decode("utf-8"))
+            if b"silver_object_key" in meta
+            else None
+        )
+        cached_etl_version = (
+            json.loads(meta[b"etl_version"].decode("utf-8")) if b"etl_version" in meta else None
+        )
+        if not cache_provenance_matches(
+            cached_silver_key,
+            cached_etl_version,
+            silver_object_key=silver_object_key,
+            etl_version=etl_version,
+        ):
+            return None
         cached_start = (
             json.loads(meta[b"trim_start_s"].decode("utf-8")) if b"trim_start_s" in meta else None
         )
         cached_end = (
             json.loads(meta[b"trim_end_s"].decode("utf-8")) if b"trim_end_s" in meta else None
         )
-        if not _trim_match(cached_start, trim_start_s) or not _trim_match(cached_end, trim_end_s):
+        if not trim_values_match(cached_start, trim_start_s) or not trim_values_match(
+            cached_end, trim_end_s
+        ):
             return None
         types = table.column("event_type").to_pylist()
         payloads = table.column("payload_json").to_pylist()
@@ -872,6 +901,8 @@ def read_stage_events_parquet(
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
     summit_names: SummitNames | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> StageEventsBundle | None:
     """Read and validate a `_events.parquet` sidecar file from disk."""
     if not events_path.is_file():
@@ -881,6 +912,8 @@ def read_stage_events_parquet(
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
         summit_names=summit_names,
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
     )
 
 

@@ -16,6 +16,11 @@ import polars as pl
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
+from trip_telemetry.cache_provenance import (
+    cache_provenance_matches,
+    trim_values_match,
+    validate_cache_provenance,
+)
 from trip_telemetry.gpx_parser import (
     compute_unwrapped_bounds,
     haversine_distance_m,
@@ -1236,25 +1241,17 @@ LOD_CACHE_SCHEMA_VERSION = 1
 CHART_CACHE_SCHEMA_VERSION = 1
 
 
-def _trim_values_match(cached_val: Any, expected_val: float | None) -> bool:
-    if cached_val is None and expected_val is None:
-        return True
-    if cached_val is None or expected_val is None:
-        return False
-    try:
-        return math.isclose(float(cached_val), float(expected_val), rel_tol=0.0, abs_tol=1e-6)
-    except (TypeError, ValueError):
-        return False
-
-
 def build_lod_cache_payload(
     points: Sequence[tuple[float, float, int]] | Sequence[TrackPoint],
     *,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
     unwrap_antimeridian: bool = True,
+    silver_object_key: str,
+    etl_version: int,
 ) -> bytes:
     """Serialize all 3 LOD GeoJSON features into a gzip-compressed `.lod.json.gz` envelope."""
+    validate_cache_provenance(silver_object_key, etl_version)
     if not points:
         raise ValueError("Cannot build LOD cache from zero trackpoints")
     first = points[0]
@@ -1270,6 +1267,8 @@ def build_lod_cache_payload(
     )
     envelope = {
         "v": LOD_CACHE_SCHEMA_VERSION,
+        "silver_object_key": silver_object_key,
+        "etl_version": etl_version,
         "trim_start_s": trim_start_s,
         "trim_end_s": trim_end_s,
         "lods": lods,
@@ -1283,17 +1282,26 @@ def parse_lod_cache_payload(
     *,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> dict[str, dict[str, Any]] | None:
-    """Decompress and validate a `.lod.json.gz` envelope against expected trim bounds."""
+    """Decompress and validate a `.lod.json.gz` envelope against Silver provenance and trim."""
     try:
         data = json.loads(gzip.decompress(raw_gz_bytes).decode("utf-8"))
     except Exception:
         return None
     if not isinstance(data, dict) or data.get("v") != LOD_CACHE_SCHEMA_VERSION:
         return None
-    if not _trim_values_match(data.get("trim_start_s"), trim_start_s):
+    if not cache_provenance_matches(
+        data.get("silver_object_key"),
+        data.get("etl_version"),
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
+    ):
         return None
-    if not _trim_values_match(data.get("trim_end_s"), trim_end_s):
+    if not trim_values_match(data.get("trim_start_s"), trim_start_s):
+        return None
+    if not trim_values_match(data.get("trim_end_s"), trim_end_s):
         return None
     lods = data.get("lods") or data.get("lodes")
     if not isinstance(lods, dict):
@@ -1307,12 +1315,16 @@ def extract_lod_feature_from_cache(
     *,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> dict[str, Any] | None:
-    """Return the cached GeoJSON Feature for `lod` if valid and trim-matching, else None."""
+    """Return the cached GeoJSON Feature for `lod` if valid and provenance-matching, else None."""
     lods = parse_lod_cache_payload(
         raw_gz_bytes,
         trim_start_s=trim_start_s,
         trim_end_s=trim_end_s,
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
     )
     if lods is None:
         return None
@@ -1336,8 +1348,11 @@ def build_chart_cache_payload(
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
     max_points: int = 800,
+    silver_object_key: str,
+    etl_version: int,
 ) -> bytes:
     """Serialize precomputed LTTB telemetry chart series into `.chart.json.gz` bytes."""
+    validate_cache_provenance(silver_object_key, etl_version)
     serializable_points: list[dict[str, Any]] = []
     for pt in profile:
         ts_val = pt.get("ts_utc")
@@ -1356,6 +1371,8 @@ def build_chart_cache_payload(
         )
     envelope = {
         "v": CHART_CACHE_SCHEMA_VERSION,
+        "silver_object_key": silver_object_key,
+        "etl_version": etl_version,
         "max_points": max_points,
         "trim_start_s": trim_start_s,
         "trim_end_s": trim_end_s,
@@ -1370,17 +1387,26 @@ def parse_chart_cache_payload(
     *,
     trim_start_s: float | None = None,
     trim_end_s: float | None = None,
+    silver_object_key: str,
+    etl_version: int,
 ) -> list[dict[str, Any]] | None:
-    """Decompress and validate a `.chart.json.gz` envelope against expected trim bounds."""
+    """Decompress and validate a `.chart.json.gz` envelope against Silver provenance and trim."""
     try:
         data = json.loads(gzip.decompress(raw_gz_bytes).decode("utf-8"))
     except Exception:
         return None
     if not isinstance(data, dict) or data.get("v") != CHART_CACHE_SCHEMA_VERSION:
         return None
-    if not _trim_values_match(data.get("trim_start_s"), trim_start_s):
+    if not cache_provenance_matches(
+        data.get("silver_object_key"),
+        data.get("etl_version"),
+        silver_object_key=silver_object_key,
+        etl_version=etl_version,
+    ):
         return None
-    if not _trim_values_match(data.get("trim_end_s"), trim_end_s):
+    if not trim_values_match(data.get("trim_start_s"), trim_start_s):
+        return None
+    if not trim_values_match(data.get("trim_end_s"), trim_end_s):
         return None
     pts = data.get("points")
     if not isinstance(pts, list):

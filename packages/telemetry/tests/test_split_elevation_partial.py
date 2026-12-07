@@ -70,8 +70,19 @@ def test_split_elevation_follows_partial_coverage_like_dbt_fct_splits(tmp_path: 
 def test_events_sidecar_v1_is_rejected_so_stale_zero_split_elevation_is_recomputed(
     tmp_path: Path,
 ) -> None:
-    raw = serialize_stage_events_parquet_bytes(_bundle(tmp_path))
-    assert parse_stage_events_parquet_bytes(raw) is not None
+    raw = serialize_stage_events_parquet_bytes(
+        _bundle(tmp_path),
+        silver_object_key="silver/p/s.parquet",
+        etl_version=1,
+    )
+    assert (
+        parse_stage_events_parquet_bytes(
+            raw,
+            silver_object_key="silver/p/s.parquet",
+            etl_version=1,
+        )
+        is not None
+    )
 
     table = pq.read_table(io.BytesIO(raw))
     meta = dict(table.schema.metadata or {})
@@ -80,4 +91,11 @@ def test_events_sidecar_v1_is_rejected_so_stale_zero_split_elevation_is_recomput
     buf = io.BytesIO()
     pq.write_table(table.replace_schema_metadata(meta), buf)
 
-    assert parse_stage_events_parquet_bytes(buf.getvalue()) is None
+    assert (
+        parse_stage_events_parquet_bytes(
+            buf.getvalue(),
+            silver_object_key="silver/p/s.parquet",
+            etl_version=1,
+        )
+        is None
+    )

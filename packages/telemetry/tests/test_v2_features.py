@@ -431,11 +431,23 @@ def test_signal_cleaning_tiny_track_invariant_teleports_and_enu_rdp(tmp_path: Pa
     assert kpis["distance_m"] == pytest.approx(direct_kpis["distance_m"])
     assert len(manifest_pts) == 12
 
-    chart_gz = build_chart_cache_from_parquet(pq_path, max_points=10)
-    parsed_chart = parse_chart_cache_payload(chart_gz)
+    chart_gz = build_chart_cache_from_parquet(
+        pq_path, max_points=10, silver_object_key="silver/p/clean.parquet", etl_version=1
+    )
+    parsed_chart = parse_chart_cache_payload(
+        chart_gz, silver_object_key="silver/p/clean.parquet", etl_version=1
+    )
     assert parsed_chart is not None
     assert len(parsed_chart) == 10
-    assert parse_chart_cache_payload(chart_gz, trim_start_s=5.0) is None
+    assert (
+        parse_chart_cache_payload(
+            chart_gz,
+            trim_start_s=5.0,
+            silver_object_key="silver/p/clean.parquet",
+            etl_version=1,
+        )
+        is None
+    )
 
     # Local ENU RDP is isotropic at high latitude (70N)
     # 100m lateral excursion at 70N should be preserved with 8m tol and simplified with 200m tol
@@ -510,11 +522,27 @@ def test_analytics_climbs_splits_dwells_peaks_geo_and_color_bins(tmp_path: Path)
 
     events_path = tmp_path / "giau_events.parquet"
     build_stage_events_parquet(
-        pq_path, events_path, stage_id="stage-giau", ref_dir=ref_dir, summit_names=giau_names
+        pq_path,
+        events_path,
+        stage_id="stage-giau",
+        ref_dir=ref_dir,
+        summit_names=giau_names,
+        silver_object_key="silver/p/giau.parquet",
+        etl_version=1,
     )
-    loaded = read_stage_events_parquet(events_path)
+    loaded = read_stage_events_parquet(
+        events_path, silver_object_key="silver/p/giau.parquet", etl_version=1
+    )
     assert loaded is not None and loaded.climbs[0].name == bundle.climbs[0].name
-    assert read_stage_events_parquet(events_path, trim_start_s=10.0) is None
+    assert (
+        read_stage_events_parquet(
+            events_path,
+            trim_start_s=10.0,
+            silver_object_key="silver/p/giau.parquet",
+            etl_version=1,
+        )
+        is None
+    )
 
     sample_dicts = [
         {"grade_pct": -1.0, "speed_mps": 10.0, "hr_bpm": 115, "watts": 120},
