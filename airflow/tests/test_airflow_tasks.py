@@ -1175,7 +1175,7 @@ def _materialize_with_two_stages(
     retire: Any,
     stage_count: int = 2,
 ) -> tuple[dict[str, Any], list[str], _RetiringStore]:
-    """Stage `stage_count` stages, let `retire(engine, store, keys, stage)` race the first download."""
+    """Stage `stage_count` stages and let `retire(engine, store, keys, stage)` race the staging."""
     store = _RetiringStore()
     proj = uuid.uuid4()
     labels = [chr(ord("a") + i) for i in range(stage_count)]
