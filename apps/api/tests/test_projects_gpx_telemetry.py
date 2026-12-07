@@ -1648,3 +1648,101 @@ def test_stage_trim_rejected_when_the_stage_changed_meanwhile_leaves_no_object_b
         row = db.get(Stage, uuid.UUID(stage_id))
         assert row is not None
         assert row.trim_start_s is None and row.trim_end_s is None
+
+
+def _retire_silver_key(harness: AppHarness, stage_id: str, *, repoint: bool) -> None:
+    """Delete the stage's Silver object, optionally moving the row to a copy first."""
+    with harness.session_factory() as other:
+        row = other.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        old_key = row.silver_object_key
+        if repoint:
+            row.silver_object_key = f"silver/{row.project_id}/{row.id}_moved.parquet"
+            harness.store.put_bytes(row.silver_object_key, harness.store.get_bytes(old_key))
+            other.commit()
+        harness.store.delete(old_key)
+
+
+@pytest.mark.parametrize("step", ["bounds_check", "build"])
+@pytest.mark.parametrize("key_changed", [True, False])
+def test_stage_trim_with_a_missing_silver_key_conflicts_only_when_the_key_moved(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    step: str,
+    key_changed: bool,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, f"trim-missing-{step}-{key_changed}@example.com"
+    )
+    quiet_client = TestClient(
+        harness.app, raise_server_exceptions=False, cookies=dict(client.cookies)
+    )
+
+    def retire_then(real: Any) -> Any:
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            _retire_silver_key(harness, stage_id, repoint=key_changed)
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    target = (
+        "get_silver_total_elapsed_s" if step == "bounds_check" else "materialize_silver_parquet"
+    )
+    monkeypatch.setattr(stages_router, target, retire_then(getattr(stages_router, target)))
+
+    response = quiet_client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 60.0, "trim_end_s": 120.0},
+        headers=headers,
+    )
+
+    assert response.status_code == (409 if key_changed else 500)
+
+
+def test_stage_trim_beyond_the_duration_with_a_missing_unchanged_silver_key_stays_422(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "trim-missing-422@example.com"
+    )
+    real = stages_router.get_silver_total_elapsed_s
+
+    def retire_then_measure(*args: Any, **kwargs: Any) -> Any:
+        _retire_silver_key(harness, stage_id, repoint=False)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "get_silver_total_elapsed_s", retire_then_measure)
+
+    response = client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 1_000_000.0},
+        headers=headers,
+    )
+
+    assert response.status_code == 422
+
+
+def test_stage_trim_beyond_the_duration_with_a_moved_silver_key_conflicts(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "trim-moved-409@example.com"
+    )
+    real = stages_router.get_silver_total_elapsed_s
+
+    def move_then_measure(*args: Any, **kwargs: Any) -> Any:
+        _retire_silver_key(harness, stage_id, repoint=True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "get_silver_total_elapsed_s", move_then_measure)
+
+    response = client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 1_000_000.0},
+        headers=headers,
+    )
+
+    assert response.status_code == 409

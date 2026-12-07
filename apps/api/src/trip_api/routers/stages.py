@@ -423,6 +423,19 @@ def _delete_object_quietly(store: ObjectStore, key: str, what: str) -> None:
         logger.warning("Failed to delete %s %s", what, key)
 
 
+def _raise_if_silver_key_changed(db: Session, stage_id: uuid.UUID, source_silver_key: str) -> None:
+    """Raise 409 if the stage no longer points at the Silver key an edit started from.
+
+    A split or replay can retire the key between the edit's snapshot and its read.
+    """
+    current_key = db.scalar(select(Stage.silver_object_key).where(Stage.id == stage_id))
+    if current_key != source_silver_key:
+        raise HTTPException(
+            status_code=409,
+            detail="Stage telemetry changed concurrently; please retry the trim",
+        )
+
+
 def _lock_project_row(db: Session, project_id: uuid.UUID) -> Project | None:
     """Load a project and lock its row with `FOR NO KEY UPDATE`, reading the committed state.
 
@@ -488,7 +501,12 @@ def update_stage(
                 status_code=422, detail="trim_end_s must be greater than trim_start_s"
             )
     if has_next_trim and trim_changed:
-        total_elapsed_s = max(stage.elapsed_seconds, get_silver_total_elapsed_s(store, stage))
+        try:
+            silver_elapsed_s = get_silver_total_elapsed_s(store, stage)
+        except FileNotFoundError:
+            _raise_if_silver_key_changed(db, stage_id, source_silver_key)
+            silver_elapsed_s = stage.elapsed_seconds
+        total_elapsed_s = max(stage.elapsed_seconds, silver_elapsed_s)
         if (next_start is not None and next_start > total_elapsed_s) or (
             next_end is not None and next_end > total_elapsed_s
         ):
@@ -508,14 +526,8 @@ def update_stage(
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
             except FileNotFoundError:
-                # A split or replay can retire the Silver key between the snapshot and the read.
-                current_key = db.scalar(select(Stage.silver_object_key).where(Stage.id == stage_id))
-                if current_key == source_silver_key:
-                    raise
-                raise HTTPException(
-                    status_code=409,
-                    detail="Stage telemetry changed concurrently; please retry the trim",
-                ) from None
+                _raise_if_silver_key_changed(db, stage_id, source_silver_key)
+                raise
 
         locked_project = _lock_project_row(db, project.id)
         if locked_project is None:
