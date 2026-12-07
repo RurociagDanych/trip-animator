@@ -774,8 +774,8 @@ export interface MetricSplitOut {
   distance_m: number;
   elapsed_seconds: number;
   moving_seconds: number;
-  elevation_gain_m: number;
-  elevation_loss_m: number;
+  elevation_gain_m: number | null;
+  elevation_loss_m: number | null;
   avg_speed_mps: number;
   avg_grade_pct: number | null;
   avg_hr_bpm: number | null;
