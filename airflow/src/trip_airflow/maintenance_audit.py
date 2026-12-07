@@ -28,10 +28,8 @@ from trip_object_store import LocalObjectStore, ObjectStore, S3ObjectStore
 
 from trip_airflow.storage_helpers import list_objects_with_mtime
 
-# Derived from the longest in-flight Silver write-to-commit or replay lifecycle in the
-# platform (35 min SILVER_REPLAY_LEASE, 6 h SILVER_REPLAY_BACKOFF_CAP, 2 min IngestJob
-# lease, and sub-minute HTTP upload/trim/split/library-copy writes), plus S3/host clock
-# skew and a same-day incident-forensics margin aligned with the daily maintenance schedule.
+# Exceeds every in-flight Silver lifecycle (35 min replay lease, 6 h replay backoff cap,
+# sub-minute edit writes) with margin for clock skew and the daily schedule.
 ORPHAN_SILVER_MIN_AGE_HOURS = 24
 
 REQUIRED_SILVER_COLUMNS: frozenset[str] = frozenset(
