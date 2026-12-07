@@ -2,31 +2,19 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import hashlib
 import json
 import logging
 import signal
 import sys
-import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 
 import httpx
 from sqlalchemy import select
-from trip_telemetry import (
-    ParsedTrack,
-    build_lod_cache_payload,
-    build_silver_dataframe,
-    build_stage_events_parquet,
-    parse_strava_streams,
-    parse_track_with_timeout,
-    write_silver_parquet,
-)
 from trip_telemetry.operational_events import (
     record_ingest_error,
     record_ingest_outcome,
@@ -42,18 +30,16 @@ from trip_api.credits import (
 )
 from trip_api.db import (
     CreditVoucher,
-    Stage,
     User,
     create_db_engine,
     create_session_factory,
 )
 from trip_api.deps import ensure_utc
 from trip_api.ingest import (
-    clear_silver_replay_failure,
     count_pending_ingest_jobs,
     process_pending_ingest_jobs,
-    record_silver_replay_failure,
-    silver_replay_eligible_clause,
+    replay_silver_stages,
+    select_silver_replay_candidate_ids,
 )
 from trip_api.reaper import build_object_store, reap_expired, run_reap
 from trip_api.remote_renders import (
@@ -64,13 +50,8 @@ from trip_api.remote_renders import (
 from trip_api.render_backends import build_render_backend
 from trip_api.security import hash_password
 from trip_api.services import (
-    build_stage_chart_cache_bytes,
     current_etl_version,
-    stage_chart_cache_key,
-    stage_lod_cache_key,
-    store_stage_events,
 )
-from trip_api.summit_names import current_summit_names
 from trip_api.weather_provider import (
     VisualCrossingProvider,
     WeatherProvider,
@@ -88,6 +69,7 @@ class ReplayReport:
     failed_stages: int
     target_etl_version: int
     dry_run: bool = False
+    dead_lettered_stages: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,27 +122,6 @@ def create_user(
         engine.dispose()
 
 
-def _parse_bronze_for_replay(stage: Stage, bronze_bytes: bytes) -> ParsedTrack:
-    fmt = getattr(stage, "source_format", None) or (
-        "strava" if stage.source_type == "strava" else "gpx"
-    )
-    if fmt == "strava" or stage.source_type == "strava":
-        payload = json.loads(bronze_bytes.decode("utf-8"))
-        activity = payload.get("activity") or {}
-        streams = payload.get("streams") or {}
-        return parse_strava_streams(
-            streams,
-            start_date=activity.get("start_date"),
-            name=str(activity.get("name") or stage.name),
-        )
-    return parse_track_with_timeout(
-        bronze_bytes,
-        format_hint=fmt,
-        filename=stage.bronze_object_key,
-        stitch_tracks=True,
-    )
-
-
 def run_replay_silver(
     settings: Settings | None = None,
     *,
@@ -177,117 +138,25 @@ def run_replay_silver(
     engine = create_db_engine(resolved_url, settings=cfg)
     sf = create_session_factory(engine)
     store = build_object_store(cfg)
-    replayed = 0
-    failed = 0
     try:
         with sf() as db:
-            stmt = select(Stage).where(
-                (Stage.etl_version < target_ver) & silver_replay_eligible_clause(target_ver)
+            stage_ids = select_silver_replay_candidate_ids(
+                db, target_ver, project_id=project_id, stage_id=stage_id
             )
-            if project_id is not None:
-                stmt = stmt.where(Stage.project_id == project_id)
-            if stage_id is not None:
-                stmt = stmt.where(Stage.id == stage_id)
-            stages = list(db.scalars(stmt.order_by(Stage.created_at.asc())).all())
             if dry_run:
                 return ReplayReport(
-                    matched_stages=len(stages),
+                    matched_stages=len(stage_ids),
                     replayed_stages=0,
                     failed_stages=0,
                     target_etl_version=target_ver,
                     dry_run=True,
                 )
-
-            for listed in stages:
-                stage_id_val = listed.id
-                stage = db.scalars(
-                    select(Stage)
-                    .where(Stage.id == stage_id_val, silver_replay_eligible_clause(target_ver))
-                    .with_for_update(skip_locked=True)
-                    .execution_options(populate_existing=True)
-                ).one_or_none()
-                if stage is None:
-                    continue
-                try:
-                    bronze_bytes = store.get_bytes(stage.bronze_object_key)
-                    parsed = _parse_bronze_for_replay(stage, bronze_bytes)
-                    df, summary = build_silver_dataframe(
-                        parsed,
-                        trip_id=str(stage.project_id),
-                        stage_id=str(stage.id),
-                        trim_start_s=stage.trim_start_s,
-                        trim_end_s=stage.trim_end_s,
-                    )
-                    with tempfile.TemporaryDirectory(prefix="trip_replay_") as tmpdir:
-                        p_path = write_silver_parquet(df, Path(tmpdir) / f"{stage.id}.parquet")
-                        store.put_bytes(
-                            stage.silver_object_key,
-                            p_path.read_bytes(),
-                            content_type="application/vnd.apache.parquet",
-                        )
-                        chart_gz = build_stage_chart_cache_bytes(
-                            p_path,
-                            trim_start_s=stage.trim_start_s,
-                            trim_end_s=stage.trim_end_s,
-                        )
-                        store.put_bytes(
-                            stage_chart_cache_key(stage.project_id, stage.id),
-                            chart_gz,
-                            content_type="application/gzip",
-                        )
-                        ev_path = Path(tmpdir) / f"{stage.id}_events.parquet"
-                        names = current_summit_names()
-                        build_stage_events_parquet(
-                            p_path,
-                            ev_path,
-                            stage_id=str(stage.id),
-                            trim_start_s=stage.trim_start_s,
-                            trim_end_s=stage.trim_end_s,
-                            summit_names=names,
-                        )
-                        if ev_path.exists():
-                            store_stage_events(
-                                store, stage.project_id, stage.id, ev_path.read_bytes(), names
-                            )
-                    lod_gz = build_lod_cache_payload(
-                        parsed.points,
-                        trim_start_s=stage.trim_start_s,
-                        trim_end_s=stage.trim_end_s,
-                    )
-                    store.put_bytes(
-                        stage_lod_cache_key(stage.project_id, stage.id),
-                        lod_gz,
-                        content_type="application/gzip",
-                    )
-
-                    stage.etl_version = target_ver
-                    if not stage.bronze_sha256:
-                        stage.bronze_sha256 = hashlib.sha256(bronze_bytes).hexdigest()
-                    stage.point_count = summary.point_count
-                    stage.distance_m = summary.distance_m
-                    stage.elevation_gain_m = summary.elevation_gain_m
-                    stage.elevation_loss_m = summary.elevation_loss_m
-                    stage.moving_seconds = summary.moving_seconds
-                    stage.elapsed_seconds = summary.elapsed_seconds
-                    stage.min_lat = summary.min_lat
-                    stage.max_lat = summary.max_lat
-                    stage.min_lon = summary.min_lon
-                    stage.max_lon = summary.max_lon
-                    clear_silver_replay_failure(stage)
-                    db.commit()
-                    replayed += 1
-                except Exception as exc:
-                    db.rollback()
-                    logger.warning("Replay failed for stage %s: %s", stage_id_val, exc)
-                    failed += 1
-                    record_silver_replay_failure(
-                        db, stage_id_val, exc, target_etl_version=target_ver
-                    )
-
+            summary = replay_silver_stages(db, store, stage_ids, target_etl_version=target_ver)
             return ReplayReport(
-                matched_stages=len(stages),
-                replayed_stages=replayed,
-                failed_stages=failed,
+                matched_stages=summary.candidate_count,
+                replayed_stages=summary.replayed_count,
+                failed_stages=summary.failed_count,
+                dead_lettered_stages=summary.dead_lettered_count,
                 target_etl_version=target_ver,
                 dry_run=False,
             )
@@ -758,6 +627,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "matched_stages": rep.matched_stages,
                         "replayed_stages": rep.replayed_stages,
                         "failed_stages": rep.failed_stages,
+                        "dead_lettered_stages": rep.dead_lettered_stages,
                         "target_etl_version": rep.target_etl_version,
                         "dry_run": rep.dry_run,
                     }
@@ -766,7 +636,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(
                 f"Replay complete (dry_run={rep.dry_run}): matched={rep.matched_stages} "
-                f"replayed={rep.replayed_stages} failed={rep.failed_stages}"
+                f"replayed={rep.replayed_stages} failed={rep.failed_stages} "
+                f"dead_lettered={rep.dead_lettered_stages}"
             )
         return 0 if rep.failed_stages == 0 else 1
 

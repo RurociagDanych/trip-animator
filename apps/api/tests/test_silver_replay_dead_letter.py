@@ -6,12 +6,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
+import trip_api.ingest as ingest
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
 from sqlalchemy import inspect, select
 from trip_api.cli import run_replay_silver
 from trip_api.db import AuditEvent, Project, Stage, create_db_engine
 from trip_api.ingest import SILVER_REPLAY_MAX_ATTEMPTS, replay_outdated_silver_stages
+from trip_api.services import stage_chart_cache_key, stage_lod_cache_key
 
 if TYPE_CHECKING:
     from conftest import AppHarness
@@ -26,8 +28,10 @@ def _seed(
     poisoned: int,
     valid: int,
     gpx: bytes,
+    trim_end_s: float | None = None,
+    warnings: list[dict[str, object]] | None = None,
 ) -> tuple[list[uuid.UUID], list[uuid.UUID]]:
-    """Create poisoned stages first (oldest) and valid stages after them."""
+    # Poisoned stages come first (oldest) so they sit at the head of the queue.
     user = h.create_user("replay@example.test")
     bad_ids: list[uuid.UUID] = []
     good_ids: list[uuid.UUID] = []
@@ -56,6 +60,8 @@ def _seed(
                     bronze_sha256="x" * 64,
                     point_count=0,
                     distance_m=0.0,
+                    trim_end_s=trim_end_s,
+                    warnings_json=warnings or [],
                     created_at=_EPOCH + timedelta(seconds=i),
                 )
             )
@@ -206,6 +212,93 @@ def test_each_stage_is_committed_before_the_next_one_runs(
     assert "OSError" in (failed.silver_replay_last_error or "")
 
 
+def test_partial_write_never_leaves_silver_ahead_of_the_database(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    silver_key = _stage(harness, sid).silver_object_key
+    harness.store.put_bytes(silver_key, b"OLD-SILVER", content_type="application/octet-stream")
+
+    def failing_chart(*args: object, **kwargs: object) -> bytes:
+        raise ValueError("deterministic chart failure")
+
+    monkeypatch.setattr(ingest, "build_stage_chart_cache_bytes", failing_chart)
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_dead_lettered_at is not None
+    assert stage.etl_version == 0
+    assert harness.store.get_bytes(silver_key) == b"OLD-SILVER"
+
+
+def test_dag_and_cli_replay_produce_identical_results(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    split = [{"code": "vault_canonical_excluded_split_segment"}]
+    _, (dag_id, cli_id) = _seed(
+        harness, poisoned=0, valid=2, gpx=sample_gpx, trim_end_s=90, warnings=split
+    )
+
+    with harness.session_factory() as db:
+        replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET, batch_size=1)
+    assert _stage(harness, dag_id).etl_version == TARGET
+    assert _stage(harness, cli_id).etl_version == 0
+    run_replay_silver(
+        harness.settings,
+        stage_id=cli_id,
+        target_etl_version=TARGET,
+        database_url=harness.settings.database_url,
+    )
+
+    dag, cli = _stage(harness, dag_id), _stage(harness, cli_id)
+    for column in (
+        "etl_version",
+        "bronze_sha256",
+        "point_count",
+        "distance_m",
+        "elevation_gain_m",
+        "moving_seconds",
+        "elapsed_seconds",
+        "has_timestamps",
+        "min_lat",
+        "max_lat",
+        "min_lon",
+        "max_lon",
+        "warnings_json",
+        "source_format",
+    ):
+        assert getattr(dag, column) == getattr(cli, column), column
+    assert split[0] in cli.warnings_json
+    for key_of in (stage_lod_cache_key, stage_chart_cache_key):
+        dag_cache = harness.store.get_bytes(key_of(dag.project_id, dag.id))
+        cli_cache = harness.store.get_bytes(key_of(cli.project_id, cli.id))
+        assert dag_cache == cli_cache
+
+
+def test_stages_before_a_hard_crash_stay_committed(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, good_ids = _seed(harness, poisoned=0, valid=3, gpx=sample_gpx)
+    crashing_key = _stage(harness, good_ids[2]).silver_object_key
+    real_put = harness.store.put_bytes
+    seen_by_other_session: list[int] = []
+
+    def crashing_put(key: str, data: bytes, **kwargs: object) -> None:
+        if key == crashing_key:
+            seen_by_other_session.extend(_stage(harness, sid).etl_version for sid in good_ids[:2])
+            raise KeyboardInterrupt
+        real_put(key, data, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness.store, "put_bytes", crashing_put)
+    with pytest.raises(KeyboardInterrupt), harness.session_factory() as db:
+        replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert seen_by_other_session == [TARGET, TARGET]
+    assert _stage(harness, good_ids[2]).etl_version == 0
+
+
 def test_cli_replay_uses_same_attempt_accounting(harness: AppHarness, sample_gpx: bytes) -> None:
     bad_ids, good_ids = _seed(harness, poisoned=1, valid=1, gpx=sample_gpx)
 
@@ -223,6 +316,99 @@ def test_cli_replay_uses_same_attempt_accounting(harness: AppHarness, sample_gpx
         harness.settings, target_etl_version=TARGET, database_url=harness.settings.database_url
     )
     assert report.matched_stages == 0
+
+
+def test_cli_replay_skips_stage_already_at_target_version(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (first, second) = _seed(harness, poisoned=0, valid=2, gpx=sample_gpx)
+    real_get = harness.store.get_bytes
+    calls: list[str] = []
+
+    def get_and_finish_second(key: str, *args: object, **kwargs: object) -> bytes:
+        calls.append(key)
+        if len(calls) == 1:
+            with harness.session_factory() as other:
+                other_stage = other.get(Stage, second)
+                assert other_stage is not None
+                other_stage.etl_version = TARGET
+                other.commit()
+        return real_get(key, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness.store, "get_bytes", get_and_finish_second)
+    monkeypatch.setattr("trip_api.cli.build_object_store", lambda _cfg: harness.store)
+    report = run_replay_silver(
+        harness.settings, target_etl_version=TARGET, database_url=harness.settings.database_url
+    )
+
+    assert report.replayed_stages == 1
+    assert len(calls) == 1
+    assert _stage(harness, first).etl_version == TARGET
+
+
+def test_cli_replay_selects_stage_without_bronze_hash(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    with harness.session_factory() as db:
+        stage = db.get(Stage, sid)
+        assert stage is not None
+        stage.etl_version = TARGET
+        stage.bronze_sha256 = None
+        db.commit()
+
+    report = run_replay_silver(
+        harness.settings, target_etl_version=TARGET, database_url=harness.settings.database_url
+    )
+
+    assert report.replayed_stages == 1
+    assert _stage(harness, sid).bronze_sha256 is not None
+
+
+def test_cli_replay_survives_stage_deleted_after_listing(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (bad,), (doomed, last) = _seed(harness, poisoned=1, valid=2, gpx=sample_gpx)
+    real_get = harness.store.get_bytes
+
+    def get_and_delete_doomed(key: str, *args: object, **kwargs: object) -> bytes:
+        with harness.session_factory() as other:
+            row = other.get(Stage, doomed)
+            if row is not None:
+                other.delete(row)
+                other.commit()
+        return real_get(key, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness.store, "get_bytes", get_and_delete_doomed)
+    monkeypatch.setattr("trip_api.cli.build_object_store", lambda _cfg: harness.store)
+    report = run_replay_silver(
+        harness.settings, target_etl_version=TARGET, database_url=harness.settings.database_url
+    )
+
+    assert report.failed_stages == 1
+    assert report.replayed_stages == 1
+    assert _stage(harness, last).etl_version == TARGET
+    assert _stage(harness, bad).silver_replay_attempts == 1
+
+
+def test_cli_replay_reports_and_audits_dead_lettered_stages(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
+    reports = [
+        run_replay_silver(
+            harness.settings, target_etl_version=TARGET, database_url=harness.settings.database_url
+        )
+        for _ in range(SILVER_REPLAY_MAX_ATTEMPTS)
+    ]
+
+    assert [r.dead_lettered_stages for r in reports] == [0, 0, 1]
+    with harness.session_factory() as db:
+        summaries = db.scalars(
+            select(AuditEvent).where(AuditEvent.event_type == "platform.silver_replayed")
+        ).all()
+    assert len(summaries) == 1
+    assert summaries[0].metadata_json["dead_lettered_count"] == 1
 
 
 def test_migration_adds_and_drops_replay_columns(
