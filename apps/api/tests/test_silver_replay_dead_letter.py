@@ -13,7 +13,7 @@ from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
 from botocore.exceptions import ClientError, EndpointConnectionError
 from sqlalchemy import inspect, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, IntegrityError, InterfaceError, OperationalError
 from trip_api.cli import main as cli_main
 from trip_api.cli import run_replay_silver
 from trip_api.db import AuditEvent, Project, Stage, create_db_engine
@@ -521,6 +521,25 @@ def test_error_while_applying_the_result_is_counted_without_partial_row_state(
     assert stage.silver_replay_attempts == 1
 
 
+def test_database_outage_while_applying_the_result_is_deferred_not_counted(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+
+    def flush_fails(stage: Stage, artifacts: object, *, target_etl_version: int) -> None:
+        raise OperationalError("UPDATE stages", {}, Exception("server closed the connection"))
+
+    monkeypatch.setattr(ingest, "_apply_stage_artifacts", flush_fails)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    stage = _stage(harness, sid)
+    assert stats["deferred_count"] == 1
+    assert stats["failed_count"] == 0
+    assert stage.silver_replay_attempts == 0
+    assert stage.silver_replay_next_attempt_at is not None
+
+
 def _break_object_store(
     monkeypatch: pytest.MonkeyPatch, harness: AppHarness, calls: list[str] | None = None
 ) -> None:
@@ -624,6 +643,10 @@ def test_backoff_doubles_from_five_minutes_up_to_six_hours() -> None:
         (ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"), True),
         (EndpointConnectionError(endpoint_url="http://s3.invalid"), True),
         (OperationalError("SELECT 1", {}, Exception("server closed the connection")), True),
+        (InterfaceError("SELECT 1", {}, Exception("connection already closed")), True),
+        (DBAPIError("SELECT 1", {}, Exception("gone"), connection_invalidated=True), True),
+        (DBAPIError("SELECT 1", {}, Exception("bad statement")), False),
+        (IntegrityError("INSERT", {}, Exception("duplicate key")), False),
         (FileNotFoundError("missing bronze"), False),
         (ValueError("bad payload"), False),
         (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), False),

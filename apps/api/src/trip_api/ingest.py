@@ -17,7 +17,7 @@ from typing import Any, Literal
 import httpx
 from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import ColumnElement, case, select
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 from trip_object_store import ObjectStore
 from trip_telemetry import (
@@ -1048,14 +1048,27 @@ def silver_replay_backoff(deferrals: int) -> timedelta:
 def is_infrastructure_error(exc: BaseException) -> bool:
     """Return whether an error in a read or write phase is an outage rather than bad data.
 
+    Database errors count when the connection is the problem (`OperationalError`,
+    `InterfaceError`, an invalidated connection); `IntegrityError` and other statement errors
+    are data errors.
+
     A missing Bronze object is permanent and therefore not infrastructure, even though
     `FileNotFoundError` is an `OSError`.
     """
     if isinstance(exc, FileNotFoundError):
         return False
+    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+        return True
     return isinstance(
         exc,
-        (OSError, BotoCoreError, ClientError, httpx.TransportError, OperationalError),
+        (
+            OSError,
+            BotoCoreError,
+            ClientError,
+            httpx.TransportError,
+            OperationalError,
+            InterfaceError,
+        ),
     )
 
 
@@ -1257,6 +1270,11 @@ def _defer_stage(
     Returns False without touching the row when our lease is gone: an expired runner would
     otherwise refund the attempt of the runner that took the stage over and clear its lease.
     A dead-lettered stage is left alone for the same reason.
+
+    If the database itself is down here, the deferral cannot be recorded: the lease stays
+    until it expires and the attempt stays counted. That is the same outcome as a crash, so
+    repeated database outages can still dead-letter a stage as `ReplayInterrupted`; an
+    operator clears it with `--include-dead-lettered`.
     """
     stage = _lock_stage(db, stage_id)
     if stage is None or not _holds_lease(stage, leased) or stage.silver_replay_dead_lettered_at:
@@ -1461,6 +1479,8 @@ def replay_one_stage(
             with db.begin_nested():
                 _apply_stage_artifacts(locked, artifacts, target_etl_version=target_etl_version)
         except Exception as exc:
+            if is_infrastructure_error(exc):
+                raise
             logger.warning("Applying the replay of stage %s failed: %s", stage_id, exc)
             dead_lettered = _record_failure_locked(
                 locked,
