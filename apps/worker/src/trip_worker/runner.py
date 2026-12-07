@@ -1858,6 +1858,9 @@ def _finalize_chunked_job(
                     )
                 conn.commit()
                 _delete_blob_best_effort(store, chunk_manifest_key(job.id))
+                if row is None and is_job_cancelled(conn, job_id=job.id):
+                    # Cancelled or deleted mid-finalize: no failure to audit or refund.
+                    return ("cancelled", False)
                 record_audit_event(
                     conn,
                     user_id=job.owner_user_id,
@@ -2021,7 +2024,7 @@ def _process_claimed_chunk(
                 if row is None:
                     conn.commit()
                     if is_job_cancelled(conn, job_id=chunk.render_job_id):
-                        store.delete(chunk_key)
+                        _delete_blob_best_effort(store, chunk_key)
                         return ("cancelled", None)
                     return ("lost_lease", None)
 
@@ -2655,8 +2658,8 @@ def _run_claimed_job_in_lease(
             )
             if not committed:
                 if is_job_cancelled(conn, job_id=job.id):
-                    store.delete(output_key)
-                    store.delete(thumbnail_key)
+                    _delete_blob_best_effort(store, output_key)
+                    _delete_blob_best_effort(store, thumbnail_key)
                     return "cancelled"
                 logger.warning(
                     "Lost lease/fencing token for job %s (attempt=%d) before commit",
