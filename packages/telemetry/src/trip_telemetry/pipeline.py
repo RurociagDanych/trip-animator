@@ -8,12 +8,14 @@ import math
 import struct
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import polars as pl
 import pyarrow as pa  # type: ignore[import-untyped]
+import pyarrow.compute as pc  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 
 from trip_telemetry.gpx_parser import (
@@ -934,6 +936,71 @@ def write_silver_parquet(df: pl.DataFrame, output_path: Path) -> Path:
 
     pq.write_table(table, output_path, compression="zstd")
     return output_path
+
+
+def _is_string_arrow_type(arrow_type: pa.DataType) -> bool:
+    return bool(
+        pa.types.is_string(arrow_type)
+        or pa.types.is_large_string(arrow_type)
+        or pa.types.is_string_view(arrow_type)
+    )
+
+
+def rewrite_silver_parquet_ids(
+    parquet_bytes: bytes,
+    *,
+    trip_id: str,
+    stage_id: str,
+) -> bytes:
+    """Return Silver Parquet bytes with trip_id and stage_id normalized to the target IDs."""
+    if not trip_id or not stage_id:
+        raise ValueError("trip_id and stage_id must be non-empty strings")
+
+    pf = pq.ParquetFile(BytesIO(parquet_bytes))
+    schema = pf.schema_arrow
+    trip_indices = schema.get_all_field_indices("trip_id")
+    stage_indices = schema.get_all_field_indices("stage_id")
+
+    if (
+        len(trip_indices) == 1
+        and len(stage_indices) == 1
+        and _is_string_arrow_type(schema.field(trip_indices[0]).type)
+        and _is_string_arrow_type(schema.field(stage_indices[0]).type)
+    ):
+        id_table = pf.read(columns=["trip_id", "stage_id"])
+        if id_table.num_rows == 0:
+            return parquet_bytes
+        trip_col = id_table.column("trip_id")
+        stage_col = id_table.column("stage_id")
+        # Check null_count explicitly because pc.all defaults to skip_nulls=True.
+        if (
+            trip_col.null_count == 0
+            and stage_col.null_count == 0
+            and pc.all(pc.equal(trip_col, trip_id)).as_py() is True
+            and pc.all(pc.equal(stage_col, stage_id)).as_py() is True
+        ):
+            return parquet_bytes
+
+    table = pf.read()
+    num_rows = table.num_rows
+    for col_name, target_value in (("trip_id", trip_id), ("stage_id", stage_id)):
+        indices = table.schema.get_all_field_indices(col_name)
+        if len(indices) > 1:
+            raise ValueError(f"Silver Parquet contains duplicate {col_name!r} columns")
+        if not indices:
+            field = pa.field(col_name, pa.large_string(), nullable=True)
+            arr = pa.repeat(pa.scalar(target_value, type=pa.large_string()), num_rows)
+            table = table.append_column(field, arr)
+        else:
+            idx = indices[0]
+            field = table.schema.field(idx)
+            target_type = field.type if _is_string_arrow_type(field.type) else pa.large_string()
+            arr = pa.repeat(pa.scalar(target_value, type=target_type), num_rows)
+            table = table.set_column(idx, field.with_type(target_type), arr)
+
+    buf = BytesIO()
+    pq.write_table(table, buf, compression="zstd")
+    return buf.getvalue()
 
 
 def _to_local_enu_coords(

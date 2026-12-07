@@ -20,6 +20,7 @@ from trip_object_store import GOLD_DUCKDB_KEY, ObjectStore, S3ObjectStore
 from trip_telemetry import (
     DbtBuildError,
     SummitNamesLoader,
+    rewrite_silver_parquet_ids,
     run_dbt_gold_build,
     summit_names_loader,
 )
@@ -28,6 +29,7 @@ from trip_airflow.runtime import resolve_gold_output_dir
 
 _PARITY_TOLERANCE = 1e-6
 _MANIFEST_FILE = ".silver_cache_manifest.json"
+_MANIFEST_FORMAT_VERSION = "v2"
 logger = logging.getLogger(__name__)
 
 
@@ -90,6 +92,17 @@ def discover_silver_parquets(db: Session) -> dict[str, int]:
     }
 
 
+def _write_staged_parquet_atomic(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # Temp name does not end with .parquet so dbt globs never pick up a partial write.
+    tmp_path = dest.with_name(f".{dest.name}.tmp.{uuid.uuid4().hex}")
+    try:
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, dest)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 def _sync_silver_cache_deltas(
     store: ObjectStore,
     refs: list[SilverParquetRef],
@@ -133,12 +146,19 @@ def _sync_silver_cache_deltas(
 
     for ref, rel_path, dest in staged_targets:
         tok = tokens.get(ref.key, "")
-        manifest_val = f"{ref.key}|{tok}" if tok and tok != "unknown" else ""
+        manifest_val = (
+            f"{_MANIFEST_FORMAT_VERSION}|{ref.key}|{tok}" if tok and tok != "unknown" else ""
+        )
         if manifest_val and prev_manifest.get(rel_path) == manifest_val and dest.is_file():
             reused += 1
         else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(store.get_bytes(ref.key))
+            raw_silver = store.get_bytes(ref.key)
+            staged_silver = rewrite_silver_parquet_ids(
+                raw_silver,
+                trip_id=ref.project_id,
+                stage_id=ref.stage_id,
+            )
+            _write_staged_parquet_atomic(dest, staged_silver)
             downloaded += 1
         new_manifest[rel_path] = manifest_val
 
