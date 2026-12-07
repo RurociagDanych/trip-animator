@@ -21,11 +21,16 @@ from trip_api.services import (
     stage_chart_cache_key,
     stage_events_cache_key,
     stage_lod_cache_key,
+    stage_timeline_cache_key,
     write_audit_event,
 )
 from trip_object_store import LocalObjectStore, ObjectStore, S3ObjectStore
 
 from trip_airflow.storage_helpers import list_objects_with_mtime
+
+# Exceeds every in-flight Silver lifecycle (35 min replay lease, 6 h replay backoff cap,
+# sub-minute edit writes) with margin for clock skew and the daily schedule.
+ORPHAN_SILVER_MIN_AGE_HOURS = 24
 
 REQUIRED_SILVER_COLUMNS: frozenset[str] = frozenset(
     {
@@ -101,7 +106,8 @@ def reconcile_postgres_and_object_store(
     *,
     dry_run: bool = False,
     delete_orphans: bool = False,
-    orphan_min_age_hours: int = 24,
+    delete_silver_orphans: bool = False,
+    orphan_min_age_hours: int = ORPHAN_SILVER_MIN_AGE_HOURS,
     fail_on_missing: bool = True,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -115,6 +121,8 @@ def reconcile_postgres_and_object_store(
     stages = list(db.scalars(select(Stage)).all())
     render_jobs = list(db.scalars(select(RenderJob)).all())
     render_chunks = list(db.scalars(select(RenderJobChunk)).all())
+    stages_checked = len(stages)
+    render_jobs_checked = len(render_jobs)
 
     expected_bronze = {s.bronze_object_key for s in stages if s.bronze_object_key}
     expected_silver = {s.silver_object_key for s in stages if s.silver_object_key}
@@ -134,6 +142,7 @@ def reconcile_postgres_and_object_store(
         expected_sidecars.add(stage_lod_cache_key(s.project_id, s.id))
         expected_sidecars.add(stage_chart_cache_key(s.project_id, s.id))
         expected_sidecars.add(stage_events_cache_key(s.project_id, s.id))
+        expected_sidecars.add(stage_timeline_cache_key(s.project_id, s.id))
 
     expected_outputs: set[str] = set()
     required_render_keys: set[str] = set()
@@ -157,6 +166,9 @@ def reconcile_postgres_and_object_store(
         if ch.chunk_object_key:
             expected_outputs.add(ch.chunk_object_key)
 
+    # Release the read transaction before listing or deleting objects in ObjectStore.
+    db.rollback()
+
     actual_bronze = list_objects_with_mtime(store, prefix="bronze/")
     actual_silver = list_objects_with_mtime(store, prefix="silver/")
     actual_outputs = list_objects_with_mtime(store, prefix="outputs/")
@@ -171,7 +183,9 @@ def reconcile_postgres_and_object_store(
     for key in sorted(actual_silver.keys()):
         if key in expected_silver or key in expected_sidecars:
             continue
-        if key.endswith((".lod.json.gz", ".chart.json.gz")):
+        if key.endswith((".lod.json.gz", ".chart.json.gz")) or (
+            ".timeline." in key and key.endswith(".json.gz")
+        ):
             orphaned_lod.append(key)
         else:
             orphaned_silver.append(key)
@@ -185,13 +199,18 @@ def reconcile_postgres_and_object_store(
     deleted_orphans_count = 0
     skipped_recent_orphans_count = 0
 
-    if delete_orphans and not dry_run:
-        orphan_candidates: list[tuple[str, datetime | None]] = (
-            [(k, actual_bronze[k]) for k in orphaned_bronze]
-            + [(k, actual_silver[k]) for k in orphaned_silver]
-            + [(k, actual_silver[k]) for k in orphaned_lod]
-            + [(k, actual_outputs[k]) for k in orphaned_outputs]
-        )
+    if not dry_run and (delete_orphans or delete_silver_orphans):
+        if delete_orphans:
+            orphan_candidates: list[tuple[str, datetime | None]] = (
+                [(k, actual_bronze[k]) for k in orphaned_bronze]
+                + [(k, actual_silver[k]) for k in orphaned_silver]
+                + [(k, actual_silver[k]) for k in orphaned_lod]
+                + [(k, actual_outputs[k]) for k in orphaned_outputs]
+            )
+        else:
+            orphan_candidates = [
+                (k, actual_silver[k]) for k in orphaned_silver if k.endswith(".parquet")
+            ]
         for key, mtime in orphan_candidates:
             if orphan_min_age_hours == 0:
                 eligible = True
@@ -214,8 +233,8 @@ def reconcile_postgres_and_object_store(
     )
 
     summary: dict[str, Any] = {
-        "stages_checked": len(stages),
-        "render_jobs_checked": len(render_jobs),
+        "stages_checked": stages_checked,
+        "render_jobs_checked": render_jobs_checked,
         "missing_bronze": missing_bronze,
         "missing_silver": missing_silver,
         "missing_render": missing_render,

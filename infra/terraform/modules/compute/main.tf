@@ -1047,7 +1047,17 @@ resource "aws_ecs_task_definition" "dbt" {
       command = [
         "python",
         "-c",
-        "from trip_airflow.dbt_gold import discover_silver_parquets, materialize_gold_marts, publish_gold_duckdb, validate_gold_marts; from trip_airflow.runtime import open_runtime; rt = open_runtime().__enter__(); disc = discover_silver_parquets(rt.store); res = materialize_gold_marts(rt.store, gold_key=rt.settings.gold_s3_key) if disc.get('silver_count', 0) > 0 else None; validate_gold_marts(expected_stage_count=res['silver_count']) if res else None; publish_gold_duckdb(rt.store, key=rt.settings.gold_s3_key) if res else None",
+        join("\n", [
+          "from trip_airflow.dbt_gold import discover_silver_parquets, materialize_gold_marts, publish_gold_duckdb, validate_gold_marts",
+          "from trip_airflow.runtime import open_runtime",
+          "with open_runtime() as rt:",
+          "    with rt.session_factory() as db:",
+          "        disc = discover_silver_parquets(db)",
+          "        res = materialize_gold_marts(db, rt.store, gold_key=rt.settings.gold_s3_key) if disc.get('silver_count', 0) > 0 else None",
+          "    if res:",
+          "        validate_gold_marts(expected_stage_count=res['silver_count'])",
+          "        publish_gold_duckdb(rt.store, key=rt.settings.gold_s3_key)",
+        ]),
       ]
 
       linuxParameters = {
