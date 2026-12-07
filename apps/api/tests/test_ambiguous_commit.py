@@ -98,10 +98,11 @@ def test_replay_with_unreadable_commit_outcome_keeps_both_silver_objects(
     _lose_ack_of_silver_swap(monkeypatch, sid, old_key, break_post_commit_reads)
 
     with harness.session_factory() as db:
-        ingest.replay_one_stage(db, harness.store, sid, target_etl_version=TARGET)
+        result = ingest.replay_one_stage(db, harness.store, sid, target_etl_version=TARGET)
 
     break_post_commit_reads.clear()
     after = _stage(harness, sid)
+    assert result.outcome == "deferred"
     assert harness.store.exists(old_key)
     assert harness.store.exists(after.silver_object_key)
 

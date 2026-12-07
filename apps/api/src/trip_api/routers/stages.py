@@ -610,6 +610,8 @@ def update_stage(
             outcome = resolve_failed_commit(
                 db, stage_id, new_silver_key=trim_build.silver_key, error=exc
             )
+            # An UNKNOWN outcome keeps the new Silver; if the commit landed, caches still carry the
+            # old provenance stamp and rebuild on the next read.
             if outcome is CommitOutcome.UNKNOWN:
                 trim_build = None
             if outcome is not CommitOutcome.COMMITTED:
