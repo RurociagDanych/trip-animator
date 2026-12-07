@@ -1663,7 +1663,7 @@ def test_postgres_silver_replay_holds_the_row_lock_while_writing_objects(
     try:
         Base.metadata.create_all(engine)
         sf = sessionmaker(engine, expire_on_commit=False)
-        _, stage_id = _seed_replay_stage(sf, store, email="writelock@example.test")
+        project_id, stage_id = _seed_replay_stage(sf, store, email="writelock@example.test")
 
         def delete_stage() -> None:
             with sf() as other:
@@ -1696,6 +1696,7 @@ def test_postgres_silver_replay_holds_the_row_lock_while_writing_objects(
         with sf() as db:
             assert db.get(Stage, stage_id) is None
         assert not store.exists(f"silver/{stage_id}.parquet")
+        assert list(store.iter_objects(f"silver/{project_id}/{stage_id}")) == []
     finally:
         engine.dispose()
 
@@ -1800,6 +1801,7 @@ def test_postgres_stage_edit_waits_for_the_silver_replay_row_lock(
     with sf() as db:
         row = db.get(Stage, uuid.UUID(stage_id))
         assert row is not None
+        initial_silver = row.silver_object_key
         row.etl_version = 0
         db.commit()
 
@@ -1864,6 +1866,78 @@ def test_postgres_stage_edit_waits_for_the_silver_replay_row_lock(
         assert row.etl_version == 50
         assert row.trim_start_s is None
         live_silver = row.silver_object_key
+        assert live_silver != initial_silver
+    silver_objects = {
+        info.key
+        for info in store.iter_objects(f"silver/{project_id}/")
+        if info.key.endswith(".parquet") and not info.key.endswith("_events.parquet")
+    }
+    assert silver_objects == {live_silver}
+
+
+def test_postgres_same_version_replay_and_concurrent_trim_serialize_and_conflict(
+    pg_app_factory: Any, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from trip_api.ingest import replay_one_stage
+    from trip_api.services import current_etl_version
+
+    app, _settings, engine, sf, store = pg_app_factory()
+    _create_pg_user(sf, "same-ver-replay-vs-trim@example.com")
+    client, csrf = _login_pg_client(app, "same-ver-replay-vs-trim@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    stage_uuid = uuid.UUID(stage_id)
+    with sf() as db:
+        row = db.get(Stage, stage_uuid)
+        assert row is not None
+        old_silver_key = row.silver_object_key
+        ver = row.etl_version
+        row.bronze_sha256 = None
+        db.commit()
+    assert ver == current_etl_version()
+
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    statuses: list[int] = []
+
+    def run_trim() -> None:
+        response = client.patch(base, json={"trim_start_s": 0.5}, headers=headers)
+        statuses.append(response.status_code)
+
+    editor = Thread(target=run_trim)
+    blocked_while_writing: list[bool] = []
+    real_put = store.put_bytes
+    started: list[bool] = []
+
+    def put_while_trim_waits(key: str, *args: object, **kwargs: object) -> None:
+        real_put(key, *args, **kwargs)  # type: ignore[arg-type]
+        if not started:
+            started.append(True)
+            editor.start()
+            blocked_while_writing.append(_wait_for_lock_waiter(engine) and editor.is_alive())
+
+    monkeypatch.setattr(store, "put_bytes", put_while_trim_waits)
+    with sf() as db:
+        result = replay_one_stage(db, store, stage_uuid, target_etl_version=ver)
+    editor.join(timeout=30.0)
+
+    assert blocked_while_writing == [True]
+    assert result.outcome == "replayed"
+    assert not editor.is_alive()
+    assert statuses == [409]
+    with sf() as db:
+        row = db.get(Stage, stage_uuid)
+        assert row is not None
+        assert row.etl_version == ver
+        assert row.bronze_sha256 is not None
+        assert row.trim_start_s is None
+        live_silver = row.silver_object_key
+        assert live_silver != old_silver_key
     silver_objects = {
         info.key
         for info in store.iter_objects(f"silver/{project_id}/")
