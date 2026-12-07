@@ -5,25 +5,32 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
-from sqlalchemy import case, select
+from botocore.exceptions import BotoCoreError, ClientError
+from sqlalchemy import ColumnElement, case, select
+from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 from sqlalchemy.orm import Session
 from trip_object_store import ObjectStore
 from trip_telemetry import (
     CURRENT_ETL_VERSION,
+    ParsedTrack,
+    SilverTelemetrySummary,
+    SummitNames,
     build_lod_cache_payload,
     build_silver_dataframe,
     build_stage_events_parquet,
     infer_activity_type_from_strava,
     parse_strava_streams,
-    parse_track_bytes,
+    parse_track_with_timeout,
     write_silver_parquet,
 )
 
@@ -866,17 +873,42 @@ def process_pending_ingest_jobs(
     }
 
 
-def _rewrite_stage_from_parsed(
-    *,
-    db: Session,
-    store: ObjectStore,
-    stage: Stage,
-    parsed: Any,
-    raw_bronze_bytes: bytes,
-    stage_name: str | None = None,
-    activity_type: str | None = None,
-    target_etl_version: int = CURRENT_ETL_VERSION,
-) -> None:
+@dataclass(frozen=True, slots=True)
+class _StageArtifacts:
+    """Everything one replay produces, held in memory until all objects are written."""
+
+    silver_parquet: bytes
+    events_parquet: bytes | None
+    summit_names: SummitNames
+    chart_gz: bytes
+    lod_gz: bytes | None
+    summary: SilverTelemetrySummary
+    warnings: list[dict[str, object]]
+    source_format: str
+    bronze_sha256: str
+
+
+def _parse_bronze_for_replay(stage: Stage, raw_bronze: bytes) -> ParsedTrack:
+    if stage.source_type == "strava" or stage.source_format == "strava":
+        payload = json.loads(raw_bronze.decode("utf-8"))
+        act = payload.get("activity") if isinstance(payload, dict) else {}
+        streams = payload.get("streams") if isinstance(payload, dict) else payload
+        if not isinstance(streams, (Mapping, list)):
+            raise ValueError("Invalid Strava Bronze streams payload")
+        return parse_strava_streams(
+            streams,
+            start_date=act.get("start_date") if isinstance(act, dict) else None,
+            name=stage.name,
+        )
+    hint = stage.source_format if stage.source_format in ("gpx", "fit", "tcx") else None
+    return parse_track_with_timeout(
+        raw_bronze, format_hint=hint, filename=stage.bronze_object_key, stitch_tracks=True
+    )
+
+
+def _build_stage_artifacts(stage: Stage, raw_bronze: bytes) -> _StageArtifacts:
+    """Parse Bronze and build every Silver object in memory; touches neither store nor DB."""
+    parsed = _parse_bronze_for_replay(stage, raw_bronze)
     df, summary = build_silver_dataframe(
         parsed,
         trip_id=str(stage.project_id),
@@ -887,11 +919,6 @@ def _rewrite_stage_from_parsed(
     with tempfile.TemporaryDirectory(prefix="trip_replay_") as tmpdir:
         tmp_path = Path(tmpdir)
         pq_path = write_silver_parquet(df, tmp_path / f"{stage.id}.parquet")
-        store.put_bytes(
-            stage.silver_object_key,
-            pq_path.read_bytes(),
-            content_type="application/vnd.apache.parquet",
-        )
         events_path = tmp_path / f"{stage.id}_events.parquet"
         names = current_summit_names()
         build_stage_events_parquet(
@@ -902,38 +929,80 @@ def _rewrite_stage_from_parsed(
             trim_end_s=stage.trim_end_s,
             summit_names=names,
         )
-        store_stage_events(store, stage.project_id, stage.id, events_path.read_bytes(), names)
-        chart_bytes = build_stage_chart_cache_bytes(
+        chart_gz = build_stage_chart_cache_bytes(
             pq_path,
             trim_start_s=stage.trim_start_s,
             trim_end_s=stage.trim_end_s,
         )
-        persist_or_delete_stage_chart_cache(store, stage, chart_bytes)
+        silver_parquet = pq_path.read_bytes()
+        events_parquet = events_path.read_bytes() if events_path.exists() else None
 
-        active_df = df.filter(~df.get_column("is_trimmed")) if "is_trimmed" in df.columns else df
-        active_tuples = [
-            (float(lat), float(lon), int(seg))
-            for lat, lon, seg in zip(
-                active_df.get_column("lat").to_list(),
-                active_df.get_column("lon").to_list(),
-                active_df.get_column("segment_idx").to_list(),
-                strict=True,
-            )
-        ]
-        if active_tuples:
-            lod_bytes = build_lod_cache_payload(
-                active_tuples,
-                trim_start_s=stage.trim_start_s,
-                trim_end_s=stage.trim_end_s,
-            )
-            persist_or_delete_stage_lod_cache(store, stage, lod_bytes)
+    active_df = df.filter(~df.get_column("is_trimmed")) if "is_trimmed" in df.columns else df
+    active_tuples = [
+        (float(lat), float(lon), int(seg))
+        for lat, lon, seg in zip(
+            active_df.get_column("lat").to_list(),
+            active_df.get_column("lon").to_list(),
+            active_df.get_column("segment_idx").to_list(),
+            strict=True,
+        )
+    ]
+    lod_gz = (
+        build_lod_cache_payload(
+            active_tuples, trim_start_s=stage.trim_start_s, trim_end_s=stage.trim_end_s
+        )
+        if active_tuples
+        else None
+    )
 
-    bronze_sha = hashlib.sha256(raw_bronze_bytes).hexdigest()
-    if stage_name is not None:
-        stage.name = stage_name[:200]
-    if activity_type is not None:
-        stage.activity_type = activity_type
-    stage.bronze_sha256 = bronze_sha
+    warnings: list[dict[str, object]] = [w.model_dump(mode="json") for w in parsed.warnings]
+    split_exclusion: dict[str, object] = {"code": "vault_canonical_excluded_split_segment"}
+    if (
+        any(
+            warning.get("code") == "vault_canonical_excluded_split_segment"
+            for warning in (stage.warnings_json or [])
+            if isinstance(warning, dict)
+        )
+        and split_exclusion not in warnings
+    ):
+        warnings.append(split_exclusion)
+    return _StageArtifacts(
+        silver_parquet=silver_parquet,
+        events_parquet=events_parquet,
+        summit_names=names,
+        chart_gz=chart_gz,
+        lod_gz=lod_gz,
+        summary=summary,
+        warnings=warnings,
+        source_format=parsed.source_format,
+        bronze_sha256=hashlib.sha256(raw_bronze).hexdigest(),
+    )
+
+
+def _write_stage_artifacts(store: ObjectStore, stage: Stage, artifacts: _StageArtifacts) -> None:
+    """Write the built objects over the stage's fixed keys; Silver goes first."""
+    store.put_bytes(
+        stage.silver_object_key,
+        artifacts.silver_parquet,
+        content_type="application/vnd.apache.parquet",
+    )
+    if artifacts.events_parquet is not None:
+        store_stage_events(
+            store, stage.project_id, stage.id, artifacts.events_parquet, artifacts.summit_names
+        )
+    persist_or_delete_stage_chart_cache(store, stage, artifacts.chart_gz)
+    if artifacts.lod_gz is not None:
+        persist_or_delete_stage_lod_cache(store, stage, artifacts.lod_gz)
+
+
+def _apply_stage_artifacts(
+    stage: Stage, artifacts: _StageArtifacts, *, target_etl_version: int
+) -> None:
+    """Copy the replay result onto the stage row; the caller commits."""
+    summary = artifacts.summary
+    if stage.source_type != "strava" and stage.source_format != "strava":
+        stage.source_format = artifacts.source_format
+    stage.bronze_sha256 = artifacts.bronze_sha256
     stage.etl_version = target_etl_version
     stage.point_count = summary.point_count
     stage.distance_m = summary.distance_m
@@ -946,19 +1015,715 @@ def _rewrite_stage_from_parsed(
     stage.max_lat = summary.max_lat
     stage.min_lon = summary.min_lon
     stage.max_lon = summary.max_lon
-    warnings: list[dict[str, object]] = [w.model_dump(mode="json") for w in parsed.warnings]
-    split_exclusion: dict[str, object] = {"code": "vault_canonical_excluded_split_segment"}
-    if (
-        any(
-            warning.get("code") == "vault_canonical_excluded_split_segment"
-            for warning in (stage.warnings_json or [])
-            if isinstance(warning, dict)
+    stage.warnings_json = artifacts.warnings
+    clear_silver_replay_failure(stage)
+
+
+# Only deterministic failures count (infrastructure faults are deferred, not counted), so the
+# limit just has to absorb a flaky parse: a corrupt Bronze file fails the same way every time.
+SILVER_REPLAY_MAX_ATTEMPTS = 3
+# Wall-clock limit of the Airflow replay task (`execution_timeout` in the DAG). One run handles
+# up to a batch of stages, so it needs well over the per-parse timeout.
+SILVER_REPLAY_EXECUTION_TIMEOUT = timedelta(minutes=30)
+# A stage stays leased as long as a DAG run may last plus a margin, so a run killed by the
+# timeout has stopped (the margin covers the kill and the final write) before its lease lets
+# another runner in. The CLI has no such bound: a runner that outlives its lease is fenced by
+# the lease check under the row lock (`replay_one_stage`), not by this timing.
+SILVER_REPLAY_LEASE = SILVER_REPLAY_EXECUTION_TIMEOUT + timedelta(minutes=5)
+# Five minutes gives a restarting store time to come back; doubling up to six hours keeps a long
+# outage from being probed every run while still retrying several times a day. The run already
+# stops at the first infrastructure failure, so a probe costs one request.
+SILVER_REPLAY_BACKOFF_BASE = timedelta(minutes=5)
+SILVER_REPLAY_BACKOFF_CAP = timedelta(hours=6)
+# Deferrals are never capped, so a fault of the worker itself (a MemoryError on one huge stage)
+# would retry forever and unseen. At the six-hour cap eight deferrals are about two days, long
+# enough for any real outage to have ended, so from there each deferral logs a warning.
+SILVER_REPLAY_DEFERRAL_WARNING_THRESHOLD = 8
+_ERROR_SUMMARY_MAX_CHARS = 300
+_PATH_RE = re.compile(r"(?<![\w:])/[^\s'\"]+")
+
+
+def silver_replay_backoff(deferrals: int) -> timedelta:
+    """Return the wait after the `deferrals`-th consecutive infrastructure failure."""
+    doublings = min(max(deferrals - 1, 0), 16)
+    return min(SILVER_REPLAY_BACKOFF_CAP, SILVER_REPLAY_BACKOFF_BASE * (1 << doublings))
+
+
+def is_infrastructure_error(exc: BaseException) -> bool:
+    """Return whether an error in a read or write phase is an outage rather than bad data.
+
+    Database errors count when the connection is the problem (`OperationalError`,
+    `InterfaceError`, an invalidated connection); `IntegrityError` and other statement errors
+    are data errors.
+
+    A missing Bronze object is permanent and therefore not infrastructure, even though
+    `FileNotFoundError` is an `OSError`.
+    """
+    if isinstance(exc, FileNotFoundError):
+        return False
+    if isinstance(exc, DBAPIError) and exc.connection_invalidated:
+        return True
+    return isinstance(
+        exc,
+        (
+            OSError,
+            BotoCoreError,
+            ClientError,
+            httpx.TransportError,
+            OperationalError,
+            InterfaceError,
+        ),
+    )
+
+
+def _is_replay_outage(exc: BaseException, *, phase: str) -> bool:
+    """Return whether a replay failure is a fault of the environment, not of the stage's data.
+
+    While building, the code only parses and transforms bytes already in memory, so the data
+    can fail with `TrackParseError`, `ValueError` or decode errors, all deterministic. An
+    `OSError` there (disk full while writing the temp files, no descriptors or memory to start
+    the parser) or a `MemoryError` is a limit of this worker and would hit healthy stages too.
+    """
+    if phase == "build":
+        return isinstance(exc, (OSError, MemoryError))
+    return is_infrastructure_error(exc)
+
+
+def silver_replay_candidate_clause(
+    target_etl_version: int, now: datetime, *, include_dead_lettered: bool = False
+) -> ColumnElement[bool]:
+    """Return the filter for stages that still need a replay at `target_etl_version`.
+
+    A stage qualifies when it is below the target version or has no Bronze hash, unless it was
+    dead-lettered at this or a newer ETL version, is waiting out an infrastructure backoff or is
+    leased by a running replay. With `include_dead_lettered` (operator override) dead-lettered
+    and backed-off stages qualify too; a leased stage never does.
+    DAG, CLI and the re-check under the row lock all use this one clause so they never disagree
+    about what is pending.
+    """
+    needs_replay = (Stage.etl_version < target_etl_version) | Stage.bronze_sha256.is_(None)
+    not_leased = Stage.silver_replay_leased_until.is_(None) | (
+        Stage.silver_replay_leased_until <= now
+    )
+    if include_dead_lettered:
+        return needs_replay & not_leased
+    not_dead_lettered = Stage.silver_replay_dead_lettered_at.is_(None) | (
+        Stage.silver_replay_failed_etl_version < target_etl_version
+    )
+    backoff_over = Stage.silver_replay_next_attempt_at.is_(None) | (
+        Stage.silver_replay_next_attempt_at <= now
+    )
+    return needs_replay & not_dead_lettered & backoff_over & not_leased
+
+
+def summarize_replay_error(exc: BaseException) -> str:
+    """Return a short single-line error summary with filesystem paths redacted."""
+    text = _PATH_RE.sub("<path>", " ".join(f"{type(exc).__name__}: {exc}".split()))
+    return text[:_ERROR_SUMMARY_MAX_CHARS]
+
+
+def clear_silver_replay_failure(stage: Stage) -> None:
+    """Reset the failure bookkeeping of a stage after a successful replay."""
+    stage.silver_replay_attempts = 0
+    stage.silver_replay_last_error = None
+    stage.silver_replay_failed_etl_version = None
+    stage.silver_replay_dead_lettered_at = None
+    stage.silver_replay_next_attempt_at = None
+    stage.silver_replay_deferrals = 0
+    stage.silver_replay_leased_until = None
+
+
+def _needs_no_replay(stage: Stage, target_etl_version: int) -> bool:
+    return stage.etl_version >= target_etl_version and stage.bronze_sha256 is not None
+
+
+def _defer_locked(
+    stage: Stage, exc: BaseException, *, target_etl_version: int, now: datetime
+) -> None:
+    """Refund the leased attempt and schedule a retry after an infrastructure failure."""
+    if _needs_no_replay(stage, target_etl_version):
+        return
+    stage.silver_replay_attempts = max(stage.silver_replay_attempts - 1, 0)
+    stage.silver_replay_deferrals += 1
+    stage.silver_replay_next_attempt_at = now + silver_replay_backoff(stage.silver_replay_deferrals)
+    stage.silver_replay_last_error = summarize_replay_error(exc)
+    stage.silver_replay_leased_until = None
+    if stage.silver_replay_deferrals >= SILVER_REPLAY_DEFERRAL_WARNING_THRESHOLD:
+        logger.warning(
+            "Silver replay of stage %s has been deferred %d times (last: %s); "
+            "check the worker and the stage instead of waiting for it to pass",
+            stage.id,
+            stage.silver_replay_deferrals,
+            stage.silver_replay_last_error,
         )
-        and split_exclusion not in warnings
+
+
+def _dead_letter_locked(
+    stage: Stage, db: Session, *, error_class: str, target_etl_version: int
+) -> None:
+    stage.silver_replay_dead_lettered_at = datetime.now(UTC)
+    stage.silver_replay_leased_until = None
+    write_audit_event(
+        db,
+        user_id=None,
+        project_id=stage.project_id,
+        event_type="platform.silver_replay_dead_lettered",
+        metadata={
+            "stage_id": str(stage.id),
+            "error_class": error_class,
+            "attempts": stage.silver_replay_attempts,
+            "target_etl_version": target_etl_version,
+        },
+    )
+
+
+def _record_failure_locked(
+    stage: Stage, db: Session, exc: BaseException, *, target_etl_version: int
+) -> bool:
+    """Record a failure of the replay the caller holds the lease of; return True on dead-letter.
+
+    The attempt was counted when the lease was taken, so this only stores the error and
+    dead-letters the stage once the attempts reach the limit. The audit event therefore fires
+    exactly once, on the transition. The caller has the row locked and has verified the lease.
+    """
+    stage.silver_replay_last_error = summarize_replay_error(exc)
+    stage.silver_replay_leased_until = None
+    if stage.silver_replay_attempts < SILVER_REPLAY_MAX_ATTEMPTS:
+        return False
+    _dead_letter_locked(
+        stage, db, error_class=type(exc).__name__, target_etl_version=target_etl_version
+    )
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class ReplayOperator:
+    """Who runs a replay by hand; recorded when an operator clears a dead letter."""
+
+    os_user: str
+    actor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Lease:
+    stage: Stage
+    until: datetime
+
+
+def _lock_stage(db: Session, stage_id: uuid.UUID) -> Stage | None:
+    """Lock the stage row `FOR NO KEY UPDATE`.
+
+    Deleters still wait, but foreign-key writes to the stage (photo alignment, weather and
+    vault rows) take only `FOR KEY SHARE`, which this mode does not conflict with.
+    """
+    return db.scalars(
+        select(Stage)
+        .where(Stage.id == stage_id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+
+
+def _holds_lease(stage: Stage, lease: _Lease) -> bool:
+    held = stage.silver_replay_leased_until
+    return held is not None and ensure_utc(held) == lease.until
+
+
+def _clear_for_operator(
+    db: Session,
+    stage: Stage,
+    *,
+    target_etl_version: int,
+    operator: ReplayOperator | None,
+) -> None:
+    """Drop the dead letter and backoff of a stage the operator asked to replay anyway.
+
+    A stage whose attempts reached the limit without ever being reported is cleared and audited
+    like a dead letter: `_acquire_lease` would dead-letter it on the spot otherwise.
+    """
+    was_dead_lettered = stage.silver_replay_dead_lettered_at is not None
+    crash_looped = stage.silver_replay_attempts >= SILVER_REPLAY_MAX_ATTEMPTS
+    if (
+        not was_dead_lettered
+        and stage.silver_replay_attempts == 0
+        and stage.silver_replay_next_attempt_at is None
     ):
-        warnings.append(split_exclusion)
-    stage.warnings_json = warnings
-    db.flush()
+        return
+    clear_silver_replay_failure(stage)
+    if was_dead_lettered or crash_looped:
+        write_audit_event(
+            db,
+            user_id=None,
+            project_id=stage.project_id,
+            event_type="platform.silver_replay_dead_letter_cleared",
+            metadata={
+                "stage_id": str(stage.id),
+                "target_etl_version": target_etl_version,
+                "os_user": operator.os_user if operator else None,
+                "actor": operator.actor if operator else None,
+            },
+        )
+
+
+def _acquire_lease(
+    db: Session,
+    stage_id: uuid.UUID,
+    *,
+    target_etl_version: int,
+    include_dead_lettered: bool = False,
+    operator: ReplayOperator | None = None,
+) -> _Lease | Literal["dead_lettered"] | None:
+    """Take the stage in a short committed transaction; count the attempt before any work.
+
+    Returns None when the stage is not (or no longer) a candidate or another runner holds it.
+    A stage whose counted attempts already reached the limit crashed or hung in earlier runs
+    without reporting, so it is dead-lettered here instead of being run again.
+
+    With `include_dead_lettered` the operator override is applied here, to the one stage being
+    leased, and not up front to everything that matches: a run that stops early then leaves the
+    stages it never reached dead-lettered. Clearing a dead letter is audited with the operator.
+    """
+    now = datetime.now(UTC)
+    stage = db.scalars(
+        select(Stage)
+        .where(
+            Stage.id == stage_id,
+            silver_replay_candidate_clause(
+                target_etl_version, now, include_dead_lettered=include_dead_lettered
+            ),
+        )
+        .with_for_update(skip_locked=True)
+        .execution_options(populate_existing=True)
+    ).one_or_none()
+    if stage is None:
+        db.rollback()
+        return None
+    if include_dead_lettered:
+        _clear_for_operator(db, stage, target_etl_version=target_etl_version, operator=operator)
+    failed_version = stage.silver_replay_failed_etl_version
+    if failed_version is not None and failed_version < target_etl_version:
+        stage.silver_replay_attempts = 0
+        stage.silver_replay_dead_lettered_at = None
+    stage.silver_replay_failed_etl_version = max(failed_version or 0, target_etl_version)
+    if stage.silver_replay_attempts >= SILVER_REPLAY_MAX_ATTEMPTS:
+        stage.silver_replay_last_error = "Replay did not finish in earlier runs (crash or timeout)"
+        _dead_letter_locked(
+            stage, db, error_class="ReplayInterrupted", target_etl_version=target_etl_version
+        )
+        db.commit()
+        return "dead_lettered"
+    stage.silver_replay_attempts += 1
+    lease = _Lease(stage, now + SILVER_REPLAY_LEASE)
+    stage.silver_replay_leased_until = lease.until
+    db.commit()
+    return lease
+
+
+def _defer_stage(
+    db: Session,
+    stage_id: uuid.UUID,
+    exc: BaseException,
+    leased: _Lease,
+    *,
+    target_etl_version: int,
+) -> bool:
+    """Lock the stage row in a fresh transaction and apply `_defer_locked`; commits.
+
+    Returns False without touching the row when our lease is gone: an expired runner would
+    otherwise refund the attempt of the runner that took the stage over and clear its lease.
+    A dead-lettered stage is left alone for the same reason.
+
+    If the database itself is down here, the deferral cannot be recorded: the lease stays
+    until it expires and the attempt stays counted. That is the same outcome as a crash, so
+    repeated database outages can still dead-letter a stage as `ReplayInterrupted`; an
+    operator clears it with `--include-dead-lettered`.
+    """
+    stage = _lock_stage(db, stage_id)
+    if stage is None or not _holds_lease(stage, leased) or stage.silver_replay_dead_lettered_at:
+        db.rollback()
+        return False
+    _defer_locked(stage, exc, target_etl_version=target_etl_version, now=datetime.now(UTC))
+    db.commit()
+    return True
+
+
+def _dead_lettered_clause(target_etl_version: int) -> ColumnElement[bool]:
+    needs_replay = (Stage.etl_version < target_etl_version) | Stage.bronze_sha256.is_(None)
+    return (
+        needs_replay
+        & Stage.silver_replay_dead_lettered_at.is_not(None)
+        & (Stage.silver_replay_failed_etl_version >= target_etl_version)
+    )
+
+
+def select_dead_lettered_stage_ids(
+    db: Session,
+    target_etl_version: int,
+    *,
+    project_id: uuid.UUID | None = None,
+    stage_id: uuid.UUID | None = None,
+) -> list[uuid.UUID]:
+    """Return ids of stages that need a replay but are excluded because they are dead-lettered."""
+    stmt = select(Stage.id).where(_dead_lettered_clause(target_etl_version))
+    if project_id is not None:
+        stmt = stmt.where(Stage.project_id == project_id)
+    if stage_id is not None:
+        stmt = stmt.where(Stage.id == stage_id)
+    return list(db.scalars(stmt.order_by(Stage.created_at.asc())).all())
+
+
+@dataclass(frozen=True, slots=True)
+class StageReplayResult:
+    """Outcome of replaying one stage; `project_id` is None when the stage was skipped."""
+
+    outcome: Literal["replayed", "skipped", "failed", "dead_lettered", "deferred"]
+    project_id: uuid.UUID | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SilverReplaySummary:
+    """Counters of one replay run over a list of candidate stages."""
+
+    candidate_count: int
+    replayed_count: int
+    failed_count: int
+    dead_lettered_count: int
+    deferred_count: int = 0
+
+
+def select_waiting_stage_ids(
+    db: Session,
+    target_etl_version: int,
+    *,
+    project_id: uuid.UUID | None = None,
+    stage_id: uuid.UUID | None = None,
+    include_dead_lettered: bool = False,
+) -> list[uuid.UUID]:
+    """Return ids of stages that need a replay but are held back by a backoff or a lease.
+
+    Dead-lettered stages are reported separately (`select_dead_lettered_stage_ids`).
+    """
+    now = datetime.now(UTC)
+    held_back = Stage.silver_replay_leased_until > now
+    if not include_dead_lettered:
+        held_back = held_back | (Stage.silver_replay_next_attempt_at > now)
+    needs_replay = (Stage.etl_version < target_etl_version) | Stage.bronze_sha256.is_(None)
+    stmt = select(Stage.id).where(
+        needs_replay,
+        held_back,
+        ~_dead_lettered_clause(target_etl_version),
+    )
+    if project_id is not None:
+        stmt = stmt.where(Stage.project_id == project_id)
+    if stage_id is not None:
+        stmt = stmt.where(Stage.id == stage_id)
+    return list(db.scalars(stmt.order_by(Stage.created_at.asc())).all())
+
+
+def select_silver_replay_candidate_ids(
+    db: Session,
+    target_etl_version: int,
+    *,
+    project_id: uuid.UUID | None = None,
+    stage_id: uuid.UUID | None = None,
+    limit: int | None = None,
+    include_dead_lettered: bool = False,
+) -> list[uuid.UUID]:
+    """Return ids of stages pending replay; ids only so no ORM state goes stale.
+
+    Stages with fewer infrastructure deferrals come first, oldest first within a tie. A stage
+    whose own object keeps failing (permissions, object state) is deferred over and over and
+    would otherwise sit at the head of the batch and, because a run stops at the first
+    deferral, keep every stage behind it from being replayed.
+    """
+    stmt = select(Stage.id).where(
+        silver_replay_candidate_clause(
+            target_etl_version, datetime.now(UTC), include_dead_lettered=include_dead_lettered
+        )
+    )
+    if project_id is not None:
+        stmt = stmt.where(Stage.project_id == project_id)
+    if stage_id is not None:
+        stmt = stmt.where(Stage.id == stage_id)
+    stmt = stmt.order_by(Stage.silver_replay_deferrals.asc(), Stage.created_at.asc())
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    return list(db.scalars(stmt).all())
+
+
+def replay_one_stage(
+    db: Session,
+    store: ObjectStore,
+    stage_id: uuid.UUID,
+    *,
+    target_etl_version: int,
+    include_dead_lettered: bool = False,
+    operator: ReplayOperator | None = None,
+) -> StageReplayResult:
+    """Replay one stage from Bronze; DAG and CLI both call this.
+
+    The stage is leased first, in a short committed transaction that also counts the attempt
+    (`_acquire_lease`). No row lock is held while the work runs, so a slow parse never blocks
+    other writers; other runners skip the stage until the lease expires. A crash, hang or
+    OOM therefore leaves the attempt counted and the stage is dead-lettered after
+    `SILVER_REPLAY_MAX_ATTEMPTS` such runs, without parsing it again.
+
+    The work has two phases: every artifact (Silver parquet, events, chart, LOD) is built in
+    memory first without any lock, then the row is locked (`FOR NO KEY UPDATE`), the lease verified
+    and the objects written, and that lock is held until the commit. A runner whose stage
+    was deleted or whose lease expired therefore never writes, and a deleter waits for the
+    write phase instead of racing it. SQLite has no row locks, so there a stage deleted
+    during the write phase is detected afterwards and its objects are removed again.
+    A failure while building never touches the store. A failure or crash during the write phase
+    can leave objects of the new version next to the old DB row until a later replay succeeds
+    (keys are fixed per stage and overwritten in place); that window is the residual risk.
+
+    Deterministic failures (parse, build, missing Bronze) keep the counted attempt and, at the
+    limit, dead-letter the stage. Infrastructure failures refund it and schedule a retry with
+    backoff instead: `is_infrastructure_error` while reading or writing, and an `OSError` or
+    `MemoryError` while building (`_is_replay_outage`), because those are limits of this
+    worker, not of the stage. Commits or rolls back the caller's session.
+
+    A deadlock or lock timeout (`OperationalError`) while leasing or recording a result is
+    reported as `deferred` with no attempt counted, so the run stops like on any outage.
+
+    The lease outlasts the DAG task's execution timeout (`SILVER_REPLAY_LEASE`), but the CLI
+    is not time-bounded; a CLI run slower than the lease loses the stage to another runner and
+    is fenced off at the write phase. The parser child of a timed-out parse may keep running
+    after its stage was given up (`parse_track_with_timeout`), which is an open risk.
+
+    Under the write lock the keys, trim and project of the row are compared with what the build
+    started from; after a split or trim edit the result is dropped, the attempt refunded and the
+    stage reported as skipped, so a later run builds it again. Leases and row locks only
+    coordinate replay runners with each other. Row locks do not exist on SQLite, and the stage
+    update and split endpoints do not take the row lock, so there an edit between the check and
+    the commit is not detected.
+    """
+    try:
+        leased = _acquire_lease(
+            db,
+            stage_id,
+            target_etl_version=target_etl_version,
+            include_dead_lettered=include_dead_lettered,
+            operator=operator,
+        )
+    except OperationalError as exc:
+        logger.warning("Could not lease stage %s for replay: %s", stage_id, exc)
+        db.rollback()
+        return StageReplayResult("deferred")
+    if leased is None:
+        return StageReplayResult("skipped")
+    if leased == "dead_lettered":
+        return StageReplayResult("dead_lettered", _project_of(db, stage_id))
+    stage = leased.stage
+    project_id = stage.project_id
+    snapshot = _replay_inputs(stage)
+    object_keys = _replay_object_keys(stage)
+    phase = "read"
+    try:
+        raw_bronze = store.get_bytes(stage.bronze_object_key)
+        phase = "build"
+        artifacts = _build_stage_artifacts(stage, raw_bronze)
+        phase = "write"
+        locked = _lock_stage(db, stage_id)
+        if locked is None or not _holds_lease(locked, leased):
+            db.rollback()
+            return StageReplayResult("skipped")
+        if _replay_inputs(locked) != snapshot:
+            locked.silver_replay_attempts = max(locked.silver_replay_attempts - 1, 0)
+            locked.silver_replay_leased_until = None
+            db.commit()
+            return StageReplayResult("skipped")
+        object_keys = _replay_object_keys(locked)
+        _write_stage_artifacts(store, locked, artifacts)
+        if not _stage_exists(db, stage_id):
+            db.rollback()
+            _discard_replay_objects(store, object_keys)
+            return StageReplayResult("skipped")
+        try:
+            with db.begin_nested():
+                _apply_stage_artifacts(locked, artifacts, target_etl_version=target_etl_version)
+        except Exception as exc:
+            if is_infrastructure_error(exc):
+                raise
+            logger.warning("Applying the replay of stage %s failed: %s", stage_id, exc)
+            dead_lettered = _record_failure_locked(
+                locked, db, exc, target_etl_version=target_etl_version
+            )
+            db.commit()
+            return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
+        db.commit()
+    except Exception as exc:
+        logger.warning("Bronze->Silver replay failed for stage %s: %s", stage_id, exc)
+        db.rollback()
+        if phase == "write" and not _stage_exists(db, stage_id):
+            _discard_replay_objects(store, object_keys)
+            return StageReplayResult("skipped")
+        try:
+            if _is_replay_outage(exc, phase=phase):
+                if not _defer_stage(
+                    db, stage_id, exc, leased, target_etl_version=target_etl_version
+                ):
+                    return StageReplayResult("skipped")
+                return StageReplayResult("deferred", project_id)
+            locked = _lock_stage(db, stage_id)
+            if locked is None or not _holds_lease(locked, leased):
+                db.rollback()
+                return StageReplayResult("skipped")
+            dead_lettered = _record_failure_locked(
+                locked, db, exc, target_etl_version=target_etl_version
+            )
+            db.commit()
+        except OperationalError as lock_exc:
+            # A deadlock or lock timeout against a stage or project delete: the outcome cannot
+            # be recorded, so the lease and counted attempt stay, as after a crash.
+            logger.warning("Could not record the replay result of stage %s: %s", stage_id, lock_exc)
+            db.rollback()
+            return StageReplayResult("deferred", project_id)
+        return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
+    return StageReplayResult("replayed", project_id)
+
+
+def _replay_inputs(stage: Stage) -> tuple[object, ...]:
+    """Return what the build depends on, to tell whether the stage was edited meanwhile."""
+    return (
+        stage.silver_object_key,
+        stage.bronze_object_key,
+        stage.trim_start_s,
+        stage.trim_end_s,
+        stage.project_id,
+    )
+
+
+def _replay_object_keys(stage: Stage) -> list[str]:
+    """Return every object key a replay writes for the stage, read before the row can vanish."""
+    return [
+        stage.silver_object_key,
+        stage_events_cache_key(stage.project_id, stage.id),
+        stage_chart_cache_key(stage.project_id, stage.id),
+        stage_lod_cache_key(stage.project_id, stage.id),
+    ]
+
+
+def _stage_exists(db: Session, stage_id: uuid.UUID) -> bool:
+    return db.scalar(select(Stage.id).where(Stage.id == stage_id)) is not None
+
+
+def _discard_replay_objects(store: ObjectStore, keys: Sequence[str]) -> None:
+    """Best-effort delete of objects a replay wrote for a stage that was deleted meanwhile.
+
+    The deleter already removed its objects, so what the replay wrote afterwards would stay
+    behind as orphaned private GPS data.
+    """
+    for key in keys:
+        try:
+            store.delete(key)
+        except Exception:
+            logger.warning("Failed deleting orphaned replay object %s", key, exc_info=True)
+
+
+def _project_of(db: Session, stage_id: uuid.UUID) -> uuid.UUID | None:
+    return db.scalar(select(Stage.project_id).where(Stage.id == stage_id))
+
+
+def _align_project_photos_safely(db: Session, store: ObjectStore, project_id: uuid.UUID) -> None:
+    try:
+        align_project_photos(db, store, project_id)
+    except Exception:
+        db.rollback()
+        logger.warning(
+            "Photo alignment after Silver replay failed for project %s", project_id, exc_info=True
+        )
+
+
+def replay_silver_stages(
+    db: Session,
+    store: ObjectStore,
+    stage_ids: Sequence[uuid.UUID],
+    *,
+    target_etl_version: int,
+    include_dead_lettered: bool = False,
+    operator: ReplayOperator | None = None,
+) -> SilverReplaySummary:
+    """Replay the given stages one by one, align photos per project, audit the run.
+
+    Photos are aligned right after the last stage of a project was handled, not at the end of
+    the run: stages are committed one by one and never selected again, so alignment deferred
+    to the end would be lost for good if the run died later. `align_project_photos` reads every
+    Silver parquet of the project and commits on its own, which is why it runs once per project
+    and not once per stage. An alignment failure is logged and does not fail the run; it is not
+    retried, because the stages it covers are no longer selected.
+
+    Residual gap: a crash, timeout or infrastructure stop in the middle of a project loses the
+    alignment of that project, because its already replayed stages are committed and never
+    selected again. Closing it would need a per-project "needs alignment" marker; there is
+    none, and the photos can be re-aligned by hand.
+
+    `include_dead_lettered` is the operator override of the CLI: dead-lettered and backed-off
+    stages are selected by the caller and each is cleared at the moment it is leased, so only
+    the stages this run actually reaches lose their dead letter.
+
+    Stops at the first infrastructure failure: the store or database is probably down, so the
+    remaining stages would fail the same way and each would be pushed into backoff for nothing.
+    """
+    db.rollback()
+    project_of = {
+        sid: pid
+        for sid, pid in db.execute(
+            select(Stage.id, Stage.project_id).where(Stage.id.in_(stage_ids))
+        ).all()
+    }
+    pending: dict[uuid.UUID, int] = {}
+    for owner in project_of.values():
+        pending[owner] = pending.get(owner, 0) + 1
+    db.rollback()
+
+    replayed = failed = dead_lettered = deferred = 0
+    touched_projects: set[uuid.UUID] = set()
+    for stage_id in stage_ids:
+        result = replay_one_stage(
+            db,
+            store,
+            stage_id,
+            target_etl_version=target_etl_version,
+            include_dead_lettered=include_dead_lettered,
+            operator=operator,
+        )
+        project_id = project_of.get(stage_id)
+        if result.outcome in ("replayed", "dead_lettered") and project_id is not None:
+            touched_projects.add(project_id)
+        if result.outcome == "replayed":
+            replayed += 1
+        elif result.outcome in ("failed", "dead_lettered"):
+            failed += 1
+            dead_lettered += result.outcome == "dead_lettered"
+        elif result.outcome == "deferred":
+            deferred += 1
+            break
+        if project_id is not None:
+            pending[project_id] -= 1
+            if pending[project_id] == 0 and project_id in touched_projects:
+                touched_projects.discard(project_id)
+                _align_project_photos_safely(db, store, project_id)
+
+    for touched in touched_projects:
+        _align_project_photos_safely(db, store, touched)
+
+    if replayed > 0 or dead_lettered > 0:
+        write_audit_event(
+            db,
+            user_id=None,
+            event_type="platform.silver_replayed",
+            metadata={
+                "target_etl_version": target_etl_version,
+                "replayed_count": replayed,
+                "failed_count": failed,
+                "dead_lettered_count": dead_lettered,
+                "deferred_count": deferred,
+            },
+        )
+        db.commit()
+    return SilverReplaySummary(len(stage_ids), replayed, failed, dead_lettered, deferred)
 
 
 def replay_outdated_silver_stages(
@@ -969,78 +1734,30 @@ def replay_outdated_silver_stages(
     batch_size: int = 50,
     dry_run: bool = False,
 ) -> dict[str, int]:
-    """Deterministically replay immutable Bronze -> Silver+caches for outdated `etl_version`."""
-    outdated = list(
-        db.scalars(
-            select(Stage)
-            .where((Stage.etl_version < target_etl_version) | (Stage.bronze_sha256.is_(None)))
-            .order_by(Stage.created_at.asc())
-            .limit(batch_size)
-        ).all()
-    )
+    """Replay immutable Bronze -> Silver+caches for stages below `target_etl_version`.
+
+    Selects at most `batch_size` stage ids and hands them to `replay_one_stage`; see there for
+    the transaction and failure semantics. A failed stage is counted and, after
+    `SILVER_REPLAY_MAX_ATTEMPTS` failures, dead-lettered (audit event
+    `platform.silver_replay_dead_lettered`) and no longer selected. Counters reset when a replay
+    succeeds, or when `target_etl_version` exceeds the version the stage failed under.
+    """
+    candidate_ids = select_silver_replay_candidate_ids(db, target_etl_version, limit=batch_size)
     if dry_run:
         return {
-            "candidate_count": len(outdated),
+            "candidate_count": len(candidate_ids),
             "replayed_count": 0,
             "failed_count": 0,
+            "dead_lettered_count": 0,
+            "deferred_count": 0,
             "dry_run": 1,
         }
-
-    replayed = 0
-    failed = 0
-    touched_projects: set[uuid.UUID] = set()
-
-    for stage in outdated:
-        try:
-            raw_bronze = store.get_bytes(stage.bronze_object_key)
-            if stage.source_type == "strava" or stage.source_format == "strava":
-                payload = json.loads(raw_bronze.decode("utf-8"))
-                act = payload.get("activity") if isinstance(payload, dict) else {}
-                streams = payload.get("streams") if isinstance(payload, dict) else payload
-                if not isinstance(streams, (Mapping, list)):
-                    raise ValueError("Invalid Strava Bronze streams payload")
-                parsed = parse_strava_streams(
-                    streams,
-                    start_date=act.get("start_date") if isinstance(act, dict) else None,
-                    name=stage.name,
-                )
-            else:
-                hint = stage.source_format if stage.source_format in ("gpx", "fit", "tcx") else None
-                parsed = parse_track_bytes(raw_bronze, format_hint=hint, stitch_tracks=True)
-                stage.source_format = parsed.source_format
-
-            _rewrite_stage_from_parsed(
-                db=db,
-                store=store,
-                stage=stage,
-                parsed=parsed,
-                raw_bronze_bytes=raw_bronze,
-                target_etl_version=target_etl_version,
-            )
-            touched_projects.add(stage.project_id)
-            replayed += 1
-        except Exception as exc:
-            logger.warning("Bronze->Silver replay failed for stage %s: %s", stage.id, exc)
-            failed += 1
-
-    for pid in touched_projects:
-        align_project_photos(db, store, pid)
-
-    if replayed > 0:
-        write_audit_event(
-            db,
-            user_id=None,
-            event_type="platform.silver_replayed",
-            metadata={
-                "target_etl_version": target_etl_version,
-                "replayed_count": replayed,
-                "failed_count": failed,
-            },
-        )
-    db.commit()
+    summary = replay_silver_stages(db, store, candidate_ids, target_etl_version=target_etl_version)
     return {
-        "candidate_count": len(outdated),
-        "replayed_count": replayed,
-        "failed_count": failed,
+        "candidate_count": summary.candidate_count,
+        "replayed_count": summary.replayed_count,
+        "failed_count": summary.failed_count,
+        "dead_lettered_count": summary.dead_lettered_count,
+        "deferred_count": summary.deferred_count,
         "dry_run": 0,
     }

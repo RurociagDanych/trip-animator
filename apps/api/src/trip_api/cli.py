@@ -2,31 +2,19 @@ from __future__ import annotations
 
 import argparse
 import getpass
-import hashlib
 import json
 import logging
 import signal
 import sys
-import tempfile
 import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 
 import httpx
 from sqlalchemy import select
-from trip_telemetry import (
-    ParsedTrack,
-    build_lod_cache_payload,
-    build_silver_dataframe,
-    build_stage_events_parquet,
-    parse_strava_streams,
-    parse_track_with_timeout,
-    write_silver_parquet,
-)
 from trip_telemetry.operational_events import (
     record_ingest_error,
     record_ingest_outcome,
@@ -42,15 +30,19 @@ from trip_api.credits import (
 )
 from trip_api.db import (
     CreditVoucher,
-    Stage,
     User,
     create_db_engine,
     create_session_factory,
 )
 from trip_api.deps import ensure_utc
 from trip_api.ingest import (
+    ReplayOperator,
     count_pending_ingest_jobs,
     process_pending_ingest_jobs,
+    replay_silver_stages,
+    select_dead_lettered_stage_ids,
+    select_silver_replay_candidate_ids,
+    select_waiting_stage_ids,
 )
 from trip_api.reaper import build_object_store, reap_expired, run_reap
 from trip_api.remote_renders import (
@@ -61,13 +53,8 @@ from trip_api.remote_renders import (
 from trip_api.render_backends import build_render_backend
 from trip_api.security import hash_password
 from trip_api.services import (
-    build_stage_chart_cache_bytes,
     current_etl_version,
-    stage_chart_cache_key,
-    stage_lod_cache_key,
-    store_stage_events,
 )
-from trip_api.summit_names import current_summit_names
 from trip_api.weather_provider import (
     VisualCrossingProvider,
     WeatherProvider,
@@ -85,6 +72,10 @@ class ReplayReport:
     failed_stages: int
     target_etl_version: int
     dry_run: bool = False
+    dead_lettered_stages: int = 0
+    deferred_stages: int = 0
+    skipped_dead_lettered: int = 0
+    waiting_stages: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -137,27 +128,6 @@ def create_user(
         engine.dispose()
 
 
-def _parse_bronze_for_replay(stage: Stage, bronze_bytes: bytes) -> ParsedTrack:
-    fmt = getattr(stage, "source_format", None) or (
-        "strava" if stage.source_type == "strava" else "gpx"
-    )
-    if fmt == "strava" or stage.source_type == "strava":
-        payload = json.loads(bronze_bytes.decode("utf-8"))
-        activity = payload.get("activity") or {}
-        streams = payload.get("streams") or {}
-        return parse_strava_streams(
-            streams,
-            start_date=activity.get("start_date"),
-            name=str(activity.get("name") or stage.name),
-        )
-    return parse_track_with_timeout(
-        bronze_bytes,
-        format_hint=fmt,
-        filename=stage.bronze_object_key,
-        stitch_tracks=True,
-    )
-
-
 def run_replay_silver(
     settings: Settings | None = None,
     *,
@@ -165,8 +135,16 @@ def run_replay_silver(
     stage_id: uuid.UUID | None = None,
     target_etl_version: int | None = None,
     dry_run: bool = False,
+    include_dead_lettered: bool = False,
+    actor: str | None = None,
     database_url: str | None = None,
 ) -> ReplayReport:
+    """Replay outdated Silver stages for the CLI; see `replay_silver_stages` for the semantics.
+
+    Unlike the DAG, nothing here bounds the run in time. `include_dead_lettered` replays
+    dead-lettered and backed-off stages too and records `actor` and the OS user with every
+    dead letter it clears.
+    """
     cfg = settings or Settings()
     resolved_url = database_url or cfg.database_url
     target_ver = target_etl_version if target_etl_version is not None else current_etl_version()
@@ -174,107 +152,72 @@ def run_replay_silver(
     engine = create_db_engine(resolved_url, settings=cfg)
     sf = create_session_factory(engine)
     store = build_object_store(cfg)
-    replayed = 0
-    failed = 0
     try:
         with sf() as db:
-            stmt = select(Stage).where(Stage.etl_version < target_ver)
-            if project_id is not None:
-                stmt = stmt.where(Stage.project_id == project_id)
-            if stage_id is not None:
-                stmt = stmt.where(Stage.id == stage_id)
-            stages = list(db.scalars(stmt.order_by(Stage.created_at.asc())).all())
+            skipped_dead_lettered = (
+                0
+                if include_dead_lettered
+                else len(
+                    select_dead_lettered_stage_ids(
+                        db, target_ver, project_id=project_id, stage_id=stage_id
+                    )
+                )
+            )
+            waiting = len(
+                select_waiting_stage_ids(
+                    db,
+                    target_ver,
+                    project_id=project_id,
+                    stage_id=stage_id,
+                    include_dead_lettered=include_dead_lettered,
+                )
+            )
+            stage_ids = select_silver_replay_candidate_ids(
+                db,
+                target_ver,
+                project_id=project_id,
+                stage_id=stage_id,
+                include_dead_lettered=include_dead_lettered,
+            )
             if dry_run:
                 return ReplayReport(
-                    matched_stages=len(stages),
+                    matched_stages=len(stage_ids),
                     replayed_stages=0,
                     failed_stages=0,
                     target_etl_version=target_ver,
                     dry_run=True,
+                    skipped_dead_lettered=skipped_dead_lettered,
+                    waiting_stages=waiting,
                 )
-
-            for stage in stages:
-                try:
-                    bronze_bytes = store.get_bytes(stage.bronze_object_key)
-                    parsed = _parse_bronze_for_replay(stage, bronze_bytes)
-                    df, summary = build_silver_dataframe(
-                        parsed,
-                        trip_id=str(stage.project_id),
-                        stage_id=str(stage.id),
-                        trim_start_s=stage.trim_start_s,
-                        trim_end_s=stage.trim_end_s,
-                    )
-                    with tempfile.TemporaryDirectory(prefix="trip_replay_") as tmpdir:
-                        p_path = write_silver_parquet(df, Path(tmpdir) / f"{stage.id}.parquet")
-                        store.put_bytes(
-                            stage.silver_object_key,
-                            p_path.read_bytes(),
-                            content_type="application/vnd.apache.parquet",
-                        )
-                        chart_gz = build_stage_chart_cache_bytes(
-                            p_path,
-                            trim_start_s=stage.trim_start_s,
-                            trim_end_s=stage.trim_end_s,
-                        )
-                        store.put_bytes(
-                            stage_chart_cache_key(stage.project_id, stage.id),
-                            chart_gz,
-                            content_type="application/gzip",
-                        )
-                        ev_path = Path(tmpdir) / f"{stage.id}_events.parquet"
-                        names = current_summit_names()
-                        build_stage_events_parquet(
-                            p_path,
-                            ev_path,
-                            stage_id=str(stage.id),
-                            trim_start_s=stage.trim_start_s,
-                            trim_end_s=stage.trim_end_s,
-                            summit_names=names,
-                        )
-                        if ev_path.exists():
-                            store_stage_events(
-                                store, stage.project_id, stage.id, ev_path.read_bytes(), names
-                            )
-                    lod_gz = build_lod_cache_payload(
-                        parsed.points,
-                        trim_start_s=stage.trim_start_s,
-                        trim_end_s=stage.trim_end_s,
-                    )
-                    store.put_bytes(
-                        stage_lod_cache_key(stage.project_id, stage.id),
-                        lod_gz,
-                        content_type="application/gzip",
-                    )
-
-                    stage.etl_version = target_ver
-                    if not stage.bronze_sha256:
-                        stage.bronze_sha256 = hashlib.sha256(bronze_bytes).hexdigest()
-                    stage.point_count = summary.point_count
-                    stage.distance_m = summary.distance_m
-                    stage.elevation_gain_m = summary.elevation_gain_m
-                    stage.elevation_loss_m = summary.elevation_loss_m
-                    stage.moving_seconds = summary.moving_seconds
-                    stage.elapsed_seconds = summary.elapsed_seconds
-                    stage.min_lat = summary.min_lat
-                    stage.max_lat = summary.max_lat
-                    stage.min_lon = summary.min_lon
-                    stage.max_lon = summary.max_lon
-                    db.commit()
-                    replayed += 1
-                except Exception as exc:
-                    db.rollback()
-                    logger.warning("Replay failed for stage %s: %s", stage.id, exc)
-                    failed += 1
-
+            summary = replay_silver_stages(
+                db,
+                store,
+                stage_ids,
+                target_etl_version=target_ver,
+                include_dead_lettered=include_dead_lettered,
+                operator=ReplayOperator(os_user=_os_user(), actor=actor),
+            )
             return ReplayReport(
-                matched_stages=len(stages),
-                replayed_stages=replayed,
-                failed_stages=failed,
+                matched_stages=summary.candidate_count,
+                replayed_stages=summary.replayed_count,
+                failed_stages=summary.failed_count,
+                dead_lettered_stages=summary.dead_lettered_count,
+                deferred_stages=summary.deferred_count,
+                skipped_dead_lettered=skipped_dead_lettered,
+                waiting_stages=waiting,
                 target_etl_version=target_ver,
                 dry_run=False,
             )
     finally:
         engine.dispose()
+
+
+def _os_user() -> str:
+    """Return the OS user running the CLI; containers without a passwd entry get a placeholder."""
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return "unknown"
 
 
 def run_process_ingest_jobs(
@@ -566,6 +509,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Override target ETL version",
     )
     rep_p.add_argument("--dry-run", action="store_true", help="Count matching stages only")
+    rep_p.add_argument(
+        "--include-dead-lettered",
+        action="store_true",
+        help="Replay dead-lettered and backed-off stages too, clearing each as it starts",
+    )
+    rep_p.add_argument(
+        "--actor",
+        default=None,
+        help="Reason or ticket for clearing dead letters; audited next to the OS user",
+    )
     rep_p.add_argument("--database-url", default=None, help="Optional database URL override")
     rep_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
 
@@ -727,6 +680,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stage_id=stage_uuid,
                 target_etl_version=args.target_etl_version,
                 dry_run=bool(args.dry_run),
+                include_dead_lettered=bool(args.include_dead_lettered),
+                actor=args.actor,
                 database_url=args.database_url,
             )
         except ValueError as exc:
@@ -738,8 +693,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 json.dumps(
                     {
                         "matched_stages": rep.matched_stages,
+                        "deferred_stages": rep.deferred_stages,
+                        "skipped_dead_lettered": rep.skipped_dead_lettered,
+                        "waiting_stages": rep.waiting_stages,
                         "replayed_stages": rep.replayed_stages,
                         "failed_stages": rep.failed_stages,
+                        "dead_lettered_stages": rep.dead_lettered_stages,
                         "target_etl_version": rep.target_etl_version,
                         "dry_run": rep.dry_run,
                     }
@@ -748,9 +707,24 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             print(
                 f"Replay complete (dry_run={rep.dry_run}): matched={rep.matched_stages} "
-                f"replayed={rep.replayed_stages} failed={rep.failed_stages}"
+                f"replayed={rep.replayed_stages} failed={rep.failed_stages} "
+                f"dead_lettered={rep.dead_lettered_stages} deferred={rep.deferred_stages}"
             )
-        return 0 if rep.failed_stages == 0 else 1
+        if rep.skipped_dead_lettered:
+            print(
+                f"{rep.skipped_dead_lettered} matching stage(s) are dead-lettered and were not "
+                "replayed; rerun with --include-dead-lettered to retry them",
+                file=sys.stderr,
+            )
+        if rep.waiting_stages:
+            print(
+                f"{rep.waiting_stages} matching stage(s) are waiting out an infrastructure "
+                "backoff or are leased by a running replay; retry later"
+                + ("" if args.include_dead_lettered else " or use --include-dead-lettered"),
+                file=sys.stderr,
+            )
+        blocked = bool(args.stage_id) and bool(rep.skipped_dead_lettered or rep.waiting_stages)
+        return 0 if rep.failed_stages == 0 and rep.deferred_stages == 0 and not blocked else 1
 
     if args.command == "process-ingest-jobs":
         try:

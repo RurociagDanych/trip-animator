@@ -225,6 +225,23 @@ class Stage(Base):
         Integer, default=1, server_default=text("1"), nullable=False
     )
     bronze_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    silver_replay_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
+    silver_replay_last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    silver_replay_failed_etl_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    silver_replay_dead_lettered_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    silver_replay_next_attempt_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    silver_replay_leased_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    silver_replay_deferrals: Mapped[int] = mapped_column(
+        Integer, default=0, server_default=text("0"), nullable=False
+    )
     activity_type: Mapped[str] = mapped_column(
         String(32), default="cycling", server_default="cycling", nullable=False
     )
