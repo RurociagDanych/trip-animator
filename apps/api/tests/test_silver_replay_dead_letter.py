@@ -5,6 +5,7 @@ import getpass
 import gzip
 import json
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1587,3 +1588,254 @@ def test_replay_succeeds_and_logs_warning_when_old_silver_delete_fails(
     records = [r for r in caplog.records if old_silver_key in r.getMessage()]
     assert records
     assert records[0].exc_info is not None
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_outcome"),
+    [
+        (lambda: OperationalError("COMMIT", {}, Exception("db lost")), "deferred"),
+        (lambda: RuntimeError("commit failed"), "failed"),
+    ],
+)
+def test_replay_commit_failure_deletes_new_silver_and_keeps_old_row_and_object(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: Callable[[], Exception],
+    expected_outcome: str,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    before = _stage(harness, sid)
+    old_silver_key = before.silver_object_key
+    harness.store.put_bytes(
+        old_silver_key, b"old-silver", content_type="application/vnd.apache.parquet"
+    )
+    written_new_keys: list[str] = []
+    real_put = harness.store.put_bytes
+
+    def track_put(key: str, data: bytes, **kwargs: object) -> None:
+        if (
+            key.startswith(f"silver/{before.project_id}/{before.id}_")
+            and key.endswith(".parquet")
+            and not key.endswith("_events.parquet")
+        ):
+            written_new_keys.append(key)
+        real_put(key, data, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness.store, "put_bytes", track_put)
+    with harness.session_factory() as db:
+        import contextlib
+
+        real_commit = db.commit
+        tripped = False
+
+        def fail_replay_commit() -> None:
+            nonlocal tripped
+            row = db.get(Stage, sid)
+            if not tripped and row is not None and row.etl_version == TARGET:
+                tripped = True
+                raise exc_factory()
+            real_commit()
+
+        # Default pysqlite autocommits RELEASE SAVEPOINT without an explicit outer BEGIN;
+        # bypass the nested savepoint here so db.rollback() mirrors Postgres commit failure.
+        monkeypatch.setattr(db, "begin_nested", contextlib.nullcontext)
+        monkeypatch.setattr(db, "commit", fail_replay_commit)
+        result = ingest.replay_one_stage(db, harness.store, sid, target_etl_version=TARGET)
+
+    assert result.outcome == expected_outcome
+    assert len(written_new_keys) == 1
+    assert not harness.store.exists(written_new_keys[0])
+    assert harness.store.exists(old_silver_key)
+    after = _stage(harness, sid)
+    assert after.silver_object_key == old_silver_key
+    assert after.etl_version == 0
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_outcome"),
+    [
+        (lambda: ValueError("bad summary"), "failed"),
+        (lambda: OperationalError("UPDATE", {}, Exception("db blip")), "deferred"),
+    ],
+)
+def test_replay_apply_failure_deletes_new_silver_and_keeps_old_row_and_object(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: Callable[[], Exception],
+    expected_outcome: str,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    before = _stage(harness, sid)
+    old_silver_key = before.silver_object_key
+    harness.store.put_bytes(
+        old_silver_key, b"old-silver", content_type="application/vnd.apache.parquet"
+    )
+    written_new_keys: list[str] = []
+    real_put = harness.store.put_bytes
+
+    def track_put(key: str, data: bytes, **kwargs: object) -> None:
+        if (
+            key.startswith(f"silver/{before.project_id}/{before.id}_")
+            and key.endswith(".parquet")
+            and not key.endswith("_events.parquet")
+        ):
+            written_new_keys.append(key)
+        real_put(key, data, **kwargs)  # type: ignore[arg-type]
+
+    def fail_apply(*args: object, **kwargs: object) -> None:
+        raise exc_factory()
+
+    monkeypatch.setattr(harness.store, "put_bytes", track_put)
+    monkeypatch.setattr(ingest, "_apply_stage_artifacts", fail_apply)
+    with harness.session_factory() as db:
+        result = ingest.replay_one_stage(db, harness.store, sid, target_etl_version=TARGET)
+
+    assert result.outcome == expected_outcome
+    assert len(written_new_keys) == 1
+    assert not harness.store.exists(written_new_keys[0])
+    assert harness.store.exists(old_silver_key)
+    after = _stage(harness, sid)
+    assert after.silver_object_key == old_silver_key
+    assert after.etl_version == 0
+
+
+@pytest.mark.parametrize(
+    ("exc_factory", "expected_outcome"),
+    [
+        (lambda: ValueError("corrupt events"), "failed"),
+        (lambda: ConnectionError("store outage"), "deferred"),
+    ],
+)
+def test_replay_cache_write_failure_deletes_new_silver_and_keeps_old_row_and_object(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    exc_factory: Callable[[], Exception],
+    expected_outcome: str,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    before = _stage(harness, sid)
+    old_silver_key = before.silver_object_key
+    harness.store.put_bytes(
+        old_silver_key, b"old-silver", content_type="application/vnd.apache.parquet"
+    )
+    written_new_keys: list[str] = []
+    real_put = harness.store.put_bytes
+
+    def track_put(key: str, data: bytes, **kwargs: object) -> None:
+        if (
+            key.startswith(f"silver/{before.project_id}/{before.id}_")
+            and key.endswith(".parquet")
+            and not key.endswith("_events.parquet")
+        ):
+            written_new_keys.append(key)
+        real_put(key, data, **kwargs)  # type: ignore[arg-type]
+
+    def fail_events(*args: object, **kwargs: object) -> None:
+        raise exc_factory()
+
+    monkeypatch.setattr(harness.store, "put_bytes", track_put)
+    monkeypatch.setattr(ingest, "store_stage_events", fail_events)
+    with harness.session_factory() as db:
+        result = ingest.replay_one_stage(db, harness.store, sid, target_etl_version=TARGET)
+
+    assert result.outcome == expected_outcome
+    assert len(written_new_keys) == 1
+    assert not harness.store.exists(written_new_keys[0])
+    assert harness.store.exists(old_silver_key)
+    after = _stage(harness, sid)
+    assert after.silver_object_key == old_silver_key
+    assert after.etl_version == 0
+
+
+def test_replay_silver_write_failure_cleans_up_new_silver_key(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    before = _stage(harness, sid)
+    old_silver_key = before.silver_object_key
+    harness.store.put_bytes(
+        old_silver_key, b"old-silver", content_type="application/vnd.apache.parquet"
+    )
+    written_new_keys: list[str] = []
+    real_put = harness.store.put_bytes
+
+    def partial_put(key: str, data: bytes, **kwargs: object) -> None:
+        real_put(key, data, **kwargs)  # type: ignore[arg-type]
+        if (
+            key.startswith(f"silver/{before.project_id}/{before.id}_")
+            and key.endswith(".parquet")
+            and not key.endswith("_events.parquet")
+        ):
+            written_new_keys.append(key)
+            raise ConnectionError("upload timed out after landing")
+
+    monkeypatch.setattr(harness.store, "put_bytes", partial_put)
+    with harness.session_factory() as db:
+        result = ingest.replay_one_stage(db, harness.store, sid, target_etl_version=TARGET)
+
+    assert result.outcome == "deferred"
+    assert len(written_new_keys) == 1
+    assert not harness.store.exists(written_new_keys[0])
+    assert harness.store.exists(old_silver_key)
+    after = _stage(harness, sid)
+    assert after.silver_object_key == old_silver_key
+    assert after.etl_version == 0
+
+
+def test_replay_write_phase_db_outage_still_deletes_new_silver_and_defers(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    before = _stage(harness, sid)
+    old_silver_key = before.silver_object_key
+    harness.store.put_bytes(
+        old_silver_key, b"old-silver", content_type="application/vnd.apache.parquet"
+    )
+    written_new_keys: list[str] = []
+    real_put = harness.store.put_bytes
+
+    def track_put(key: str, data: bytes, **kwargs: object) -> None:
+        if (
+            key.startswith(f"silver/{before.project_id}/{before.id}_")
+            and key.endswith(".parquet")
+            and not key.endswith("_events.parquet")
+        ):
+            written_new_keys.append(key)
+        real_put(key, data, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(harness.store, "put_bytes", track_put)
+    with harness.session_factory() as db:
+        import contextlib
+
+        real_commit = db.commit
+        real_stage_exists = ingest._stage_exists
+        tripped = False
+
+        def fail_commit() -> None:
+            nonlocal tripped
+            row = db.get(Stage, sid)
+            if not tripped and row is not None and row.etl_version == TARGET:
+                tripped = True
+                raise OperationalError("COMMIT", {}, Exception("db down"))
+            real_commit()
+
+        def fail_stage_exists(session: object, target_stage_id: uuid.UUID) -> bool:
+            if tripped:
+                raise OperationalError("SELECT", {}, Exception("db still down"))
+            return real_stage_exists(session, target_stage_id)  # type: ignore[arg-type]
+
+        monkeypatch.setattr(db, "begin_nested", contextlib.nullcontext)
+        monkeypatch.setattr(db, "commit", fail_commit)
+        monkeypatch.setattr(ingest, "_stage_exists", fail_stage_exists)
+        result = ingest.replay_one_stage(db, harness.store, sid, target_etl_version=TARGET)
+
+    assert result.outcome == "deferred"
+    assert len(written_new_keys) == 1
+    assert not harness.store.exists(written_new_keys[0])
+    assert harness.store.exists(old_silver_key)
+    after = _stage(harness, sid)
+    assert after.silver_object_key == old_silver_key
+    assert after.etl_version == 0
