@@ -8,6 +8,7 @@ import os
 import shutil
 import tempfile
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,11 @@ from trip_airflow.runtime import resolve_gold_output_dir
 
 _PARITY_TOLERANCE = 1e-6
 _MANIFEST_FILE = ".silver_cache_manifest.json"
+# A retire race (trim, split, delete during staging) costs one or two objects; more misses under
+# an unchanged key mean store and database disagree, so the build fails rather than publish a Gold
+# DB missing those stages. The larger limit applies so small deployments are not held to 10%.
+GOLD_MAX_MISSING_STAGES = 5
+GOLD_MAX_MISSING_FRACTION = 0.1
 logger = logging.getLogger(__name__)
 
 
@@ -59,6 +65,16 @@ def _list_active_stage_silver_refs(db: Session) -> list[SilverParquetRef]:
             )
         )
     return refs
+
+
+def _current_silver_key(db: Session, stage_id: str) -> str | None:
+    """Re-read a stage's current Silver key; None when the stage is gone or has no Silver."""
+    key = db.execute(
+        select(Stage.silver_object_key).where(Stage.id == uuid.UUID(stage_id))
+    ).scalar_one_or_none()
+    # Do not hold a transaction open across the remaining downloads.
+    db.rollback()
+    return key.strip() if key and key.strip() else None
 
 
 def _list_silver_object_tokens(
@@ -94,7 +110,17 @@ def _sync_silver_cache_deltas(
     store: ObjectStore,
     refs: list[SilverParquetRef],
     cache_dir: Path,
-) -> tuple[int, int]:
+    current_key: Callable[[str], str | None],
+) -> tuple[int, int, list[SilverParquetRef], list[str]]:
+    """Stage `refs` into `cache_dir`; return (downloaded, reused, refs staged, skipped stage ids).
+
+    A missing object means the key was retired after the refs were read (trim, split, delete).
+    `current_key` re-reads the stage once: a changed key is downloaded instead, a deleted stage
+    or an object still missing under an unchanged key is skipped, so the build does not fail on
+    this race. Objects missing under an unchanged key beyond `GOLD_MAX_MISSING_STAGES` or
+    `GOLD_MAX_MISSING_FRACTION` of `refs` raise ValueError; stages that were deleted or moved on
+    do not count. Any other download error propagates.
+    """
     cache_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = cache_dir / _MANIFEST_FILE
     prev_manifest: dict[str, str] = {}
@@ -130,20 +156,72 @@ def _sync_silver_cache_deltas(
     downloaded = 0
     reused = 0
     new_manifest: dict[str, str] = {}
+    staged: list[SilverParquetRef] = []
+    skipped: list[str] = []
+    missing_unchanged = 0
 
     for ref, rel_path, dest in staged_targets:
         tok = tokens.get(ref.key, "")
         manifest_val = f"{ref.key}|{tok}" if tok and tok != "unknown" else ""
         if manifest_val and prev_manifest.get(rel_path) == manifest_val and dest.is_file():
             reused += 1
-        else:
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_bytes(store.get_bytes(ref.key))
-            downloaded += 1
+            staged.append(ref)
+            new_manifest[rel_path] = manifest_val
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            data = store.get_bytes(ref.key)
+        except FileNotFoundError:
+            new_key = current_key(ref.stage_id)
+            if new_key is None:
+                logger.warning(
+                    "Skipping stage %s: deleted while staging (Silver %s is gone)",
+                    ref.stage_id,
+                    ref.key,
+                )
+                dest.unlink(missing_ok=True)
+                skipped.append(ref.stage_id)
+                continue
+            if new_key == ref.key:
+                logger.warning(
+                    "Skipping stage %s: Silver %s is missing and the stage key is unchanged",
+                    ref.stage_id,
+                    ref.key,
+                )
+                dest.unlink(missing_ok=True)
+                skipped.append(ref.stage_id)
+                missing_unchanged += 1
+                continue
+            logger.warning(
+                "Stage %s moved to a new Silver key while staging: %s -> %s",
+                ref.stage_id,
+                ref.key,
+                new_key,
+            )
+            try:
+                data = store.get_bytes(new_key)
+            except FileNotFoundError:
+                logger.warning(
+                    "Skipping stage %s: new Silver %s is missing as well", ref.stage_id, new_key
+                )
+                dest.unlink(missing_ok=True)
+                skipped.append(ref.stage_id)
+                continue
+            ref = SilverParquetRef(key=new_key, project_id=ref.project_id, stage_id=ref.stage_id)
+            manifest_val = ""
+        dest.write_bytes(data)
+        downloaded += 1
+        staged.append(ref)
         new_manifest[rel_path] = manifest_val
 
     manifest_path.write_text(json.dumps(new_manifest, sort_keys=True), encoding="utf-8")
-    return downloaded, reused
+    allowed_missing = max(GOLD_MAX_MISSING_STAGES, int(GOLD_MAX_MISSING_FRACTION * len(refs)))
+    if missing_unchanged > allowed_missing:
+        raise ValueError(
+            f"{missing_unchanged} of {len(refs)} referenced stages have a missing Silver object "
+            f"under an unchanged key, above the limit of {allowed_missing}"
+        )
+    return downloaded, reused, staged, skipped
 
 
 def _summit_names_from_env() -> SummitNamesLoader:
@@ -198,7 +276,15 @@ def materialize_gold_marts(
     target_db = resolved_gold_dir / "trip_analytics.duckdb"
     silver_cache_dir = resolved_gold_dir / ".silver_cache"
 
-    downloaded, reused = _sync_silver_cache_deltas(store, refs, silver_cache_dir)
+    referenced_count = len(refs)
+    downloaded, reused, refs, skipped = _sync_silver_cache_deltas(
+        store, refs, silver_cache_dir, lambda stage_id: _current_silver_key(db, stage_id)
+    )
+    if not refs:
+        raise ValueError(
+            "No Silver Parquet objects could be staged for active stages "
+            f"({referenced_count} referenced, {len(skipped)} skipped)"
+        )
 
     with tempfile.TemporaryDirectory(prefix="trip_dbt_gold_") as tmp_root:
         tmp_path = Path(tmp_root)
@@ -308,6 +394,8 @@ def materialize_gold_marts(
         "project_ids_count": len({ref.project_id for ref in refs}),
         "downloaded_count": downloaded,
         "cached_count": reused,
+        "skipped_stage_ids": skipped,
+        "skipped_count": len(skipped),
     }
 
 

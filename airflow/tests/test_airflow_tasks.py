@@ -705,18 +705,20 @@ def test_dbt_gold_task_replaces_the_stored_names_when_a_build_is_loaded(
     assert captured["summit_names_keep_stored"] is False
 
 
-def _write_minimal_marts(db_path: Path) -> None:
-    """Create the smallest mart set that passes `validate_gold_marts` for one stage."""
+def _write_minimal_marts(db_path: Path, stages: int = 1) -> None:
+    """Create the smallest mart set that passes `validate_gold_marts` for `stages` stages."""
     con = duckdb.connect(str(db_path))
     try:
         con.execute(
             "CREATE OR REPLACE TABLE mart_stage_summary AS SELECT 1::BIGINT AS point_count, "
             "1.0 AS total_distance_m, 0.0 AS elevation_gain_m, 0.0 AS elevation_loss_m, "
-            "0.0 AS moving_seconds, 0.0 AS elapsed_seconds"
+            "0.0 AS moving_seconds, 0.0 AS elapsed_seconds FROM range(?)",
+            [stages],
         )
         con.execute(
-            "CREATE OR REPLACE TABLE mart_trip_daily_summary AS SELECT 1::BIGINT AS stage_count, "
-            "1::BIGINT AS total_points, 1.0 AS total_distance_m, 0.0 AS total_elevation_gain_m, "
+            "CREATE OR REPLACE TABLE mart_trip_daily_summary AS "
+            f"SELECT {stages}::BIGINT AS stage_count, {stages}::BIGINT AS total_points, "
+            f"{stages}.0 AS total_distance_m, 0.0 AS total_elevation_gain_m, "
             "0.0 AS total_elevation_loss_m, 0.0 AS total_moving_seconds, "
             "0.0 AS total_elapsed_seconds"
         )
@@ -1149,3 +1151,208 @@ def test_dbt_gold_pipeline_sweeps_stale_silver_cache_files_on_key_rotation(
         con.close()
 
     assert rows == [(str(stage.id), 2)]
+
+
+class _RetiringStore(FakeObjectStore):
+    """Fake store that runs a hook the first time a given key is requested, then reports it gone."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_get: dict[str, Any] = {}
+        self.get_calls: list[str] = []
+
+    def get_bytes(self, key: str) -> bytes:
+        self.get_calls.append(key)
+        hook = self.on_get.pop(key, None)
+        if hook is not None:
+            hook()
+        return super().get_bytes(key)
+
+
+def _materialize_with_two_stages(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    retire: Any,
+    stage_count: int = 2,
+) -> tuple[dict[str, Any], list[str], _RetiringStore]:
+    """Stage `stage_count` stages and let `retire(engine, store, keys, stage)` race the staging."""
+    store = _RetiringStore()
+    proj = uuid.uuid4()
+    labels = [chr(ord("a") + i) for i in range(stage_count)]
+    stage_ids = {label: uuid.uuid4() for label in labels}
+    stage_a = stage_ids["a"]
+    keys = {label: f"silver/{proj}/{label}.parquet" for label in labels}
+    for label, stage in stage_ids.items():
+        df, _ = build_silver_dataframe(
+            parse_gpx_bytes(SAMPLE_GPX), trip_id=str(proj), stage_id=str(stage)
+        )
+        path = write_silver_parquet(df, tmp_path / f"{label}.parquet")
+        store.put_bytes(keys[label], path.read_bytes())
+    seen: dict[str, Any] = {}
+
+    def _fake_run(glob: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        files = sorted(p.name for p in Path(glob).parent.parent.rglob("*.parquet"))
+        seen["files"] = files
+        _write_minimal_marts(out_dir / "trip_analytics.duckdb", stages=len(files))
+        return {}
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    engine = create_engine("sqlite:///:memory:")
+    Stage.__table__.create(engine)
+    try:
+        with Session(engine) as db:
+            for order, (label, stage) in enumerate(stage_ids.items(), start=1):
+                db.add(
+                    Stage(
+                        id=stage,
+                        project_id=proj,
+                        source_type="gpx",
+                        name=label,
+                        stage_order=order,
+                        day_index=1,
+                        bronze_object_key=f"bronze/{label}.gpx",
+                        silver_object_key=keys[label],
+                        point_count=3,
+                        distance_m=100.0,
+                    )
+                )
+            db.commit()
+            # Stages download in id order, so any key can be the first one fetched.
+            raced = False
+
+            def race() -> None:
+                nonlocal raced
+                if not raced:
+                    raced = True
+                    retire(engine, store, keys, stage_a)
+
+            for key in keys.values():
+                store.on_get[key] = race
+            result = materialize_gold_marts(
+                db, store, gold_dir=tmp_path / "gold", summit_names=_summit_names_loader(tmp_path)
+            )
+    finally:
+        engine.dispose()
+    return result, seen["files"], store
+
+
+def _set_key(engine: Any, stage_id: uuid.UUID, key: str | None) -> None:
+    with Session(engine) as other:
+        if key is None:
+            other.delete(other.get(Stage, stage_id))
+        else:
+            other.get(Stage, stage_id).silver_object_key = key  # type: ignore[union-attr]
+        other.commit()
+
+
+def test_gold_build_downloads_the_new_key_of_a_stage_retired_during_staging(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        new_key = keys["a"].replace("a.parquet", "a2.parquet")
+        store.put_bytes(new_key, store.blobs.pop(keys["a"]))
+        _set_key(engine, stage, new_key)
+
+    result, files, store = _materialize_with_two_stages(monkeypatch, tmp_path, retire)
+    assert result["silver_count"] == 2
+    assert len(files) == 2
+    assert store.get_calls.count(next(k for k in store.get_calls if k.endswith("a2.parquet"))) == 1
+
+
+def test_gold_build_skips_a_stage_deleted_during_staging_and_adjusts_the_count(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        store.delete(keys["a"])
+        _set_key(engine, stage, None)
+
+    caplog.set_level("WARNING")
+    result, files, _ = _materialize_with_two_stages(monkeypatch, tmp_path, retire)
+    assert result["silver_count"] == 1
+    assert result["stage_ids_count"] == 1
+    assert len(files) == 1
+    assert "deleted" in caplog.text
+
+
+def test_gold_build_skips_a_missing_object_with_an_unchanged_key_and_warns(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        store.delete(keys["a"])
+
+    caplog.set_level("WARNING")
+    result, files, _ = _materialize_with_two_stages(monkeypatch, tmp_path, retire)
+    assert result["silver_count"] == 1
+    assert len(files) == 1
+    assert "unchanged" in caplog.text
+
+
+def test_gold_build_still_fails_on_a_download_error_other_than_not_found(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        raise PermissionError("denied")
+
+    with pytest.raises(PermissionError):
+        _materialize_with_two_stages(monkeypatch, tmp_path, retire)
+
+
+def _stage_id_for_key(engine: Any, silver_key: str) -> uuid.UUID:
+    """Look up the id of the stage that references `silver_key`."""
+    with Session(engine) as other:
+        return other.execute(
+            select(Stage.id).where(Stage.silver_object_key == silver_key)
+        ).scalar_one()
+
+
+def test_gold_build_reports_the_skipped_stages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        store.delete(keys["a"])
+
+    result, _, _ = _materialize_with_two_stages(monkeypatch, tmp_path, retire)
+    assert result["skipped_count"] == 1
+    assert len(result["skipped_stage_ids"]) == 1
+
+
+def test_gold_build_fails_and_keeps_the_previous_db_when_too_many_objects_are_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    previous = tmp_path / "gold" / "trip_analytics.duckdb"
+    previous.parent.mkdir(parents=True)
+    _write_minimal_marts(previous, stages=1)
+    before = previous.read_bytes()
+
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        for label in "abcdef":
+            store.delete(keys[label])
+
+    with pytest.raises(ValueError, match="6 of 7"):
+        _materialize_with_two_stages(monkeypatch, tmp_path, retire, stage_count=7)
+    assert previous.read_bytes() == before
+
+
+def test_gold_build_ignores_deleted_stages_when_counting_missing_objects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        for label in "abcdefg":
+            row_id = _stage_id_for_key(engine, keys[label])
+            store.delete(keys[label])
+            _set_key(engine, row_id, None)
+
+    result, _, _ = _materialize_with_two_stages(monkeypatch, tmp_path, retire, stage_count=8)
+    assert result["silver_count"] == 1
+    assert result["skipped_count"] == 7
+
+
+def test_gold_build_with_no_staged_stage_reports_the_counts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        store.delete(keys["a"])
+        store.delete(keys["b"])
+
+    with pytest.raises(ValueError, match="2 referenced, 2 skipped"):
+        _materialize_with_two_stages(monkeypatch, tmp_path, retire)
