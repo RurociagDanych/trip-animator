@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import uuid
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 import trip_api.routers.stages as stages_router
@@ -1521,3 +1521,130 @@ def test_stage_split_concurrent_change_returns_409_and_strava_delete_keeps_share
         db.commit()
         with pytest.raises(FileNotFoundError):
             harness.store.resolve_existing_path(shared_bronze_key)
+
+
+def _upload_timed_stage(
+    harness: AppHarness, sample_gpx: bytes, email: str
+) -> tuple[Any, dict[str, str], str, str]:
+    harness.create_user(email)
+    client, csrf = harness.login_client(email)
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        headers=headers,
+    ).json()["id"]
+    return client, headers, project_id, stage_id
+
+
+def _silver_key_of(harness: AppHarness, stage_id: str) -> str:
+    with harness.session_factory() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        return row.silver_object_key
+
+
+def _record_store_calls(harness: AppHarness, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+    for name in (
+        "get_bytes",
+        "get_file",
+        "resolve_existing_path",
+        "open_stream",
+        "put_bytes",
+        "put_file",
+        "copy",
+        "delete",
+    ):
+        real = getattr(harness.store, name)
+
+        def spy(*args: Any, _real: Any = real, _name: str = name, **kwargs: Any) -> Any:
+            calls.append(_name)
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(harness.store, name, spy)
+    return calls
+
+
+def test_stage_trim_writes_silver_to_a_new_key_and_drops_the_old_one(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "trim-newkey@example.com"
+    )
+    old_key = _silver_key_of(harness, stage_id)
+
+    response = client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 60.0, "trim_end_s": 120.0},
+        headers=headers,
+    )
+
+    assert response.status_code == 200
+    new_key = _silver_key_of(harness, stage_id)
+    assert new_key != old_key
+    assert harness.store.exists(new_key)
+    assert not harness.store.exists(old_key)
+
+
+def test_stage_edit_without_a_silver_rebuild_does_not_touch_the_object_store(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "rename-nos3@example.com"
+    )
+    url = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    assert (
+        client.patch(
+            url, json={"trim_start_s": 60.0, "trim_end_s": 120.0}, headers=headers
+        ).status_code
+        == 200
+    )
+    calls = _record_store_calls(harness, monkeypatch)
+
+    renamed = client.patch(url, json={"name": "Renamed"}, headers=headers)
+    same_trim = client.patch(
+        url,
+        json={"name": "Again", "trim_start_s": 60.0, "trim_end_s": 120.0},
+        headers=headers,
+    )
+
+    assert renamed.status_code == 200 and renamed.json()["name"] == "Renamed"
+    assert same_trim.status_code == 200 and same_trim.json()["name"] == "Again"
+    assert calls == []
+
+
+def test_stage_trim_rejected_when_the_stage_changed_meanwhile_leaves_no_object_behind(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "trim-conflict@example.com"
+    )
+    old_key = _silver_key_of(harness, stage_id)
+    objects_before = {info.key for info in harness.store.iter_objects("")}
+    real_materialize = stages_router.materialize_silver_parquet
+
+    def materialize_then_replay(*args: Any, **kwargs: Any) -> Any:
+        with harness.session_factory() as other:
+            row = other.get(Stage, uuid.UUID(stage_id))
+            assert row is not None
+            row.etl_version += 1
+            other.commit()
+        return real_materialize(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "materialize_silver_parquet", materialize_then_replay)
+
+    response = client.patch(
+        f"/api/v1/projects/{project_id}/stages/{stage_id}",
+        json={"trim_start_s": 60.0, "trim_end_s": 120.0},
+        headers=headers,
+    )
+
+    assert response.status_code == 409
+    assert _silver_key_of(harness, stage_id) == old_key
+    assert {info.key for info in harness.store.iter_objects("")} == objects_before
+    with harness.session_factory() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        assert row.trim_start_s is None and row.trim_end_s is None

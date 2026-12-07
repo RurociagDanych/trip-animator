@@ -4,6 +4,7 @@ import asyncio
 import logging
 import tempfile
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, tzinfo
 from pathlib import Path
 from typing import Annotated, cast
@@ -13,10 +14,12 @@ import polars as pl
 from fastapi import APIRouter, Body, File, Form, HTTPException, Request, Response, UploadFile
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from trip_object_store import ObjectStore
 from trip_telemetry import (
     ActivityType,
     GpxParseError,
     ParsedTrack,
+    SilverTelemetrySummary,
     TrackParseError,
     apply_non_destructive_trim,
     build_lod_cache_from_parquet,
@@ -48,7 +51,6 @@ from trip_api.services import (
     get_owned_project,
     get_project_stages,
     get_silver_total_elapsed_s,
-    invalidate_or_rebuild_stage_lod_cache,
     materialize_silver_parquet,
     persist_or_delete_stage_chart_cache,
     persist_or_delete_stage_lod_cache,
@@ -349,6 +351,92 @@ def _lock_stage_row(db: Session, stage_id: uuid.UUID, project_id: uuid.UUID) -> 
     )
 
 
+@dataclass(frozen=True)
+class _TrimBuild:
+    """Everything a trim edit builds from the stage's Silver before any row lock is taken."""
+
+    summary: SilverTelemetrySummary
+    silver_key: str
+    lod_gz: bytes
+    chart_gz: bytes
+    events_bytes: bytes | None
+
+
+def _build_trim_artifacts(
+    store: ObjectStore,
+    stage: Stage,
+    *,
+    trim_start_s: float | None,
+    trim_end_s: float | None,
+) -> _TrimBuild:
+    """Read the stage's Silver, build the trimmed one and its caches, and store the Silver.
+
+    Raises `ValueError` for a trim the telemetry rejects. The trimmed Silver goes to a new key,
+    like the first part of a split, so no other writer of the stage's old key can be overwritten
+    by this edit or overwrite it.
+    """
+    with materialize_silver_parquet(store, stage) as parquet_path:
+        df = pl.read_parquet(parquet_path)
+    trimmed_df, summary = apply_non_destructive_trim(
+        df,
+        trim_start_s=trim_start_s,
+        trim_end_s=trim_end_s,
+    )
+    events_bytes: bytes | None = None
+    with tempfile.TemporaryDirectory(prefix="trip_trim_") as tmpdir:
+        tmp_parquet = write_silver_parquet(trimmed_df, Path(tmpdir) / f"{stage.id}.parquet")
+        silver_bytes = tmp_parquet.read_bytes()
+        lod_gz = build_lod_cache_from_parquet(
+            tmp_parquet, trim_start_s=trim_start_s, trim_end_s=trim_end_s
+        )
+        chart_gz = build_stage_chart_cache_bytes(
+            tmp_parquet, trim_start_s=trim_start_s, trim_end_s=trim_end_s
+        )
+        events_path = Path(tmpdir) / f"{stage.id}_events.parquet"
+        names = current_summit_names()
+        build_stage_events_parquet(
+            tmp_parquet,
+            events_path,
+            stage_id=str(stage.id),
+            trim_start_s=trim_start_s,
+            trim_end_s=trim_end_s,
+            summit_names=names,
+        )
+        if events_path.exists() and not names.pending:
+            events_bytes = events_path.read_bytes()
+    silver_key = f"silver/{stage.project_id}/{stage.id}_{uuid.uuid4().hex[:8]}.parquet"
+    store.put_bytes(silver_key, silver_bytes, content_type="application/vnd.apache.parquet")
+    return _TrimBuild(
+        summary=summary,
+        silver_key=silver_key,
+        lod_gz=lod_gz,
+        chart_gz=chart_gz,
+        events_bytes=events_bytes,
+    )
+
+
+def _delete_object_quietly(store: ObjectStore, key: str, what: str) -> None:
+    """Delete an object, logging instead of raising so cleanup never changes a response."""
+    try:
+        store.delete(key)
+    except Exception:
+        logger.warning("Failed to delete %s %s", what, key)
+
+
+def _lock_project_row(db: Session, project_id: uuid.UUID) -> Project | None:
+    """Load a project and lock its row with `FOR UPDATE`, reading the committed state.
+
+    Edits that also lock a stage take this lock first, as split and delete do: the project
+    lock is the outer one, and acquiring them in the other order can deadlock.
+    """
+    return db.scalar(
+        select(Project)
+        .where(Project.id == project_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
 @router.patch("/stages/{stage_id}", response_model=StageOut)
 def update_stage(
     project_id: uuid.UUID,
@@ -358,10 +446,21 @@ def update_stage(
     db: DbSession,
     store: StoreDep,
 ) -> StageOut:
+    """Update a stage; a trim change rebuilds its Silver before locking and commits optimistically.
+
+    Object-store reads and builds run without row locks. The rows are locked afterwards
+    (project, then stage) and the stage is compared with what the build started from; a
+    mismatch, such as a replay or split that committed meanwhile, returns 409.
+    """
     project = get_owned_project(db, project_id, auth.user.id)
-    stage = _lock_stage_row(db, stage_id, project.id)
+    stage = db.scalar(select(Stage).where(Stage.id == stage_id, Stage.project_id == project.id))
     if stage is None:
         raise HTTPException(status_code=404, detail="Stage not found")
+
+    source_silver_key = stage.silver_object_key
+    source_etl_version = stage.etl_version
+    source_trim_start_s = stage.trim_start_s
+    source_trim_end_s = stage.trim_end_s
 
     next_start = (
         body.trim_start_s if "trim_start_s" in body.model_fields_set else stage.trim_start_s
@@ -371,6 +470,9 @@ def update_stage(
         "trim_start_s" in body.model_fields_set or "trim_end_s" in body.model_fields_set
     )
     has_next_trim = next_start is not None or next_end is not None
+    trim_changed = (
+        "trim_start_s" in body.model_fields_set and body.trim_start_s != stage.trim_start_s
+    ) or ("trim_end_s" in body.model_fields_set and body.trim_end_s != stage.trim_end_s)
 
     if has_next_trim and trim_fields_touched:
         if not stage.has_timestamps:
@@ -382,6 +484,7 @@ def update_stage(
             raise HTTPException(
                 status_code=422, detail="trim_end_s must be greater than trim_start_s"
             )
+    if has_next_trim and trim_changed:
         total_elapsed_s = max(stage.elapsed_seconds, get_silver_total_elapsed_s(store, stage))
         if (next_start is not None and next_start > total_elapsed_s) or (
             next_end is not None and next_end > total_elapsed_s
@@ -391,109 +494,100 @@ def update_stage(
                 detail="Trim bounds cannot exceed stage duration",
             )
 
-    trim_changed = (
-        "trim_start_s" in body.model_fields_set and body.trim_start_s != stage.trim_start_s
-    ) or ("trim_end_s" in body.model_fields_set and body.trim_end_s != stage.trim_end_s)
-
-    staged_silver_bytes: bytes | None = None
-    staged_lod_gz: bytes | None = None
-    staged_chart_gz: bytes | None = None
-    staged_events_bytes: bytes | None = None
-
-    if trim_changed:
-        try:
-            with materialize_silver_parquet(store, stage) as parquet_path:
-                df = pl.read_parquet(parquet_path)
-                trimmed_df, summary = apply_non_destructive_trim(
-                    df,
-                    trim_start_s=next_start,
-                    trim_end_s=next_end,
+    trim_build: _TrimBuild | None = None
+    committed = False
+    try:
+        if trim_changed:
+            try:
+                trim_build = _build_trim_artifacts(
+                    store, stage, trim_start_s=next_start, trim_end_s=next_end
                 )
-                with tempfile.TemporaryDirectory(prefix="trip_trim_") as tmpdir:
-                    tmp_parquet = write_silver_parquet(
-                        trimmed_df,
-                        Path(tmpdir) / f"{stage.id}.parquet",
-                    )
-                    staged_silver_bytes = tmp_parquet.read_bytes()
-                    staged_lod_gz = build_lod_cache_from_parquet(
-                        tmp_parquet,
-                        trim_start_s=next_start,
-                        trim_end_s=next_end,
-                    )
-                    staged_chart_gz = build_stage_chart_cache_bytes(
-                        tmp_parquet,
-                        trim_start_s=next_start,
-                        trim_end_s=next_end,
-                    )
-                    events_path = Path(tmpdir) / f"{stage.id}_events.parquet"
-                    names = current_summit_names()
-                    build_stage_events_parquet(
-                        tmp_parquet,
-                        events_path,
-                        stage_id=str(stage.id),
-                        trim_start_s=next_start,
-                        trim_end_s=next_end,
-                        summit_names=names,
-                    )
-                    if events_path.exists() and not names.pending:
-                        staged_events_bytes = events_path.read_bytes()
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except FileNotFoundError:
+                # A split or replay can retire the Silver key between the snapshot and the read.
+                current_key = db.scalar(select(Stage.silver_object_key).where(Stage.id == stage_id))
+                if current_key == source_silver_key:
+                    raise
+                raise HTTPException(
+                    status_code=409,
+                    detail="Stage telemetry changed concurrently; please retry the trim",
+                ) from None
 
-        stage.point_count = summary.point_count
-        stage.distance_m = summary.distance_m
-        stage.elevation_gain_m = summary.elevation_gain_m
-        stage.elevation_loss_m = summary.elevation_loss_m
-        stage.moving_seconds = summary.moving_seconds
-        stage.elapsed_seconds = summary.elapsed_seconds
-        stage.min_lat = summary.min_lat
-        stage.max_lat = summary.max_lat
-        stage.min_lon = summary.min_lon
-        stage.max_lon = summary.max_lon
+        locked_project = _lock_project_row(db, project.id)
+        if locked_project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        project = locked_project
+        stage = _lock_stage_row(db, stage_id, project.id)
+        if stage is None:
+            raise HTTPException(status_code=404, detail="Stage not found")
 
-    if body.name is not None:
-        stage.name = body.name.strip()
-    if body.day_index is not None:
-        stage.day_index = body.day_index
-    if body.activity_type is not None:
-        stage.activity_type = body.activity_type
-    if "trim_start_s" in body.model_fields_set:
-        stage.trim_start_s = body.trim_start_s
-    if "trim_end_s" in body.model_fields_set:
-        stage.trim_end_s = body.trim_end_s
+        if trim_build is not None and (
+            stage.silver_object_key != source_silver_key
+            or stage.etl_version != source_etl_version
+            or stage.trim_start_s != source_trim_start_s
+            or stage.trim_end_s != source_trim_end_s
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Stage telemetry changed concurrently; please retry the trim",
+            )
 
-    write_audit_event(
-        db,
-        user_id=auth.user.id,
-        project_id=project.id,
-        event_type="stage.updated",
-        metadata={
-            "stage_id": str(stage.id),
-            "name": stage.name,
-            "activity_type": stage.activity_type,
-        },
-    )
-    db.commit()
+        if trim_build is not None:
+            summary = trim_build.summary
+            stage.silver_object_key = trim_build.silver_key
+            stage.point_count = summary.point_count
+            stage.distance_m = summary.distance_m
+            stage.elevation_gain_m = summary.elevation_gain_m
+            stage.elevation_loss_m = summary.elevation_loss_m
+            stage.moving_seconds = summary.moving_seconds
+            stage.elapsed_seconds = summary.elapsed_seconds
+            stage.min_lat = summary.min_lat
+            stage.max_lat = summary.max_lat
+            stage.min_lon = summary.min_lon
+            stage.max_lon = summary.max_lon
+        if body.name is not None:
+            stage.name = body.name.strip()
+        if body.day_index is not None:
+            stage.day_index = body.day_index
+        if body.activity_type is not None:
+            stage.activity_type = body.activity_type
+        if "trim_start_s" in body.model_fields_set:
+            stage.trim_start_s = body.trim_start_s
+        if "trim_end_s" in body.model_fields_set:
+            stage.trim_end_s = body.trim_end_s
+
+        write_audit_event(
+            db,
+            user_id=auth.user.id,
+            project_id=project.id,
+            event_type="stage.updated",
+            metadata={
+                "stage_id": str(stage.id),
+                "name": stage.name,
+                "activity_type": stage.activity_type,
+            },
+        )
+        db.commit()
+        committed = True
+    except Exception:
+        if not committed:
+            db.rollback()
+            if trim_build is not None:
+                _delete_object_quietly(store, trim_build.silver_key, "unused trimmed Silver key")
+        raise
     db.refresh(stage)
 
-    if trim_changed:
-        if staged_silver_bytes is not None:
-            store.put_bytes(
-                stage.silver_object_key,
-                staged_silver_bytes,
-                content_type="application/vnd.apache.parquet",
-            )
-        if staged_lod_gz is not None:
-            persist_or_delete_stage_lod_cache(store, stage, staged_lod_gz)
-        else:
-            invalidate_or_rebuild_stage_lod_cache(store, stage)
-        if staged_chart_gz is not None:
-            persist_or_delete_stage_chart_cache(store, stage, staged_chart_gz)
-        if staged_events_bytes is not None:
+    if trim_build is not None:
+        if source_silver_key != trim_build.silver_key:
+            _delete_object_quietly(store, source_silver_key, "superseded Silver key")
+        persist_or_delete_stage_lod_cache(store, stage, trim_build.lod_gz)
+        persist_or_delete_stage_chart_cache(store, stage, trim_build.chart_gz)
+        if trim_build.events_bytes is not None:
             try:
                 store.put_bytes(
                     stage_events_cache_key(stage.project_id, stage.id),
-                    staged_events_bytes,
+                    trim_build.events_bytes,
                     content_type="application/vnd.apache.parquet",
                 )
             except Exception as exc:
@@ -545,16 +639,10 @@ def split_stage(
     old_part1_silver_key: str | None = None
     committed = False
     try:
-        if db.get_bind().dialect.name == "postgresql":
-            locked_project = db.scalar(
-                select(Project)
-                .where(Project.id == project.id)
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
-            if locked_project is None:
-                raise HTTPException(status_code=404, detail="Project not found")
-            project = locked_project
+        locked_project = _lock_project_row(db, project.id)
+        if locked_project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
+        project = locked_project
 
         stage = _lock_stage_row(db, stage_id, project.id)
         if stage is None:
