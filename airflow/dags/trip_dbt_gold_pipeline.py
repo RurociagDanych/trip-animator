@@ -39,7 +39,8 @@ def trip_dbt_gold_pipeline() -> None:
     @task
     def discover_silver_parquets() -> dict[str, int]:
         with open_runtime() as rt:
-            return discover_silver_parquets_fn(rt.store)
+            with rt.session_factory() as db:
+                return discover_silver_parquets_fn(db)
 
     @task.short_circuit
     def has_silver_parquets(discovery: dict[str, int]) -> bool:
@@ -48,7 +49,8 @@ def trip_dbt_gold_pipeline() -> None:
     @task
     def materialize_gold_marts() -> dict[str, Any]:
         with open_runtime() as rt:
-            return materialize_gold_marts_fn(rt.store, gold_key=rt.settings.gold_s3_key)
+            with rt.session_factory() as db:
+                return materialize_gold_marts_fn(db, rt.store, gold_key=rt.settings.gold_s3_key)
 
     @task
     def validate_gold_marts(materialize_result: dict[str, Any]) -> dict[str, Any]:

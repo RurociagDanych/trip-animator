@@ -6,6 +6,8 @@ import os
 import re
 import socket
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -16,7 +18,8 @@ import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 from airflow.exceptions import AirflowTaskTerminated, AirflowTaskTimeout
-from sqlalchemy import select
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
 from trip_airflow.dbt_gold import (
     discover_silver_parquets,
     materialize_gold_marts,
@@ -45,6 +48,7 @@ from trip_api.db import (
     RenderJob,
     SessionRecord,
     Stage,
+    VaultActivity,
 )
 from trip_api.security import SsrfBlockedError, decrypt_secret, encrypt_secret
 from trip_api.services import stage_lod_cache_key
@@ -63,17 +67,49 @@ if TYPE_CHECKING:
 from conftest import SAMPLE_GPX, FakeObjectStore, fake_public_getaddrinfo
 
 
+@contextmanager
+def _db_session_with_stage(
+    *,
+    project_id: uuid.UUID | None = None,
+    stage_id: uuid.UUID | None = None,
+    silver_key: str = "silver/proj/stage.parquet",
+) -> Iterator[Session]:
+    engine = create_engine("sqlite:///:memory:")
+    Stage.__table__.create(engine)
+    try:
+        with Session(engine) as db:
+            db.add(
+                Stage(
+                    id=stage_id or uuid.uuid4(),
+                    project_id=project_id or uuid.uuid4(),
+                    source_type="gpx",
+                    name="Synthetic Stage",
+                    stage_order=1,
+                    day_index=1,
+                    bronze_object_key="bronze/proj/stage.gpx",
+                    silver_object_key=silver_key,
+                    point_count=3,
+                    distance_m=100.0,
+                )
+            )
+            db.commit()
+            yield db
+    finally:
+        engine.dispose()
+
+
 def test_dbt_gold_pipeline_empty_store_and_materialization(
     airflow_harness: AirflowTaskHarness,
 ) -> None:
-    empty_summary = discover_silver_parquets(airflow_harness.store)
-    assert empty_summary == {
-        "silver_count": 0,
-        "stage_ids_count": 0,
-        "project_ids_count": 0,
-    }
-    with pytest.raises(ValueError, match="No Silver Parquet"):
-        materialize_gold_marts(airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    with airflow_harness.session_factory() as db:
+        empty_summary = discover_silver_parquets(db)
+        assert empty_summary == {
+            "silver_count": 0,
+            "stage_ids_count": 0,
+            "project_ids_count": 0,
+        }
+        with pytest.raises(ValueError, match="No Silver Parquet"):
+            materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
 
     user = airflow_harness.create_user("gold@example.com")
     proj = airflow_harness.create_project(user.id, "Gold Tour")
@@ -82,18 +118,19 @@ def test_dbt_gold_pipeline_empty_store_and_materialization(
     gpx2 = SAMPLE_GPX.replace(b"2000-01-01T08:", b"2000-01-02T09:")
     stage2 = airflow_harness.ingest_sample_stage(proj, name="Stage 2", gpx_bytes=gpx2)
 
-    # .lod.json.gz files exist in silver/, but discovery must count only .parquet files
+    # .lod.json.gz files exist in silver/, but discovery must count only active stage parquets.
     lod_key = stage_lod_cache_key(proj.id, stage1.id)
     assert object_exists(airflow_harness.store, lod_key)
 
-    discovered = discover_silver_parquets(airflow_harness.store)
-    assert discovered == {
-        "silver_count": 2,
-        "stage_ids_count": 2,
-        "project_ids_count": 1,
-    }
+    with airflow_harness.session_factory() as db:
+        discovered = discover_silver_parquets(db)
+        assert discovered == {
+            "silver_count": 2,
+            "stage_ids_count": 2,
+            "project_ids_count": 1,
+        }
 
-    mat = materialize_gold_marts(airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+        mat = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
     assert mat["status"] == "success"
     assert mat["silver_count"] == 2
 
@@ -117,8 +154,10 @@ def test_dbt_gold_pipeline_empty_store_and_materialization(
 def test_dbt_gold_pipeline_s3_fake_store_parity(tmp_path: Path) -> None:
     fake_store = FakeObjectStore()
     parsed = parse_gpx_bytes(SAMPLE_GPX)
-    proj_id = str(uuid.uuid4())
-    stage_id = str(uuid.uuid4())
+    proj_uuid = uuid.uuid4()
+    stage_uuid = uuid.uuid4()
+    proj_id = str(proj_uuid)
+    stage_id = str(stage_uuid)
     df, _ = build_silver_dataframe(parsed, trip_id=proj_id, stage_id=stage_id)
     pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
 
@@ -133,11 +172,13 @@ def test_dbt_gold_pipeline_s3_fake_store_parity(tmp_path: Path) -> None:
     assert object_exists(fake_store, silver_key)
     assert not object_exists(fake_store, f"silver/{proj_id}/missing.parquet")
 
-    discovered = discover_silver_parquets(fake_store)
-    assert discovered == {"silver_count": 1, "stage_ids_count": 1, "project_ids_count": 1}
-
     gold_dir = tmp_path / "gold_s3"
-    materialize_gold_marts(fake_store, gold_dir=gold_dir)
+    with _db_session_with_stage(
+        project_id=proj_uuid, stage_id=stage_uuid, silver_key=silver_key
+    ) as db:
+        discovered = discover_silver_parquets(db)
+        assert discovered == {"silver_count": 1, "stage_ids_count": 1, "project_ids_count": 1}
+        materialize_gold_marts(db, fake_store, gold_dir=gold_dir)
     validated = validate_gold_marts(gold_dir=gold_dir, expected_stage_count=1)
     assert validated["stage_count"] == 1
 
@@ -594,8 +635,11 @@ def _materialize_capturing_dbt_vars(
         raise _CapturedDbtCall
 
     monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
-    with pytest.raises(_CapturedDbtCall):
-        materialize_gold_marts(fake_store, gold_dir=tmp_path / "gold", summit_names=summit_names)
+    with _db_session_with_stage() as db:
+        with pytest.raises(_CapturedDbtCall):
+            materialize_gold_marts(
+                db, fake_store, gold_dir=tmp_path / "gold", summit_names=summit_names
+            )
     return captured
 
 
@@ -716,7 +760,8 @@ def _materialize_with_failing_incremental(
         return {}
 
     monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
-    materialize_gold_marts(fake_store, gold_dir=gold_dir, summit_names=summit_names)
+    with _db_session_with_stage() as db:
+        materialize_gold_marts(db, fake_store, gold_dir=gold_dir, summit_names=summit_names)
     return calls
 
 
@@ -779,10 +824,11 @@ def test_dbt_gold_task_reraises_a_failure_before_any_node_ran_without_a_full_ref
         raise DbtBuildError("Compilation Error in model m", returncode=2, failures=())
 
     monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
-    with pytest.raises(DbtBuildError, match="Compilation Error"):
-        materialize_gold_marts(
-            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
-        )
+    with _db_session_with_stage() as db:
+        with pytest.raises(DbtBuildError, match="Compilation Error"):
+            materialize_gold_marts(
+                db, fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+            )
     assert [bool(call.get("full_refresh")) for call in calls] == [False]
 
 
@@ -838,10 +884,11 @@ def test_dbt_gold_task_propagates_data_test_and_model_failures_without_a_full_re
         )
 
     monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
-    with pytest.raises(DbtBuildError, match=re.escape(failure.unique_id)):
-        materialize_gold_marts(
-            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
-        )
+    with _db_session_with_stage() as db:
+        with pytest.raises(DbtBuildError, match=re.escape(failure.unique_id)):
+            materialize_gold_marts(
+                db, fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+            )
     assert len(calls) == 1
     assert not calls[0].get("full_refresh")
     assert (gold_dir / "trip_analytics.duckdb").is_file()
@@ -894,10 +941,11 @@ def test_dbt_gold_task_keeps_the_previous_db_when_the_built_db_fails_validation(
         return {}
 
     monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
-    with pytest.raises(ValueError, match="missing required mart tables|invalid/negative"):
-        materialize_gold_marts(
-            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
-        )
+    with _db_session_with_stage() as db:
+        with pytest.raises(ValueError, match="missing required mart tables|invalid/negative"):
+            materialize_gold_marts(
+                db, fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+            )
 
     assert target.read_bytes() == before
     assert sorted(p.name for p in gold_dir.iterdir() if p.name.startswith(".trip_analytics")) == []
@@ -924,9 +972,180 @@ def test_dbt_gold_task_removes_the_staged_candidate_when_validation_is_interrupt
 
     monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
     monkeypatch.setattr("trip_airflow.dbt_gold._validate_gold_db", _interrupted)
-    with pytest.raises(exc_type):
-        materialize_gold_marts(
-            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
-        )
+    with _db_session_with_stage() as db:
+        with pytest.raises(exc_type):
+            materialize_gold_marts(
+                db, fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+            )
 
     assert sorted(p.name for p in gold_dir.iterdir() if p.name.startswith(".trip_analytics")) == []
+
+
+_TWO_POINT_GPX = b"""<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="pytest" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk>
+    <name>Trimmed Stage</name>
+    <trkseg>
+      <trkpt lat="0.1000" lon="0.2000">
+        <ele>1200.0</ele>
+        <time>2000-01-01T08:00:00Z</time>
+      </trkpt>
+      <trkpt lat="0.1020" lon="0.2020">
+        <ele>1240.0</ele>
+        <time>2000-01-01T08:02:00Z</time>
+      </trkpt>
+    </trkseg>
+  </trk>
+</gpx>"""
+
+
+def test_dbt_gold_pipeline_stages_only_active_stage_silver_key_after_trim(
+    airflow_harness: AirflowTaskHarness,
+    tmp_path: Path,
+) -> None:
+    user = airflow_harness.create_user("trim-gold@example.com")
+    proj = airflow_harness.create_project(user.id, "Trim Gold Tour")
+    stage = airflow_harness.ingest_sample_stage(proj, name="Trimmed Stage")
+    old_key = stage.silver_object_key
+    assert stage.point_count == 3
+
+    trimmed_df, _ = build_silver_dataframe(
+        parse_gpx_bytes(_TWO_POINT_GPX), trip_id=str(proj.id), stage_id=str(stage.id)
+    )
+    trimmed_pq = write_silver_parquet(trimmed_df, tmp_path / "trimmed.parquet")
+    new_key = f"silver/{proj.id}/{stage.id}_deadbeef.parquet"
+    airflow_harness.store.put_bytes(new_key, trimmed_pq.read_bytes())
+
+    vault_id = uuid.uuid4()
+    vault_silver_key = f"silver/{vault_id}/{uuid.uuid4()}.parquet"
+    vault_df, _ = build_silver_dataframe(
+        parse_gpx_bytes(SAMPLE_GPX), trip_id=str(vault_id), stage_id=str(vault_id)
+    )
+    vault_pq = write_silver_parquet(vault_df, tmp_path / "vault.parquet")
+    airflow_harness.store.put_bytes(vault_silver_key, vault_pq.read_bytes())
+
+    with airflow_harness.session_factory() as db:
+        stage_row = db.get(Stage, stage.id)
+        assert stage_row is not None
+        stage_row.silver_object_key = new_key
+        stage_row.point_count = 2
+        db.add(
+            VaultActivity(
+                id=vault_id,
+                user_id=user.id,
+                source_provider="strava",
+                external_activity_id="vault-999",
+                name="Standalone Library Ride",
+                started_at=datetime.now(UTC),
+                local_date=datetime.now(UTC).date(),
+                silver_object_key=vault_silver_key,
+            )
+        )
+        db.commit()
+
+    # Superseded Silver file remains in object store to simulate a failed best-effort delete.
+    assert object_exists(airflow_harness.store, old_key)
+    assert object_exists(airflow_harness.store, new_key)
+
+    with airflow_harness.session_factory() as db:
+        discovered = discover_silver_parquets(db)
+        assert discovered == {"silver_count": 1, "stage_ids_count": 1, "project_ids_count": 1}
+
+        mat = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    assert mat["silver_count"] == 1
+
+    con = duckdb.connect(str(airflow_harness.gold_dir / "trip_analytics.duckdb"), read_only=True)
+    try:
+        rows = con.execute("SELECT stage_id, point_count FROM mart_stage_summary").fetchall()
+        daily = con.execute(
+            "SELECT stage_count, total_points FROM mart_trip_daily_summary"
+        ).fetchall()
+    finally:
+        con.close()
+
+    assert rows == [(str(stage.id), 2)]
+    assert daily == [(1, 2)]
+
+
+def test_dbt_gold_pipeline_ignores_newer_uncommitted_silver_orphan(
+    airflow_harness: AirflowTaskHarness,
+    tmp_path: Path,
+) -> None:
+    user = airflow_harness.create_user("crash-gold@example.com")
+    proj = airflow_harness.create_project(user.id, "Crash Gold Tour")
+    stage = airflow_harness.ingest_sample_stage(proj, name="Committed Stage")
+    assert stage.point_count == 3
+
+    uncommitted_df, _ = build_silver_dataframe(
+        parse_gpx_bytes(_TWO_POINT_GPX), trip_id=str(proj.id), stage_id=str(stage.id)
+    )
+    uncommitted_pq = write_silver_parquet(uncommitted_df, tmp_path / "uncommitted.parquet")
+    orphan_key = f"silver/{proj.id}/{stage.id}_cafebabe.parquet"
+    airflow_harness.store.put_bytes(orphan_key, uncommitted_pq.read_bytes())
+
+    with airflow_harness.session_factory() as db:
+        discovered = discover_silver_parquets(db)
+        assert discovered == {"silver_count": 1, "stage_ids_count": 1, "project_ids_count": 1}
+
+        mat = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    assert mat["silver_count"] == 1
+
+    con = duckdb.connect(str(airflow_harness.gold_dir / "trip_analytics.duckdb"), read_only=True)
+    try:
+        rows = con.execute("SELECT stage_id, point_count FROM mart_stage_summary").fetchall()
+    finally:
+        con.close()
+
+    assert rows == [(str(stage.id), 3)]
+
+
+def test_dbt_gold_pipeline_sweeps_stale_silver_cache_files_on_key_rotation(
+    airflow_harness: AirflowTaskHarness,
+    tmp_path: Path,
+) -> None:
+    user = airflow_harness.create_user("cache-gold@example.com")
+    proj = airflow_harness.create_project(user.id, "Cache Gold Tour")
+    stage = airflow_harness.ingest_sample_stage(proj, name="Cached Stage")
+
+    with airflow_harness.session_factory() as db:
+        run1 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    assert run1["downloaded_count"] == 1
+    assert run1["cached_count"] == 0
+
+    with airflow_harness.session_factory() as db:
+        run2 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    assert run2["downloaded_count"] == 0
+    assert run2["cached_count"] == 1
+
+    stray_cache_file = (
+        airflow_harness.gold_dir / ".silver_cache" / str(proj.id) / f"{stage.id}_stalehex.parquet"
+    )
+    stray_cache_file.write_bytes(airflow_harness.store.get_bytes(stage.silver_object_key))
+
+    trimmed_df, _ = build_silver_dataframe(
+        parse_gpx_bytes(_TWO_POINT_GPX), trip_id=str(proj.id), stage_id=str(stage.id)
+    )
+    trimmed_pq = write_silver_parquet(trimmed_df, tmp_path / "rotated.parquet")
+    rotated_key = f"silver/{proj.id}/{stage.id}_1234abcd.parquet"
+    airflow_harness.store.put_bytes(rotated_key, trimmed_pq.read_bytes())
+
+    with airflow_harness.session_factory() as db:
+        stage_row = db.get(Stage, stage.id)
+        assert stage_row is not None
+        stage_row.silver_object_key = rotated_key
+        stage_row.point_count = 2
+        db.commit()
+
+    with airflow_harness.session_factory() as db:
+        run3 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    assert run3["downloaded_count"] == 1
+    assert run3["cached_count"] == 0
+    assert not stray_cache_file.exists()
+
+    con = duckdb.connect(str(airflow_harness.gold_dir / "trip_analytics.duckdb"), read_only=True)
+    try:
+        rows = con.execute("SELECT stage_id, point_count FROM mart_stage_summary").fetchall()
+    finally:
+        con.close()
+
+    assert rows == [(str(stage.id), 2)]

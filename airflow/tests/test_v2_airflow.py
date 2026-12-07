@@ -79,14 +79,15 @@ def test_incremental_dbt_gold_delta_cache_and_new_marts(
     assert object_exists(airflow_harness.store, events_key) or True
     airflow_harness.store.put_bytes(events_key, b"events-sidecar-bytes")
 
-    discovered = discover_silver_parquets(airflow_harness.store)
-    assert discovered["silver_count"] == 1
+    with airflow_harness.session_factory() as db:
+        discovered = discover_silver_parquets(db)
+        assert discovered["silver_count"] == 1
 
-    run1 = materialize_gold_marts(airflow_harness.store, gold_dir=airflow_harness.gold_dir)
-    assert run1["downloaded_count"] == 1
-    assert run1["cached_count"] == 0
+        run1 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+        assert run1["downloaded_count"] == 1
+        assert run1["cached_count"] == 0
 
-    run2 = materialize_gold_marts(airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+        run2 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
     assert run2["downloaded_count"] == 0
     assert run2["cached_count"] == 1
     assert not object_exists(airflow_harness.store, "gold/trip_analytics.duckdb")
@@ -458,7 +459,8 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
     s3_store = S3ObjectStore(bucket="trip-test", client=fake_client)
 
     ephemeral_gold_1 = tmp_path / "ephemeral_run_1"
-    res1 = materialize_gold_marts(s3_store, gold_dir=ephemeral_gold_1)
+    with airflow_harness.session_factory() as db:
+        res1 = materialize_gold_marts(db, s3_store, gold_dir=ephemeral_gold_1)
     assert res1["silver_count"] == 1
     assert fake_client.gold_get_calls == 1
     assert fake_client.get_object_gold_calls == 0
@@ -478,7 +480,8 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
 
     fake_client.objects["gold/trip_analytics.duckdb"] = built_1
     ephemeral_gold_2 = tmp_path / "ephemeral_run_2"
-    res2 = materialize_gold_marts(s3_store, gold_dir=ephemeral_gold_2)
+    with airflow_harness.session_factory() as db:
+        res2 = materialize_gold_marts(db, s3_store, gold_dir=ephemeral_gold_2)
     assert res2["silver_count"] == 1
     assert fake_client.gold_get_calls == 2
     assert fake_client.get_object_gold_calls == 0
@@ -492,9 +495,10 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
 
     fake_client.upload_error = None
     fake_client.objects["custom/gold.duckdb"] = built_1
-    res3 = materialize_gold_marts(
-        s3_store, gold_dir=tmp_path / "ephemeral_run_3", gold_key="custom/gold.duckdb"
-    )
+    with airflow_harness.session_factory() as db:
+        res3 = materialize_gold_marts(
+            db, s3_store, gold_dir=tmp_path / "ephemeral_run_3", gold_key="custom/gold.duckdb"
+        )
     assert res3["silver_count"] == 1
     assert fake_client.gold_get_calls == 3
     published = publish_gold_duckdb(
