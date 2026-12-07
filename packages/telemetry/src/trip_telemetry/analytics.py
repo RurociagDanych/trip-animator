@@ -318,7 +318,6 @@ def _detect_splits(
                 FLOOR(GREATEST(rel_dist_m, 0.0) / ?)::INTEGER + 1 AS split_index,
                 rel_dist_m,
                 elev_m,
-                elev_m,
                 speed_mps,
                 grade_pct,
                 hr_bpm,
