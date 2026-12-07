@@ -20,6 +20,7 @@ from trip_api.cli import run_replay_silver
 from trip_api.db import AuditEvent, Project, Stage, create_db_engine
 from trip_api.deps import ensure_utc
 from trip_api.ingest import (
+    SILVER_REPLAY_DEFERRAL_WARNING_THRESHOLD,
     SILVER_REPLAY_EXECUTION_TIMEOUT,
     SILVER_REPLAY_LEASE,
     SILVER_REPLAY_MAX_ATTEMPTS,
@@ -1161,6 +1162,39 @@ def test_deferral_does_not_overwrite_a_dead_lettered_stage(
     assert stage.silver_replay_last_error == "ValueError: original cause"
     assert stage.silver_replay_attempts == SILVER_REPLAY_MAX_ATTEMPTS
     assert stage.silver_replay_next_attempt_at is None
+
+
+def test_endlessly_deferred_stage_is_logged_as_a_warning(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+
+    def out_of_memory(raw: bytes, **kwargs: object) -> object:
+        raise MemoryError
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", out_of_memory)
+
+    def defer_once() -> None:
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+        _clear_backoff(harness, [sid])
+
+    with harness.session_factory() as db:
+        db.get(Stage, sid).silver_replay_deferrals = (  # type: ignore[union-attr]
+            SILVER_REPLAY_DEFERRAL_WARNING_THRESHOLD - 2
+        )
+        db.commit()
+    with caplog.at_level("WARNING", logger="trip_api.ingest"):
+        defer_once()
+        assert not [r for r in caplog.records if "deferred" in r.getMessage()]
+        defer_once()
+
+    (record,) = [r for r in caplog.records if "deferred" in r.getMessage()]
+    assert str(sid) in record.getMessage()
+    assert str(SILVER_REPLAY_DEFERRAL_WARNING_THRESHOLD) in record.getMessage()
 
 
 @pytest.mark.parametrize(

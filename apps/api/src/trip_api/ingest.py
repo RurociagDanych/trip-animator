@@ -1035,6 +1035,10 @@ SILVER_REPLAY_LEASE = SILVER_REPLAY_EXECUTION_TIMEOUT + timedelta(minutes=5)
 # stops at the first infrastructure failure, so a probe costs one request.
 SILVER_REPLAY_BACKOFF_BASE = timedelta(minutes=5)
 SILVER_REPLAY_BACKOFF_CAP = timedelta(hours=6)
+# Deferrals are never capped, so a fault of the worker itself (a MemoryError on one huge stage)
+# would retry forever and unseen. At the six-hour cap eight deferrals are about two days, long
+# enough for any real outage to have ended, so from there each deferral logs a warning.
+SILVER_REPLAY_DEFERRAL_WARNING_THRESHOLD = 8
 _ERROR_SUMMARY_MAX_CHARS = 300
 _PATH_RE = re.compile(r"(?<![\w:])/[^\s'\"]+")
 
@@ -1144,6 +1148,14 @@ def _defer_locked(
     stage.silver_replay_next_attempt_at = now + silver_replay_backoff(stage.silver_replay_deferrals)
     stage.silver_replay_last_error = summarize_replay_error(exc)
     stage.silver_replay_leased_until = None
+    if stage.silver_replay_deferrals >= SILVER_REPLAY_DEFERRAL_WARNING_THRESHOLD:
+        logger.warning(
+            "Silver replay of stage %s has been deferred %d times (last: %s); "
+            "check the worker and the stage instead of waiting for it to pass",
+            stage.id,
+            stage.silver_replay_deferrals,
+            stage.silver_replay_last_error,
+        )
 
 
 def _dead_letter_locked(
