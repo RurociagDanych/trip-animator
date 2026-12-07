@@ -2435,7 +2435,9 @@ def test_finalize_chunked_job_stays_succeeded_when_chunk_cleanup_raises_client_e
 
     def flaky_delete(key: str) -> None:
         if key == chunk_key:
-            raise ClientError({"Error": {"Code": "AccessDenied", "Message": "nope"}}, "DeleteObject")
+            raise ClientError(
+                {"Error": {"Code": "AccessDenied", "Message": "nope"}}, "DeleteObject"
+            )
         real_delete(key)
 
     monkeypatch.setattr(store, "delete", flaky_delete)
