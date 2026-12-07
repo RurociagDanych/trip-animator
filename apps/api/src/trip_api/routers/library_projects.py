@@ -17,7 +17,12 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
-from trip_telemetry import build_silver_dataframe, parse_strava_streams, parse_track_bytes
+from trip_telemetry import (
+    build_silver_dataframe,
+    parse_strava_streams,
+    parse_track_bytes,
+    rewrite_silver_parquet_ids,
+)
 
 from trip_api.db import IngestJob, Project, Stage, User, VaultActivity
 from trip_api.deps import AppSettings, CsrfAuth, DbSession, StoreDep
@@ -567,6 +572,11 @@ def _copy_artifacts(
     created_keys: list[str] = []
     try:
         for stage, (bronze_bytes, silver_bytes) in zip(stages, artifacts, strict=True):
+            rewritten_silver_bytes = rewrite_silver_parquet_ids(
+                silver_bytes,
+                trip_id=str(stage.project_id),
+                stage_id=str(stage.id),
+            )
             created_keys.extend((stage.bronze_object_key, stage.silver_object_key))
             bronze_content_type = {
                 "gpx": "application/gpx+xml",
@@ -575,7 +585,7 @@ def _copy_artifacts(
             store.put_bytes(stage.bronze_object_key, bronze_bytes, content_type=bronze_content_type)
             store.put_bytes(
                 stage.silver_object_key,
-                silver_bytes,
+                rewritten_silver_bytes,
                 content_type="application/vnd.apache.parquet",
             )
     except Exception:
