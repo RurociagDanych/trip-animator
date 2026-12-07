@@ -36,7 +36,7 @@ _REAL_PARSER = ingest.parse_track_with_timeout
 
 @pytest.fixture(autouse=True)
 def _in_process_parser(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Parse in-process: the isolated parser spawns a process per stage and dominates runtime."""
+    # The isolated parser spawns a process per stage and would dominate the runtime.
 
     def parse(raw: bytes, **kwargs: object) -> object:
         kwargs.pop("filename", None)
@@ -800,7 +800,7 @@ def test_parser_timeout_counts_toward_the_dead_letter(
 
 
 def _seed_second_project(h: AppHarness, gpx: bytes, *, stages: int) -> list[uuid.UUID]:
-    """Add a later project whose stages sort after everything seeded before."""
+    # Created later than everything _seed made, so its stages sort last in the queue.
     ids: list[uuid.UUID] = []
     with h.session_factory() as db:
         owner = db.scalars(select(Project.owner_user_id)).first()

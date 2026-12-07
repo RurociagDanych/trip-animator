@@ -1517,3 +1517,90 @@ def test_postgres_silver_replay_skips_stage_locked_by_another_runner(
         assert versions == {ids[0]: 0, ids[1]: 50}
     finally:
         engine.dispose()
+
+
+def test_postgres_silver_replay_lease_and_savepoint_failure_recording(
+    pg_temp_db_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import trip_api.ingest as ingest
+    from conftest import SAMPLE_GPX
+    from trip_api.db import Base
+    from trip_api.ingest import replay_outdated_silver_stages
+
+    engine = create_db_engine(pg_temp_db_url)
+    store = LocalObjectStore(tmp_path / "objects")
+    try:
+        Base.metadata.create_all(engine)
+        sf = sessionmaker(engine, expire_on_commit=False)
+        stage_id = uuid.uuid4()
+        with sf() as db:
+            user = User(
+                email="lease@example.test",
+                display_name="lease",
+                password_hash=hash_password("correct-horse-battery-staple"),
+                is_active=True,
+            )
+            db.add(user)
+            db.flush()
+            project = Project(owner_user_id=user.id, title="lease")
+            db.add(project)
+            db.flush()
+            store.put_bytes(
+                f"bronze/{stage_id}.gpx", SAMPLE_GPX, content_type="application/gpx+xml"
+            )
+            db.add(
+                Stage(
+                    id=stage_id,
+                    project_id=project.id,
+                    source_type="gpx",
+                    source_format="gpx",
+                    name="lease",
+                    stage_order=0,
+                    bronze_object_key=f"bronze/{stage_id}.gpx",
+                    silver_object_key=f"silver/{stage_id}.parquet",
+                    etl_version=0,
+                    bronze_sha256="x" * 64,
+                    point_count=0,
+                    distance_m=0.0,
+                )
+            )
+            db.commit()
+
+        inner: list[dict[str, int]] = []
+        real_build = ingest._build_stage_artifacts
+
+        def build_while_second_runner_looks(stage: Stage, raw: bytes) -> object:
+            with sf() as other:
+                inner.append(replay_outdated_silver_stages(other, store, target_etl_version=50))
+            return real_build(stage, raw)
+
+        monkeypatch.setattr(ingest, "_build_stage_artifacts", build_while_second_runner_looks)
+        with sf() as db:
+            stats = replay_outdated_silver_stages(db, store, target_etl_version=50)
+        assert stats["replayed_count"] == 1
+        assert inner[0]["candidate_count"] == 0
+
+        with sf() as db:
+            row = db.get(Stage, stage_id)
+            assert row is not None
+            row.etl_version = 0
+            db.commit()
+
+        def failing_apply(stage: Stage, artifacts: object, *, target_etl_version: int) -> None:
+            stage.etl_version = target_etl_version
+            raise ValueError("apply failed")
+
+        monkeypatch.setattr(ingest, "_build_stage_artifacts", real_build)
+        monkeypatch.setattr(ingest, "_apply_stage_artifacts", failing_apply)
+        with sf() as db:
+            stats = replay_outdated_silver_stages(db, store, target_etl_version=50)
+        assert stats["failed_count"] == 1
+        with sf() as db:
+            row = db.get(Stage, stage_id)
+            assert row is not None
+            assert (row.etl_version, row.silver_replay_attempts) == (0, 1)
+            assert row.silver_replay_leased_until is None
+    finally:
+        engine.dispose()

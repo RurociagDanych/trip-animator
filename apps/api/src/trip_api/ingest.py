@@ -1022,12 +1022,12 @@ def _apply_stage_artifacts(
 # Only deterministic failures count (infrastructure faults are deferred, not counted), so the
 # limit just has to absorb a flaky parse: a corrupt Bronze file fails the same way every time.
 SILVER_REPLAY_MAX_ATTEMPTS = 3
-# The first retry after an outage waits long enough for a restarting store to come back; the cap
-# keeps a prolonged outage from pushing the next try beyond the working day, since the run
-# already stops at the first infrastructure failure and costs nothing while the store is down.
 # A stage stays leased for as long as one DAG run may legitimately last: the replay task has
 # the same execution_timeout, so a hung worker is gone before its lease lets another runner in.
 SILVER_REPLAY_LEASE = timedelta(minutes=30)
+# Five minutes gives a restarting store time to come back; doubling up to six hours keeps a long
+# outage from being probed every run while still retrying several times a day. The run already
+# stops at the first infrastructure failure, so a probe costs one request.
 SILVER_REPLAY_BACKOFF_BASE = timedelta(minutes=5)
 SILVER_REPLAY_BACKOFF_CAP = timedelta(hours=6)
 _ERROR_SUMMARY_MAX_CHARS = 300
@@ -1383,6 +1383,10 @@ def replay_one_stage(
     reading or writing) refund it and schedule a retry with backoff instead. The final
     transaction re-checks that the lease is still ours; a runner that lost it discards its
     result. Commits or rolls back the caller's session.
+
+    Leases and row locks only coordinate replay runners with each other. Row locks do not exist
+    on SQLite, and the stage update and split endpoints do not take the row lock, so an edit
+    that lands while a replay builds is not detected.
     """
     leased = _acquire_lease(db, stage_id, target_etl_version=target_etl_version)
     if leased is None:
@@ -1463,7 +1467,8 @@ def replay_silver_stages(
     the run: stages are committed one by one and never selected again, so alignment deferred
     to the end would be lost for good if the run died later. `align_project_photos` reads every
     Silver parquet of the project and commits on its own, which is why it runs once per project
-    and not once per stage. An alignment failure is logged and does not fail the run.
+    and not once per stage. An alignment failure is logged and does not fail the run; it is not
+    retried, because the stages it covers are no longer selected.
 
     Stops at the first infrastructure failure: the store or database is probably down, so the
     remaining stages would fail the same way and each would be pushed into backoff for nothing.
