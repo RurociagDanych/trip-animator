@@ -39,6 +39,7 @@ from trip_api.db import IngestJob, OAuthConnection, Project, Stage, User, VaultA
 from trip_api.deps import ensure_utc
 from trip_api.security import validate_outbound_url
 from trip_api.services import (
+    CommitOutcome,
     align_project_photos,
     build_stage_chart_cache_bytes,
     delete_objects_by_prefix,
@@ -47,6 +48,7 @@ from trip_api.services import (
     persist_or_delete_stage_chart_cache,
     persist_or_delete_stage_lod_cache,
     prepare_stage_artifacts,
+    resolve_failed_commit,
     stage_chart_cache_key,
     stage_events_cache_key,
     stage_lod_cache_key,
@@ -1552,6 +1554,7 @@ def replay_one_stage(
     new_silver_key: str | None = None
     cache_keys = _replay_cache_keys(stage)
     wrote_new_silver = False
+    committing = False
     replay_committed = False
     phase = "read"
     try:
@@ -1591,17 +1594,27 @@ def replay_one_stage(
             if new_silver_key != old_silver_key:
                 _delete_replay_object(store, new_silver_key, "uncommitted replay Silver object")
             return StageReplayResult("dead_lettered" if dead_lettered else "failed", project_id)
+        committing = True
         db.commit()
         replay_committed = True
     except Exception as exc:
         logger.warning("Bronze->Silver replay failed for stage %s: %s", stage_id, exc)
         db.rollback()
-        if (
+        owns_new_silver = (
             wrote_new_silver
             and not replay_committed
             and new_silver_key is not None
             and new_silver_key != old_silver_key
-        ):
+        )
+        if owns_new_silver and committing:
+            assert new_silver_key is not None
+            outcome = resolve_failed_commit(db, stage_id, new_silver_key=new_silver_key, error=exc)
+            if outcome is CommitOutcome.COMMITTED:
+                _delete_replay_object(store, old_silver_key, "superseded replay Silver object")
+                return StageReplayResult("replayed", project_id)
+            owns_new_silver = outcome is CommitOutcome.NOT_COMMITTED
+        if owns_new_silver:
+            assert new_silver_key is not None
             _delete_replay_object(store, new_silver_key, "uncommitted replay Silver object")
         if phase == "write":
             try:

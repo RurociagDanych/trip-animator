@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -746,6 +747,48 @@ def _build_split_part_blobs(
     )
     events_bytes = events_path.read_bytes() if events_path.exists() and not names.pending else None
     return silver_bytes, lod_gz, chart_gz, events_bytes
+
+
+class CommitOutcome(StrEnum):
+    """What a fresh read says about a commit that raised."""
+
+    COMMITTED = "committed"
+    NOT_COMMITTED = "not_committed"
+    UNKNOWN = "unknown"
+
+
+def resolve_failed_commit(
+    db: Session, stage_id: uuid.UUID, *, new_silver_key: str, error: BaseException
+) -> CommitOutcome:
+    """Tell whether a commit that raised still landed, by re-reading the stage's Silver key.
+
+    A lost acknowledgement leaves the server-side commit in place, so callers must not delete
+    the new Silver object on the error alone. A failed read returns UNKNOWN: keep every object
+    and leave it to the orphan sweep.
+    """
+    try:
+        db.rollback()
+        current_key = db.scalar(select(Stage.silver_object_key).where(Stage.id == stage_id))
+    except Exception:
+        logger.warning(
+            "Could not tell whether the commit for stage %s landed; keeping its Silver objects",
+            stage_id,
+            exc_info=True,
+        )
+        return CommitOutcome.UNKNOWN
+    finally:
+        try:
+            db.rollback()
+        except Exception:
+            logger.debug("Rollback after the commit outcome read failed", exc_info=True)
+    if current_key == new_silver_key:
+        logger.warning(
+            "Commit for stage %s raised but landed; treating it as committed",
+            stage_id,
+            exc_info=error,
+        )
+        return CommitOutcome.COMMITTED
+    return CommitOutcome.NOT_COMMITTED
 
 
 def rollback_split_stage_artifacts(store: ObjectStore, prepared: PreparedSplitArtifacts) -> None:

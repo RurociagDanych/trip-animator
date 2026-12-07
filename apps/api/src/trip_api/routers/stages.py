@@ -45,6 +45,7 @@ from trip_api.schemas import (
     StageUpdateRequest,
 )
 from trip_api.services import (
+    CommitOutcome,
     align_project_photos,
     build_stage_chart_cache_bytes,
     delete_objects_by_prefix,
@@ -59,6 +60,7 @@ from trip_api.services import (
     prepare_split_stage_artifacts,
     prepare_stage_artifacts,
     project_to_out,
+    resolve_failed_commit,
     rollback_split_stage_artifacts,
     stage_chart_cache_key,
     stage_events_cache_key,
@@ -600,7 +602,18 @@ def update_stage(
                 "activity_type": stage.activity_type,
             },
         )
-        db.commit()
+        try:
+            db.commit()
+        except Exception as exc:
+            if trim_build is None:
+                raise
+            outcome = resolve_failed_commit(
+                db, stage_id, new_silver_key=trim_build.silver_key, error=exc
+            )
+            if outcome is CommitOutcome.UNKNOWN:
+                trim_build = None
+            if outcome is not CommitOutcome.COMMITTED:
+                raise
         committed = True
     except Exception:
         if not committed:
@@ -670,6 +683,7 @@ def split_stage(
 
     old_part1_silver_key: str | None = None
     committed = False
+    prepared_keys_kept = False
     try:
         locked_project = _lock_project_row(db, project.id)
         if locked_project is None:
@@ -799,12 +813,22 @@ def split_stage(
                 "part2_name": p2_name,
             },
         )
-        db.commit()
+        try:
+            db.commit()
+        except Exception as exc:
+            outcome = resolve_failed_commit(
+                db, stage_id, new_silver_key=prepared.part1_silver_key, error=exc
+            )
+            if outcome is CommitOutcome.UNKNOWN:
+                prepared_keys_kept = True
+            if outcome is not CommitOutcome.COMMITTED:
+                raise
         committed = True
     except Exception:
         if not committed:
             db.rollback()
-            rollback_split_stage_artifacts(store, prepared)
+            if not prepared_keys_kept:
+                rollback_split_stage_artifacts(store, prepared)
         raise
 
     db.refresh(stage)
