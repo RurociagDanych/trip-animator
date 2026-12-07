@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import getpass
 import gzip
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -738,6 +739,182 @@ def _clear_backoff(h: AppHarness, stage_ids: list[uuid.UUID]) -> None:
             assert row is not None
             row.silver_replay_next_attempt_at = None
         db.commit()
+
+
+def _dead_letter_all(harness: AppHarness) -> None:
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+
+def _restore_bronze(harness: AppHarness, stage_ids: list[uuid.UUID], gpx: bytes) -> None:
+    for sid in stage_ids:
+        harness.store.put_bytes(
+            _stage(harness, sid).bronze_object_key, gpx, content_type="application/gpx+xml"
+        )
+
+
+def _run_cli(harness: AppHarness, monkeypatch: pytest.MonkeyPatch, *args: str) -> int:
+    monkeypatch.setattr("trip_api.cli.build_object_store", lambda _cfg: harness.store)
+    return cli_main(
+        [
+            "replay-silver",
+            *args,
+            "--target-etl-version",
+            str(TARGET),
+            "--database-url",
+            harness.settings.database_url,
+        ]
+    )
+
+
+def test_cli_stage_id_reports_a_stage_waiting_in_backoff(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    with harness.session_factory() as db:
+        row = db.get(Stage, sid)
+        assert row is not None
+        row.silver_replay_next_attempt_at = datetime.now(UTC) + timedelta(hours=1)
+        db.commit()
+
+    code = _run_cli(harness, monkeypatch, "--stage-id", str(sid))
+
+    assert code == 1
+    assert "backoff" in capsys.readouterr().err
+
+
+def test_cli_stage_id_reports_a_stage_leased_by_a_running_replay(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    with harness.session_factory() as db:
+        row = db.get(Stage, sid)
+        assert row is not None
+        row.silver_replay_leased_until = datetime.now(UTC) + timedelta(minutes=20)
+        db.commit()
+
+    code = _run_cli(harness, monkeypatch, "--stage-id", str(sid))
+
+    assert code == 1
+    assert "leased" in capsys.readouterr().err
+
+
+def test_include_dead_lettered_also_overrides_a_backoff(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    with harness.session_factory() as db:
+        row = db.get(Stage, sid)
+        assert row is not None
+        row.silver_replay_next_attempt_at = datetime.now(UTC) + timedelta(hours=1)
+        row.silver_replay_deferrals = 3
+        db.commit()
+
+    report = run_replay_silver(
+        harness.settings,
+        target_etl_version=TARGET,
+        include_dead_lettered=True,
+        database_url=harness.settings.database_url,
+    )
+
+    assert report.replayed_stages == 1
+    stage = _stage(harness, sid)
+    assert stage.silver_replay_next_attempt_at is None
+    assert stage.silver_replay_deferrals == 0
+
+
+def test_dry_run_with_include_dead_lettered_counts_them_and_changes_nothing(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (bad,), _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
+    _dead_letter_all(harness)
+
+    code = _run_cli(harness, monkeypatch, "--dry-run", "--include-dead-lettered", "--json")
+
+    captured = capsys.readouterr()
+    assert code == 0
+    assert '"matched_stages": 1' in captured.out
+    assert "rerun with" not in captured.err
+    assert _stage(harness, bad).silver_replay_dead_lettered_at is not None
+
+
+def test_include_dead_lettered_clears_only_the_stages_it_actually_leased(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_ids, _ = _seed(harness, poisoned=2, valid=0, gpx=sample_gpx)
+    _dead_letter_all(harness)
+    first, second = bad_ids
+    _restore_bronze(harness, bad_ids, sample_gpx)
+    _break_object_store(monkeypatch, harness)
+    monkeypatch.setattr("trip_api.cli.build_object_store", lambda _cfg: harness.store)
+
+    report = run_replay_silver(
+        harness.settings,
+        target_etl_version=TARGET,
+        include_dead_lettered=True,
+        database_url=harness.settings.database_url,
+    )
+
+    assert report.deferred_stages == 1
+    assert _stage(harness, first).silver_replay_dead_lettered_at is None
+    assert _stage(harness, second).silver_replay_dead_lettered_at is not None
+    assert _stage(harness, second).silver_replay_attempts == SILVER_REPLAY_MAX_ATTEMPTS
+
+
+def _cleared_events(h: AppHarness) -> list[AuditEvent]:
+    with h.session_factory() as db:
+        return list(
+            db.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.event_type == "platform.silver_replay_dead_letter_cleared"
+                )
+            ).all()
+        )
+
+
+def test_clearing_a_dead_letter_is_audited_with_the_operator_identity(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_ids, _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
+    _dead_letter_all(harness)
+    _restore_bronze(harness, bad_ids, sample_gpx)
+
+    code = _run_cli(harness, monkeypatch, "--include-dead-lettered", "--actor", "ticket-42")
+
+    assert code == 0
+    (event,) = _cleared_events(harness)
+    assert event.metadata_json["stage_id"] == str(bad_ids[0])
+    assert event.metadata_json["actor"] == "ticket-42"
+    assert event.metadata_json["os_user"] == getpass.getuser()
+
+
+def test_clearing_without_an_actor_still_records_the_os_user(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    bad_ids, _ = _seed(harness, poisoned=1, valid=0, gpx=sample_gpx)
+    _dead_letter_all(harness)
+    _restore_bronze(harness, bad_ids, sample_gpx)
+
+    run_replay_silver(
+        harness.settings,
+        target_etl_version=TARGET,
+        include_dead_lettered=True,
+        database_url=harness.settings.database_url,
+    )
+
+    (event,) = _cleared_events(harness)
+    assert event.metadata_json["actor"] is None
+    assert event.metadata_json["os_user"] == getpass.getuser()
 
 
 def _expire_lease(h: AppHarness, stage_id: uuid.UUID) -> None:

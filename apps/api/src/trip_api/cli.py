@@ -36,12 +36,13 @@ from trip_api.db import (
 )
 from trip_api.deps import ensure_utc
 from trip_api.ingest import (
-    clear_silver_replay_dead_letters,
+    ReplayOperator,
     count_pending_ingest_jobs,
     process_pending_ingest_jobs,
     replay_silver_stages,
     select_dead_lettered_stage_ids,
     select_silver_replay_candidate_ids,
+    select_waiting_stage_ids,
 )
 from trip_api.reaper import build_object_store, reap_expired, run_reap
 from trip_api.remote_renders import (
@@ -74,6 +75,7 @@ class ReplayReport:
     dead_lettered_stages: int = 0
     deferred_stages: int = 0
     skipped_dead_lettered: int = 0
+    waiting_stages: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,8 +136,15 @@ def run_replay_silver(
     target_etl_version: int | None = None,
     dry_run: bool = False,
     include_dead_lettered: bool = False,
+    actor: str | None = None,
     database_url: str | None = None,
 ) -> ReplayReport:
+    """Replay outdated Silver stages for the CLI; see `replay_silver_stages` for the semantics.
+
+    Unlike the DAG, nothing here bounds the run in time. `include_dead_lettered` replays
+    dead-lettered and backed-off stages too and records `actor` and the OS user with every
+    dead letter it clears.
+    """
     cfg = settings or Settings()
     resolved_url = database_url or cfg.database_url
     target_ver = target_etl_version if target_etl_version is not None else current_etl_version()
@@ -145,17 +154,30 @@ def run_replay_silver(
     store = build_object_store(cfg)
     try:
         with sf() as db:
-            if include_dead_lettered and not dry_run:
-                clear_silver_replay_dead_letters(
-                    db, target_ver, project_id=project_id, stage_id=stage_id
+            skipped_dead_lettered = (
+                0
+                if include_dead_lettered
+                else len(
+                    select_dead_lettered_stage_ids(
+                        db, target_ver, project_id=project_id, stage_id=stage_id
+                    )
                 )
-            skipped_dead_lettered = len(
-                select_dead_lettered_stage_ids(
-                    db, target_ver, project_id=project_id, stage_id=stage_id
+            )
+            waiting = len(
+                select_waiting_stage_ids(
+                    db,
+                    target_ver,
+                    project_id=project_id,
+                    stage_id=stage_id,
+                    include_dead_lettered=include_dead_lettered,
                 )
             )
             stage_ids = select_silver_replay_candidate_ids(
-                db, target_ver, project_id=project_id, stage_id=stage_id
+                db,
+                target_ver,
+                project_id=project_id,
+                stage_id=stage_id,
+                include_dead_lettered=include_dead_lettered,
             )
             if dry_run:
                 return ReplayReport(
@@ -165,8 +187,16 @@ def run_replay_silver(
                     target_etl_version=target_ver,
                     dry_run=True,
                     skipped_dead_lettered=skipped_dead_lettered,
+                    waiting_stages=waiting,
                 )
-            summary = replay_silver_stages(db, store, stage_ids, target_etl_version=target_ver)
+            summary = replay_silver_stages(
+                db,
+                store,
+                stage_ids,
+                target_etl_version=target_ver,
+                include_dead_lettered=include_dead_lettered,
+                operator=ReplayOperator(os_user=_os_user(), actor=actor),
+            )
             return ReplayReport(
                 matched_stages=summary.candidate_count,
                 replayed_stages=summary.replayed_count,
@@ -174,11 +204,20 @@ def run_replay_silver(
                 dead_lettered_stages=summary.dead_lettered_count,
                 deferred_stages=summary.deferred_count,
                 skipped_dead_lettered=skipped_dead_lettered,
+                waiting_stages=waiting,
                 target_etl_version=target_ver,
                 dry_run=False,
             )
     finally:
         engine.dispose()
+
+
+def _os_user() -> str:
+    """Return the OS user running the CLI; containers without a passwd entry get a placeholder."""
+    try:
+        return getpass.getuser()
+    except (KeyError, OSError):
+        return "unknown"
 
 
 def run_process_ingest_jobs(
@@ -473,7 +512,12 @@ def _build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument(
         "--include-dead-lettered",
         action="store_true",
-        help="Clear the dead-letter state of the selected stages and replay them again",
+        help="Replay dead-lettered and backed-off stages too, clearing each as it starts",
+    )
+    rep_p.add_argument(
+        "--actor",
+        default=None,
+        help="Reason or ticket for clearing dead letters; audited next to the OS user",
     )
     rep_p.add_argument("--database-url", default=None, help="Optional database URL override")
     rep_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
@@ -637,6 +681,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 target_etl_version=args.target_etl_version,
                 dry_run=bool(args.dry_run),
                 include_dead_lettered=bool(args.include_dead_lettered),
+                actor=args.actor,
                 database_url=args.database_url,
             )
         except ValueError as exc:
@@ -650,6 +695,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "matched_stages": rep.matched_stages,
                         "deferred_stages": rep.deferred_stages,
                         "skipped_dead_lettered": rep.skipped_dead_lettered,
+                        "waiting_stages": rep.waiting_stages,
                         "replayed_stages": rep.replayed_stages,
                         "failed_stages": rep.failed_stages,
                         "dead_lettered_stages": rep.dead_lettered_stages,
@@ -670,7 +716,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "replayed; rerun with --include-dead-lettered to retry them",
                 file=sys.stderr,
             )
-        blocked = bool(args.stage_id) and rep.skipped_dead_lettered > 0
+        if rep.waiting_stages:
+            print(
+                f"{rep.waiting_stages} matching stage(s) are waiting out an infrastructure "
+                "backoff or are leased by a running replay; retry later"
+                + ("" if args.include_dead_lettered else " or use --include-dead-lettered"),
+                file=sys.stderr,
+            )
+        blocked = bool(args.stage_id) and bool(rep.skipped_dead_lettered or rep.waiting_stages)
         return 0 if rep.failed_stages == 0 and rep.deferred_stages == 0 and not blocked else 1
 
     if args.command == "process-ingest-jobs":

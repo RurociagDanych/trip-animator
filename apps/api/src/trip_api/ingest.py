@@ -1085,24 +1085,29 @@ def _is_replay_outage(exc: BaseException, *, phase: str) -> bool:
     return is_infrastructure_error(exc)
 
 
-def silver_replay_candidate_clause(target_etl_version: int, now: datetime) -> ColumnElement[bool]:
+def silver_replay_candidate_clause(
+    target_etl_version: int, now: datetime, *, include_dead_lettered: bool = False
+) -> ColumnElement[bool]:
     """Return the filter for stages that still need a replay at `target_etl_version`.
 
     A stage qualifies when it is below the target version or has no Bronze hash, unless it was
     dead-lettered at this or a newer ETL version, is waiting out an infrastructure backoff or is
-    leased by a running replay.
+    leased by a running replay. With `include_dead_lettered` (operator override) dead-lettered
+    and backed-off stages qualify too; a leased stage never does.
     DAG, CLI and the re-check under the row lock all use this one clause so they never disagree
     about what is pending.
     """
     needs_replay = (Stage.etl_version < target_etl_version) | Stage.bronze_sha256.is_(None)
+    not_leased = Stage.silver_replay_leased_until.is_(None) | (
+        Stage.silver_replay_leased_until <= now
+    )
+    if include_dead_lettered:
+        return needs_replay & not_leased
     not_dead_lettered = Stage.silver_replay_dead_lettered_at.is_(None) | (
         Stage.silver_replay_failed_etl_version < target_etl_version
     )
     backoff_over = Stage.silver_replay_next_attempt_at.is_(None) | (
         Stage.silver_replay_next_attempt_at <= now
-    )
-    not_leased = Stage.silver_replay_leased_until.is_(None) | (
-        Stage.silver_replay_leased_until <= now
     )
     return needs_replay & not_dead_lettered & backoff_over & not_leased
 
@@ -1200,6 +1205,14 @@ def _record_failure_locked(
 
 
 @dataclass(frozen=True, slots=True)
+class ReplayOperator:
+    """Who runs a replay by hand; recorded when an operator clears a dead letter."""
+
+    os_user: str
+    actor: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Lease:
     stage: Stage
     until: datetime
@@ -1219,25 +1232,68 @@ def _holds_lease(stage: Stage, lease: _Lease) -> bool:
     return held is not None and ensure_utc(held) == lease.until
 
 
+def _clear_for_operator(
+    db: Session,
+    stage: Stage,
+    *,
+    target_etl_version: int,
+    operator: ReplayOperator | None,
+) -> None:
+    """Drop the dead letter and backoff of a stage the operator asked to replay anyway."""
+    was_dead_lettered = stage.silver_replay_dead_lettered_at is not None
+    if not was_dead_lettered and stage.silver_replay_next_attempt_at is None:
+        return
+    clear_silver_replay_failure(stage)
+    if was_dead_lettered:
+        write_audit_event(
+            db,
+            user_id=None,
+            project_id=stage.project_id,
+            event_type="platform.silver_replay_dead_letter_cleared",
+            metadata={
+                "stage_id": str(stage.id),
+                "target_etl_version": target_etl_version,
+                "os_user": operator.os_user if operator else None,
+                "actor": operator.actor if operator else None,
+            },
+        )
+
+
 def _acquire_lease(
-    db: Session, stage_id: uuid.UUID, *, target_etl_version: int
+    db: Session,
+    stage_id: uuid.UUID,
+    *,
+    target_etl_version: int,
+    include_dead_lettered: bool = False,
+    operator: ReplayOperator | None = None,
 ) -> _Lease | Literal["dead_lettered"] | None:
     """Take the stage in a short committed transaction; count the attempt before any work.
 
     Returns None when the stage is not (or no longer) a candidate or another runner holds it.
     A stage whose counted attempts already reached the limit crashed or hung in earlier runs
     without reporting, so it is dead-lettered here instead of being run again.
+
+    With `include_dead_lettered` the operator override is applied here, to the one stage being
+    leased, and not up front to everything that matches: a run that stops early then leaves the
+    stages it never reached dead-lettered. Clearing a dead letter is audited with the operator.
     """
     now = datetime.now(UTC)
     stage = db.scalars(
         select(Stage)
-        .where(Stage.id == stage_id, silver_replay_candidate_clause(target_etl_version, now))
+        .where(
+            Stage.id == stage_id,
+            silver_replay_candidate_clause(
+                target_etl_version, now, include_dead_lettered=include_dead_lettered
+            ),
+        )
         .with_for_update(skip_locked=True)
         .execution_options(populate_existing=True)
     ).one_or_none()
     if stage is None:
         db.rollback()
         return None
+    if include_dead_lettered:
+        _clear_for_operator(db, stage, target_etl_version=target_etl_version, operator=operator)
     failed_version = stage.silver_replay_failed_etl_version
     if failed_version is not None and failed_version < target_etl_version:
         stage.silver_replay_attempts = 0
@@ -1332,39 +1388,6 @@ def select_dead_lettered_stage_ids(
     return list(db.scalars(stmt.order_by(Stage.created_at.asc())).all())
 
 
-def clear_silver_replay_dead_letters(
-    db: Session,
-    target_etl_version: int,
-    *,
-    project_id: uuid.UUID | None = None,
-    stage_id: uuid.UUID | None = None,
-) -> int:
-    """Reset dead-letter state of the matching stages so they are selected again; commits.
-
-    Operator override for a stage whose cause was fixed outside the code (for example a Bronze
-    object restored). Returns the number of stages cleared and audits it when not zero.
-    """
-    ids = select_dead_lettered_stage_ids(
-        db, target_etl_version, project_id=project_id, stage_id=stage_id
-    )
-    cleared = 0
-    for sid in ids:
-        stage = _lock_stage(db, sid)
-        if stage is None or not stage.silver_replay_dead_lettered_at:
-            continue
-        clear_silver_replay_failure(stage)
-        cleared += 1
-    if cleared:
-        write_audit_event(
-            db,
-            user_id=None,
-            event_type="platform.silver_replay_dead_letter_cleared",
-            metadata={"target_etl_version": target_etl_version, "cleared_count": cleared},
-        )
-    db.commit()
-    return cleared
-
-
 @dataclass(frozen=True, slots=True)
 class StageReplayResult:
     """Outcome of replaying one stage; `project_id` is None when the stage was skipped."""
@@ -1384,6 +1407,35 @@ class SilverReplaySummary:
     deferred_count: int = 0
 
 
+def select_waiting_stage_ids(
+    db: Session,
+    target_etl_version: int,
+    *,
+    project_id: uuid.UUID | None = None,
+    stage_id: uuid.UUID | None = None,
+    include_dead_lettered: bool = False,
+) -> list[uuid.UUID]:
+    """Return ids of stages that need a replay but are held back by a backoff or a lease.
+
+    Dead-lettered stages are reported separately (`select_dead_lettered_stage_ids`).
+    """
+    now = datetime.now(UTC)
+    held_back = Stage.silver_replay_leased_until > now
+    if not include_dead_lettered:
+        held_back = held_back | (Stage.silver_replay_next_attempt_at > now)
+    needs_replay = (Stage.etl_version < target_etl_version) | Stage.bronze_sha256.is_(None)
+    stmt = select(Stage.id).where(
+        needs_replay,
+        held_back,
+        ~_dead_lettered_clause(target_etl_version),
+    )
+    if project_id is not None:
+        stmt = stmt.where(Stage.project_id == project_id)
+    if stage_id is not None:
+        stmt = stmt.where(Stage.id == stage_id)
+    return list(db.scalars(stmt.order_by(Stage.created_at.asc())).all())
+
+
 def select_silver_replay_candidate_ids(
     db: Session,
     target_etl_version: int,
@@ -1391,6 +1443,7 @@ def select_silver_replay_candidate_ids(
     project_id: uuid.UUID | None = None,
     stage_id: uuid.UUID | None = None,
     limit: int | None = None,
+    include_dead_lettered: bool = False,
 ) -> list[uuid.UUID]:
     """Return ids of stages pending replay; ids only so no ORM state goes stale.
 
@@ -1400,7 +1453,9 @@ def select_silver_replay_candidate_ids(
     deferral, keep every stage behind it from being replayed.
     """
     stmt = select(Stage.id).where(
-        silver_replay_candidate_clause(target_etl_version, datetime.now(UTC))
+        silver_replay_candidate_clause(
+            target_etl_version, datetime.now(UTC), include_dead_lettered=include_dead_lettered
+        )
     )
     if project_id is not None:
         stmt = stmt.where(Stage.project_id == project_id)
@@ -1418,6 +1473,8 @@ def replay_one_stage(
     stage_id: uuid.UUID,
     *,
     target_etl_version: int,
+    include_dead_lettered: bool = False,
+    operator: ReplayOperator | None = None,
 ) -> StageReplayResult:
     """Replay one stage from Bronze; DAG and CLI both call this.
 
@@ -1452,7 +1509,13 @@ def replay_one_stage(
     on SQLite, and the stage update and split endpoints do not take the row lock, so an edit
     that lands while a replay builds is not detected.
     """
-    leased = _acquire_lease(db, stage_id, target_etl_version=target_etl_version)
+    leased = _acquire_lease(
+        db,
+        stage_id,
+        target_etl_version=target_etl_version,
+        include_dead_lettered=include_dead_lettered,
+        operator=operator,
+    )
     if leased is None:
         return StageReplayResult("skipped")
     if leased == "dead_lettered":
@@ -1561,6 +1624,8 @@ def replay_silver_stages(
     stage_ids: Sequence[uuid.UUID],
     *,
     target_etl_version: int,
+    include_dead_lettered: bool = False,
+    operator: ReplayOperator | None = None,
 ) -> SilverReplaySummary:
     """Replay the given stages one by one, align photos per project, audit the run.
 
@@ -1575,6 +1640,10 @@ def replay_silver_stages(
     alignment of that project, because its already replayed stages are committed and never
     selected again. Closing it would need a per-project "needs alignment" marker; there is
     none, and the photos can be re-aligned by hand.
+
+    `include_dead_lettered` is the operator override of the CLI: dead-lettered and backed-off
+    stages are selected by the caller and each is cleared at the moment it is leased, so only
+    the stages this run actually reaches lose their dead letter.
 
     Stops at the first infrastructure failure: the store or database is probably down, so the
     remaining stages would fail the same way and each would be pushed into backoff for nothing.
@@ -1594,7 +1663,14 @@ def replay_silver_stages(
     replayed = failed = dead_lettered = deferred = 0
     touched_projects: set[uuid.UUID] = set()
     for stage_id in stage_ids:
-        result = replay_one_stage(db, store, stage_id, target_etl_version=target_etl_version)
+        result = replay_one_stage(
+            db,
+            store,
+            stage_id,
+            target_etl_version=target_etl_version,
+            include_dead_lettered=include_dead_lettered,
+            operator=operator,
+        )
         project_id = project_of.get(stage_id)
         if result.outcome in ("replayed", "dead_lettered") and project_id is not None:
             touched_projects.add(project_id)
