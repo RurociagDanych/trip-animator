@@ -122,8 +122,9 @@ def _sync_silver_cache_deltas(
 
     # Sweep any stale or pre-upgrade parquet files so dbt never globs superseded stage files.
     for existing in cache_dir.rglob("*.parquet"):
-        resolved = existing.resolve()
-        if resolved.is_relative_to(cache_root) and resolved not in expected_dests:
+        if not existing.parent.resolve().is_relative_to(cache_root):
+            continue
+        if existing.is_symlink() or existing.resolve() not in expected_dests:
             existing.unlink(missing_ok=True)
 
     downloaded = 0

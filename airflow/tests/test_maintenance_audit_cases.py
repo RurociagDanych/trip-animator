@@ -548,9 +548,9 @@ def test_reconciliation_delete_silver_orphans_enforces_age_and_reference_safety(
     user = airflow_harness.create_user("silver-orphan-cleanup@example.com")
     proj = airflow_harness.create_project(user.id, "Silver Cleanup Tour")
     stage = airflow_harness.ingest_sample_stage(proj, name="Active Trimmed Stage")
-    now = datetime.now(UTC)
+    now = datetime.now(UTC).replace(microsecond=0)
 
-    # Rotate the active stage to a trimmed _hex8 key and leave the superseded file behind.
+    # Simulate a failed best-effort delete after trim so both keys coexist in the store.
     superseded_silver = stage.silver_object_key
     active_trimmed_silver = f"silver/{proj.id}/{stage.id}_deadbeef.parquet"
     airflow_harness.store.put_bytes(
