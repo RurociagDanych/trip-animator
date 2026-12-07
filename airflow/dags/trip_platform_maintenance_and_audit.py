@@ -93,7 +93,8 @@ def trip_platform_maintenance_and_audit() -> None:
             "dry_run": full["dry_run"],
         }
 
-    @task
+    # The audit is independent of the sweep, so a refused sweep must not hide a corrupt Silver file.
+    @task(trigger_rule="all_done")
     def validate_silver_parquet_metadata(**context: Any) -> dict[str, Any]:
         params = context.get("params", {})
         with open_runtime() as rt:

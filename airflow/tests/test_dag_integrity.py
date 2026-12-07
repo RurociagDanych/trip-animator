@@ -107,6 +107,7 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     assert maint_dag.params["delete_orphans"] is False
     assert maint_dag.params["delete_silver_orphans"] is True
     assert maint_dag.params["orphan_min_age_hours"] == ORPHAN_SILVER_MIN_AGE_HOURS
+    assert maint_dag.get_task("validate_silver_parquet_metadata").trigger_rule == "all_done"
     assert maint_dag.params["orphan_sweep_max_objects"] == ORPHAN_SWEEP_MAX_OBJECTS
     assert maint_dag.params["fail_on_missing"] is True
     assert maint_dag.params["fail_on_corrupt"] is True
