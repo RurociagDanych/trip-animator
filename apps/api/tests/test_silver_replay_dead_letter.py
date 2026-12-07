@@ -799,6 +799,129 @@ def test_parser_timeout_counts_toward_the_dead_letter(
     assert "wall-clock" in (stage.silver_replay_last_error or "")
 
 
+def _seed_second_project(h: AppHarness, gpx: bytes, *, stages: int) -> list[uuid.UUID]:
+    """Add a later project whose stages sort after everything seeded before."""
+    ids: list[uuid.UUID] = []
+    with h.session_factory() as db:
+        owner = db.scalars(select(Project.owner_user_id)).first()
+        assert owner is not None
+        project = Project(owner_user_id=owner, title="second")
+        db.add(project)
+        db.flush()
+        for i in range(stages):
+            sid = uuid.uuid4()
+            key = f"bronze/{sid}.gpx"
+            h.store.put_bytes(key, gpx, content_type="application/gpx+xml")
+            db.add(
+                Stage(
+                    id=sid,
+                    project_id=project.id,
+                    source_type="gpx",
+                    source_format="gpx",
+                    name=f"second {i}",
+                    stage_order=i,
+                    bronze_object_key=key,
+                    silver_object_key=f"silver/{sid}.parquet",
+                    etl_version=0,
+                    bronze_sha256="x" * 64,
+                    point_count=0,
+                    distance_m=0.0,
+                    created_at=_EPOCH + timedelta(days=1, seconds=i),
+                )
+            )
+            ids.append(sid)
+        db.commit()
+    return ids
+
+
+def test_photos_are_aligned_once_per_project_right_after_its_last_stage(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, first_project = _seed(harness, poisoned=0, valid=2, gpx=sample_gpx)
+    second_project = _seed_second_project(harness, sample_gpx, stages=1)
+    events: list[str] = []
+    real_put = harness.store.put_bytes
+
+    def tracking_put(key: str, data: bytes, **kwargs: object) -> None:
+        if key.endswith(".parquet") and key.startswith("silver/") and "_events" not in key:
+            events.append(f"silver:{Path(key).stem}")
+        real_put(key, data, **kwargs)  # type: ignore[arg-type]
+
+    def fake_align(db: object, store: object, project_id: uuid.UUID) -> list[object]:
+        events.append(f"align:{project_id}")
+        return []
+
+    monkeypatch.setattr(harness.store, "put_bytes", tracking_put)
+    monkeypatch.setattr(ingest, "align_project_photos", fake_align)
+    with harness.session_factory() as db:
+        replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    first_pid = _stage(harness, first_project[0]).project_id
+    second_pid = _stage(harness, second_project[0]).project_id
+    expected = [
+        f"silver:{first_project[0]}",
+        f"silver:{first_project[1]}",
+        f"align:{first_pid}",
+        f"silver:{second_project[0]}",
+        f"align:{second_pid}",
+    ]
+    assert events == expected
+
+
+def test_photo_alignment_survives_a_crash_in_a_later_project(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, first_project = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    (crashing,) = _seed_second_project(harness, sample_gpx, stages=1)
+    aligned: list[uuid.UUID] = []
+    monkeypatch.setattr(
+        ingest, "align_project_photos", lambda db, store, pid: aligned.append(pid) or []
+    )
+
+    def crash(raw: bytes, **kwargs: object) -> object:
+        raise KeyboardInterrupt
+
+    real_parse = ingest.parse_track_with_timeout
+
+    def parse(raw: bytes, **kwargs: object) -> object:
+        if b"crash-marker" in raw:
+            crash(raw)
+        return real_parse(raw, **kwargs)  # type: ignore[arg-type]
+
+    harness.store.put_bytes(
+        _stage(harness, crashing).bronze_object_key,
+        b"crash-marker",
+        content_type="application/gpx+xml",
+    )
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", parse)
+    with pytest.raises(KeyboardInterrupt), harness.session_factory() as db:
+        replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert aligned == [_stage(harness, first_project[0]).project_id]
+
+
+def test_photo_alignment_failure_is_logged_with_traceback_and_does_not_fail_the_run(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+
+    def failing_align(db: object, store: object, project_id: uuid.UUID) -> list[object]:
+        raise RuntimeError("alignment exploded")
+
+    monkeypatch.setattr(ingest, "align_project_photos", failing_align)
+    with harness.session_factory() as db:
+        stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert stats["replayed_count"] == 1
+    assert _stage(harness, sid).etl_version == TARGET
+    records = [r for r in caplog.records if "alignment" in r.getMessage().lower()]
+    assert records
+    assert records[0].exc_info is not None
+
+
 def test_migration_adds_and_drops_replay_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

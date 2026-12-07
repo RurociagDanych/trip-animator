@@ -1440,6 +1440,16 @@ def _project_of(db: Session, stage_id: uuid.UUID) -> uuid.UUID | None:
     return db.scalar(select(Stage.project_id).where(Stage.id == stage_id))
 
 
+def _align_project_photos_safely(db: Session, store: ObjectStore, project_id: uuid.UUID) -> None:
+    try:
+        align_project_photos(db, store, project_id)
+    except Exception:
+        db.rollback()
+        logger.warning(
+            "Photo alignment after Silver replay failed for project %s", project_id, exc_info=True
+        )
+
+
 def replay_silver_stages(
     db: Session,
     store: ObjectStore,
@@ -1447,33 +1457,52 @@ def replay_silver_stages(
     *,
     target_etl_version: int,
 ) -> SilverReplaySummary:
-    """Replay the given stages one by one, align photos of touched projects, audit the run.
+    """Replay the given stages one by one, align photos per project, audit the run.
+
+    Photos are aligned right after the last stage of a project was handled, not at the end of
+    the run: stages are committed one by one and never selected again, so alignment deferred
+    to the end would be lost for good if the run died later. `align_project_photos` reads every
+    Silver parquet of the project and commits on its own, which is why it runs once per project
+    and not once per stage. An alignment failure is logged and does not fail the run.
 
     Stops at the first infrastructure failure: the store or database is probably down, so the
     remaining stages would fail the same way and each would be pushed into backoff for nothing.
     """
     db.rollback()
+    project_of = {
+        sid: pid
+        for sid, pid in db.execute(
+            select(Stage.id, Stage.project_id).where(Stage.id.in_(stage_ids))
+        ).all()
+    }
+    pending: dict[uuid.UUID, int] = {}
+    for owner in project_of.values():
+        pending[owner] = pending.get(owner, 0) + 1
+    db.rollback()
+
     replayed = failed = dead_lettered = deferred = 0
     touched_projects: set[uuid.UUID] = set()
     for stage_id in stage_ids:
         result = replay_one_stage(db, store, stage_id, target_etl_version=target_etl_version)
+        project_id = project_of.get(stage_id)
+        if result.outcome in ("replayed", "dead_lettered") and project_id is not None:
+            touched_projects.add(project_id)
         if result.outcome == "replayed":
             replayed += 1
-            assert result.project_id is not None
-            touched_projects.add(result.project_id)
         elif result.outcome in ("failed", "dead_lettered"):
             failed += 1
             dead_lettered += result.outcome == "dead_lettered"
         elif result.outcome == "deferred":
             deferred += 1
             break
+        if project_id is not None:
+            pending[project_id] -= 1
+            if pending[project_id] == 0 and project_id in touched_projects:
+                touched_projects.discard(project_id)
+                _align_project_photos_safely(db, store, project_id)
 
-    for pid in touched_projects:
-        try:
-            align_project_photos(db, store, pid)
-        except Exception:
-            db.rollback()
-            logger.warning("Photo alignment after Silver replay failed for project %s", pid)
+    for touched in touched_projects:
+        _align_project_photos_safely(db, store, touched)
 
     if replayed > 0 or dead_lettered > 0:
         write_audit_event(
