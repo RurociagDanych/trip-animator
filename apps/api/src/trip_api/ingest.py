@@ -1199,10 +1199,15 @@ class _Lease:
 
 
 def _lock_stage(db: Session, stage_id: uuid.UUID) -> Stage | None:
+    """Lock the stage row `FOR NO KEY UPDATE`.
+
+    Deleters still wait, but foreign-key writes to the stage (photo alignment, weather and
+    vault rows) take only `FOR KEY SHARE`, which this mode does not conflict with.
+    """
     return db.scalars(
         select(Stage)
         .where(Stage.id == stage_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     ).one_or_none()
 
@@ -1443,7 +1448,7 @@ def replay_one_stage(
     `SILVER_REPLAY_MAX_ATTEMPTS` such runs, without parsing it again.
 
     The work has two phases: every artifact (Silver parquet, events, chart, LOD) is built in
-    memory first without any lock, then the row is locked (`FOR UPDATE`), the lease verified
+    memory first without any lock, then the row is locked (`FOR NO KEY UPDATE`), the lease verified
     and the objects written, and that lock is held until the commit. A runner whose stage
     was deleted or whose lease expired therefore never writes, and a deleter waits for the
     write phase instead of racing it. SQLite has no row locks, so there a stage deleted

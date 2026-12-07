@@ -1606,13 +1606,52 @@ def test_postgres_silver_replay_lease_and_savepoint_failure_recording(
         engine.dispose()
 
 
+def _seed_replay_stage(
+    sf: sessionmaker[Session], store: LocalObjectStore, *, email: str
+) -> tuple[uuid.UUID, uuid.UUID]:
+    """Insert one outdated stage with its Bronze object; return the project and stage ids."""
+    from conftest import SAMPLE_GPX
+
+    stage_id = uuid.uuid4()
+    with sf() as db:
+        user = User(
+            email=email,
+            display_name="writelock",
+            password_hash=hash_password("correct-horse-battery-staple"),
+            is_active=True,
+        )
+        db.add(user)
+        db.flush()
+        project = Project(owner_user_id=user.id, title="writelock")
+        db.add(project)
+        db.flush()
+        store.put_bytes(f"bronze/{stage_id}.gpx", SAMPLE_GPX, content_type="application/gpx+xml")
+        db.add(
+            Stage(
+                id=stage_id,
+                project_id=project.id,
+                source_type="gpx",
+                source_format="gpx",
+                name="writelock",
+                stage_order=0,
+                bronze_object_key=f"bronze/{stage_id}.gpx",
+                silver_object_key=f"silver/{stage_id}.parquet",
+                etl_version=0,
+                bronze_sha256="x" * 64,
+                point_count=0,
+                distance_m=0.0,
+            )
+        )
+        db.commit()
+        return project.id, stage_id
+
+
 def test_postgres_silver_replay_holds_the_row_lock_while_writing_objects(
     pg_temp_db_url: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import trip_api.ingest as ingest
-    from conftest import SAMPLE_GPX
     from trip_api.db import Base
     from trip_api.ingest import replay_outdated_silver_stages
 
@@ -1621,39 +1660,7 @@ def test_postgres_silver_replay_holds_the_row_lock_while_writing_objects(
     try:
         Base.metadata.create_all(engine)
         sf = sessionmaker(engine, expire_on_commit=False)
-        stage_id = uuid.uuid4()
-        with sf() as db:
-            user = User(
-                email="writelock@example.test",
-                display_name="writelock",
-                password_hash=hash_password("correct-horse-battery-staple"),
-                is_active=True,
-            )
-            db.add(user)
-            db.flush()
-            project = Project(owner_user_id=user.id, title="writelock")
-            db.add(project)
-            db.flush()
-            store.put_bytes(
-                f"bronze/{stage_id}.gpx", SAMPLE_GPX, content_type="application/gpx+xml"
-            )
-            db.add(
-                Stage(
-                    id=stage_id,
-                    project_id=project.id,
-                    source_type="gpx",
-                    source_format="gpx",
-                    name="writelock",
-                    stage_order=0,
-                    bronze_object_key=f"bronze/{stage_id}.gpx",
-                    silver_object_key=f"silver/{stage_id}.parquet",
-                    etl_version=0,
-                    bronze_sha256="x" * 64,
-                    point_count=0,
-                    distance_m=0.0,
-                )
-            )
-            db.commit()
+        _, stage_id = _seed_replay_stage(sf, store, email="writelock@example.test")
 
         def delete_stage() -> None:
             with sf() as other:
@@ -1686,5 +1693,64 @@ def test_postgres_silver_replay_holds_the_row_lock_while_writing_objects(
         with sf() as db:
             assert db.get(Stage, stage_id) is None
         assert not store.exists(f"silver/{stage_id}.parquet")
+    finally:
+        engine.dispose()
+
+
+def test_postgres_silver_replay_write_lock_does_not_block_foreign_key_writes(
+    pg_temp_db_url: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trip_api.db import Base, ProjectPhoto
+    from trip_api.ingest import replay_outdated_silver_stages
+
+    engine = create_db_engine(pg_temp_db_url)
+    store = LocalObjectStore(tmp_path / "objects")
+    try:
+        Base.metadata.create_all(engine)
+        sf = sessionmaker(engine, expire_on_commit=False)
+        project_id, stage_id = _seed_replay_stage(sf, store, email="fkwrite@example.test")
+        with sf() as db:
+            photo = ProjectPhoto(
+                project_id=project_id,
+                object_key="photos/p.webp",
+                thumb_object_key="photos/p-thumb.webp",
+                width=1,
+                height=1,
+                byte_size=1,
+            )
+            db.add(photo)
+            db.commit()
+            photo_id = photo.id
+
+        def attach_photo() -> None:
+            with sf() as other:
+                row = other.get(ProjectPhoto, photo_id)
+                assert row is not None
+                row.stage_id = stage_id
+                other.commit()
+
+        writer = Thread(target=attach_photo)
+        blocked_while_writing: list[bool] = []
+        real_put = store.put_bytes
+        started: list[bool] = []
+
+        def put_while_photo_is_attached(key: str, *args: object, **kwargs: object) -> None:
+            real_put(key, *args, **kwargs)  # type: ignore[arg-type]
+            if not started:
+                started.append(True)
+                writer.start()
+                writer.join(timeout=2.0)
+                blocked_while_writing.append(writer.is_alive())
+
+        monkeypatch.setattr(store, "put_bytes", put_while_photo_is_attached)
+        with sf() as db:
+            stats = replay_outdated_silver_stages(db, store, target_etl_version=50)
+        writer.join(timeout=30.0)
+
+        assert blocked_while_writing == [False]
+        assert stats["replayed_count"] == 1
+        assert not writer.is_alive()
     finally:
         engine.dispose()
