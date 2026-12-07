@@ -1571,6 +1571,11 @@ def replay_silver_stages(
     and not once per stage. An alignment failure is logged and does not fail the run; it is not
     retried, because the stages it covers are no longer selected.
 
+    Residual gap: a crash, timeout or infrastructure stop in the middle of a project loses the
+    alignment of that project, because its already replayed stages are committed and never
+    selected again. Closing it would need a per-project "needs alignment" marker; there is
+    none, and the photos can be re-aligned by hand.
+
     Stops at the first infrastructure failure: the store or database is probably down, so the
     remaining stages would fail the same way and each would be pushed into backoff for nothing.
     """
