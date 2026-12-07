@@ -1345,3 +1345,14 @@ def test_gold_build_ignores_deleted_stages_when_counting_missing_objects(
     result, _, _ = _materialize_with_two_stages(monkeypatch, tmp_path, retire, stage_count=8)
     assert result["silver_count"] == 1
     assert result["skipped_count"] == 7
+
+
+def test_gold_build_with_no_staged_stage_reports_the_counts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        store.delete(keys["a"])
+        store.delete(keys["b"])
+
+    with pytest.raises(ValueError, match="2 referenced, 2 skipped"):
+        _materialize_with_two_stages(monkeypatch, tmp_path, retire)

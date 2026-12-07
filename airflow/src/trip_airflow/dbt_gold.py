@@ -277,11 +277,15 @@ def materialize_gold_marts(
     target_db = resolved_gold_dir / "trip_analytics.duckdb"
     silver_cache_dir = resolved_gold_dir / ".silver_cache"
 
+    referenced_count = len(refs)
     downloaded, reused, refs, skipped = _sync_silver_cache_deltas(
         store, refs, silver_cache_dir, lambda stage_id: _current_silver_key(db, stage_id)
     )
     if not refs:
-        raise ValueError("No Silver Parquet objects could be staged for active stages")
+        raise ValueError(
+            "No Silver Parquet objects could be staged for active stages "
+            f"({referenced_count} referenced, {len(skipped)} skipped)"
+        )
 
     with tempfile.TemporaryDirectory(prefix="trip_dbt_gold_") as tmp_root:
         tmp_path = Path(tmp_root)
