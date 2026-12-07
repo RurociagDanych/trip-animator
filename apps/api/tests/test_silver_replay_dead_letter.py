@@ -4,6 +4,7 @@ import errno
 import getpass
 import gzip
 import json
+import logging
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -1587,6 +1588,7 @@ def test_replay_succeeds_and_logs_warning_when_old_silver_delete_fails(
     assert harness.store.exists(after.silver_object_key)
     records = [r for r in caplog.records if old_silver_key in r.getMessage()]
     assert records
+    assert records[0].levelno == logging.WARNING
     assert records[0].exc_info is not None
 
 
@@ -1785,8 +1787,18 @@ def test_replay_silver_write_failure_cleans_up_new_silver_key(
     assert after.etl_version == 0
 
 
+@pytest.mark.parametrize(
+    "check_exc_factory",
+    [
+        lambda: OperationalError("SELECT", {}, Exception("db still down")),
+        lambda: InterfaceError("SELECT", {}, Exception("connection closed")),
+    ],
+)
 def test_replay_write_phase_db_outage_still_deletes_new_silver_and_defers(
-    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    check_exc_factory: Callable[[], Exception],
 ) -> None:
     _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
     before = _stage(harness, sid)
@@ -1824,7 +1836,7 @@ def test_replay_write_phase_db_outage_still_deletes_new_silver_and_defers(
 
         def fail_stage_exists(session: object, target_stage_id: uuid.UUID) -> bool:
             if tripped:
-                raise OperationalError("SELECT", {}, Exception("db still down"))
+                raise check_exc_factory()
             return real_stage_exists(session, target_stage_id)  # type: ignore[arg-type]
 
         monkeypatch.setattr(db, "begin_nested", contextlib.nullcontext)

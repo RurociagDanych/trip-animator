@@ -769,6 +769,7 @@ def prepare_split_stage_artifacts(
     split_distance_m: float | None = None,
     split_elapsed_s: float | None = None,
 ) -> PreparedSplitArtifacts:
+    """Build and upload Silver and cache artifacts for splitting a stage into two parts."""
     part1_id = stage.id
     part2_id = uuid.uuid4()
     project_id = stage.project_id

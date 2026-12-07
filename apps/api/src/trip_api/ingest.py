@@ -1606,7 +1606,7 @@ def replay_one_stage(
         if phase == "write":
             try:
                 stage_exists = _stage_exists(db, stage_id)
-            except OperationalError as check_exc:
+            except (OperationalError, InterfaceError) as check_exc:
                 logger.warning(
                     "Could not check whether stage %s still exists after replay failure: %s",
                     stage_id,
