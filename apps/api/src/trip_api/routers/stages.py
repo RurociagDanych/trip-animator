@@ -424,15 +424,18 @@ def _delete_object_quietly(store: ObjectStore, key: str, what: str) -> None:
 
 
 def _lock_project_row(db: Session, project_id: uuid.UUID) -> Project | None:
-    """Load a project and lock its row with `FOR UPDATE`, reading the committed state.
+    """Load a project and lock its row with `FOR NO KEY UPDATE`, reading the committed state.
 
     Edits that also lock a stage take this lock first, as split and delete do: the project
-    lock is the outer one, and acquiring them in the other order can deadlock.
+    lock is the outer one, and acquiring them in the other order can deadlock. The weaker
+    `NO KEY UPDATE` mode still conflicts with the other edits' project locks but not with the
+    `FOR KEY SHARE` that audit and stage inserts take on the project through their foreign
+    keys, so a replay holding a stage lock can write its audit event without waiting on us.
     """
     return db.scalar(
         select(Project)
         .where(Project.id == project_id)
-        .with_for_update()
+        .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
 

@@ -1943,3 +1943,68 @@ def test_postgres_trim_build_does_not_hold_locks_that_block_a_split(
         if info.key.endswith(".parquet") and not info.key.endswith("_events.parquet")
     }
     assert silver_objects == live_keys
+
+
+def test_postgres_rename_patch_and_replay_dead_letter_do_not_deadlock(
+    pg_app_factory: Any, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import trip_api.ingest as ingest
+
+    app, _settings, engine, sf, store = pg_app_factory()
+    _create_pg_user(sf, "dead-letter@example.com")
+    client, csrf = _login_pg_client(app, "dead-letter@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        row.silver_replay_attempts = ingest.SILVER_REPLAY_MAX_ATTEMPTS
+        row.silver_replay_leased_until = None
+        target = row.etl_version + 50
+        db.commit()
+
+    replay_holds_stage = Event()
+    real_audit = ingest.write_audit_event
+
+    def audit_once_the_patch_waits(db: Any, **kwargs: Any) -> Any:
+        replay_holds_stage.set()
+        assert _wait_for_lock_waiter(engine)
+        return real_audit(db, **kwargs)
+
+    monkeypatch.setattr(ingest, "write_audit_event", audit_once_the_patch_waits)
+    outcomes: dict[str, object] = {}
+
+    def replay() -> None:
+        try:
+            with sf() as db:
+                result = ingest.replay_one_stage(
+                    db, store, uuid.UUID(stage_id), target_etl_version=target
+                )
+                outcomes["replay"] = result.outcome
+        except Exception as exc:
+            outcomes["replay"] = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+
+    def rename() -> None:
+        try:
+            outcomes["patch"] = client.patch(
+                base, json={"name": "renamed"}, headers=headers
+            ).status_code
+        except Exception as exc:
+            outcomes["patch"] = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160]}"
+
+    replayer = Thread(target=replay)
+    replayer.start()
+    assert replay_holds_stage.wait(20)
+    renamer = Thread(target=rename)
+    renamer.start()
+    replayer.join(30)
+    renamer.join(30)
+
+    assert outcomes == {"replay": "dead_lettered", "patch": 200}
