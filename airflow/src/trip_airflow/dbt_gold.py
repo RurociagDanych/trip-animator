@@ -277,14 +277,14 @@ def materialize_gold_marts(
 
         # Same directory as the target so os.replace stays an atomic same-filesystem rename.
         staged_swap = resolved_gold_dir / f".trip_analytics.duckdb.tmp.{uuid.uuid4().hex}"
+        # finally rather than except Exception: Airflow's timeout and termination exceptions
+        # derive from BaseException and must not leave the candidate behind either.
         try:
             shutil.copyfile(built_db, staged_swap)
             _validate_gold_db(staged_swap, expected_stage_count=len(refs))
             os.replace(staged_swap, target_db)
-        except Exception:
-            if staged_swap.exists():
-                staged_swap.unlink(missing_ok=True)
-            raise
+        finally:
+            staged_swap.unlink(missing_ok=True)
 
     return {
         "status": "success",

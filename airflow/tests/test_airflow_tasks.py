@@ -15,6 +15,7 @@ import httpx
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
+from airflow.exceptions import AirflowTaskTerminated, AirflowTaskTimeout
 from sqlalchemy import select
 from trip_airflow.dbt_gold import (
     discover_silver_parquets,
@@ -901,3 +902,31 @@ def test_dbt_gold_task_keeps_the_previous_db_when_the_built_db_fails_validation(
     assert target.read_bytes() == before
     assert sorted(p.name for p in gold_dir.iterdir() if p.name.startswith(".trip_analytics")) == []
     assert not any(key.startswith("gold/") for key in fake_store.blobs)
+
+
+@pytest.mark.parametrize("exc_type", [AirflowTaskTimeout, AirflowTaskTerminated, KeyboardInterrupt])
+def test_dbt_gold_task_removes_the_staged_candidate_when_validation_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exc_type: type[BaseException]
+) -> None:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+
+    def _fake_run(silver_glob: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        _write_minimal_marts(out_dir / "trip_analytics.duckdb")
+        return {}
+
+    def _interrupted(*args: Any, **kwargs: Any) -> None:
+        raise exc_type("simulated")
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    monkeypatch.setattr("trip_airflow.dbt_gold._validate_gold_db", _interrupted)
+    with pytest.raises(exc_type):
+        materialize_gold_marts(
+            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+        )
+
+    assert sorted(p.name for p in gold_dir.iterdir() if p.name.startswith(".trip_analytics")) == []
