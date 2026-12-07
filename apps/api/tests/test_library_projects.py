@@ -7,9 +7,11 @@ import json
 import uuid
 from datetime import UTC, date, datetime
 from io import BytesIO
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import polars as pl
+import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 from sqlalchemy import select
 from trip_api.db import Project, Stage, VaultActivity
@@ -18,7 +20,7 @@ from trip_api.vault_sync import (
     mirror_stage_to_vault,
     upsert_strava_activity_to_vault,
 )
-from trip_telemetry import build_silver_dataframe, parse_strava_streams
+from trip_telemetry import build_silver_dataframe, parse_strava_streams, write_silver_parquet
 
 if TYPE_CHECKING:
     from conftest import AppHarness
@@ -54,6 +56,24 @@ def _without_elevation(raw_silver: bytes) -> bytes:
     output = BytesIO()
     pl.read_parquet(BytesIO(raw_silver)).drop("elev_m").write_parquet(output)
     return output.getvalue()
+
+
+def _assert_copied_silver_matches(
+    copied_bytes: bytes,
+    source_bytes: bytes,
+    *,
+    project_id: uuid.UUID,
+    stage_id: uuid.UUID,
+) -> None:
+    copied = pq.read_table(BytesIO(copied_bytes))
+    source = pq.read_table(BytesIO(source_bytes))
+    assert copied.column_names == source.column_names
+    assert copied.schema.metadata == source.schema.metadata
+    assert copied.column("trip_id").to_pylist() == [str(project_id)] * source.num_rows
+    assert copied.column("stage_id").to_pylist() == [str(stage_id)] * source.num_rows
+    for col_name in source.column_names:
+        if col_name not in {"trip_id", "stage_id"}:
+            assert copied.column(col_name).equals(source.column(col_name))
 
 
 def _seed_activity(
@@ -300,8 +320,11 @@ def test_create_and_add_reuses_local_artifacts_without_mutating_canonical(
     assert harness.store.get_bytes(reused[0].bronze_object_key) == harness.store.get_bytes(
         source.bronze_object_key
     )
-    assert harness.store.get_bytes(reused[0].silver_object_key) == harness.store.get_bytes(
-        source.silver_object_key
+    _assert_copied_silver_matches(
+        harness.store.get_bytes(reused[0].silver_object_key),
+        harness.store.get_bytes(source.silver_object_key),
+        project_id=new_project_id,
+        stage_id=reused[0].id,
     )
     assert reused[0].trim_start_s is None and reused[0].trim_end_s is None
 
@@ -435,7 +458,12 @@ def test_catalog_first_trusted_import_becomes_reusable_without_provider_calls(
     assert created_stage.bronze_object_key != source.bronze_object_key
     assert appended_stage.bronze_object_key != source.bronze_object_key
     assert harness.store.get_bytes(created_stage.bronze_object_key) == raw_bronze
-    assert harness.store.get_bytes(appended_stage.silver_object_key) == raw_silver
+    _assert_copied_silver_matches(
+        harness.store.get_bytes(appended_stage.silver_object_key),
+        raw_silver,
+        project_id=source_project_id,
+        stage_id=appended_stage.id,
+    )
     with harness.session_factory() as db:
         canonical = db.get(VaultActivity, canonical_id)
         assert canonical is not None
@@ -481,7 +509,12 @@ def test_reuse_recovers_unlinked_original_from_verified_provider_bronze(
     assert copied.bronze_object_key != source.bronze_object_key
     assert copied.silver_object_key != source.silver_object_key
     assert harness.store.get_bytes(copied.bronze_object_key) == raw_bronze
-    assert harness.store.get_bytes(copied.silver_object_key) == raw_silver
+    _assert_copied_silver_matches(
+        harness.store.get_bytes(copied.silver_object_key),
+        raw_silver,
+        project_id=target_project_id,
+        stage_id=copied.id,
+    )
     with harness.session_factory() as db:
         canonical = db.get(VaultActivity, canonical_id)
         assert canonical is not None
@@ -533,7 +566,12 @@ def test_reuse_recovers_original_with_same_activity_backlink_and_missing_source_
     assert source.vault_activity_id == canonical_id
     assert copied.vault_activity_id == canonical_id
     assert harness.store.get_bytes(copied.bronze_object_key) == raw_bronze
-    assert harness.store.get_bytes(copied.silver_object_key) == raw_silver
+    _assert_copied_silver_matches(
+        harness.store.get_bytes(copied.silver_object_key),
+        raw_silver,
+        project_id=target_project_id,
+        stage_id=copied.id,
+    )
     with harness.session_factory() as db:
         canonical = db.get(VaultActivity, canonical_id)
         assert canonical is not None and canonical.source_stage_id == source_id
@@ -696,7 +734,12 @@ def test_standalone_source_is_ready_and_reused_over_authenticated_http(
     created_project_id = uuid.UUID(created.json()["project_id"])
     created_stage = _project_rows(harness, created_project_id)[0]
     assert harness.store.get_bytes(created_stage.bronze_object_key) == raw_bronze
-    assert harness.store.get_bytes(created_stage.silver_object_key) == raw_silver
+    _assert_copied_silver_matches(
+        harness.store.get_bytes(created_stage.silver_object_key),
+        raw_silver,
+        project_id=created_project_id,
+        stage_id=created_stage.id,
+    )
 
     appended = client.post(
         f"/api/v1/library/projects/{target_id}/activities",
@@ -710,7 +753,12 @@ def test_standalone_source_is_ready_and_reused_over_authenticated_http(
     assert after_rows[0].name == before_rows[0].name
     assert after_rows[0].stage_order == before_rows[0].stage_order
     assert harness.store.get_bytes(after_rows[-1].bronze_object_key) == raw_bronze
-    assert harness.store.get_bytes(after_rows[-1].silver_object_key) == raw_silver
+    _assert_copied_silver_matches(
+        harness.store.get_bytes(after_rows[-1].silver_object_key),
+        raw_silver,
+        project_id=target_id,
+        stage_id=after_rows[-1].id,
+    )
     with harness.session_factory() as db:
         source = db.get(VaultActivity, activity_id)
         assert source is not None and source.source_stage_id is None
@@ -819,3 +867,174 @@ def test_standalone_source_stage_keeps_the_track_bounding_box(harness: AppHarnes
     stage = _project_rows(harness, uuid.UUID(created.json()["project_id"]))[0]
     assert (stage.min_lat, stage.max_lat) == (pytest.approx(1.0), pytest.approx(1.002))
     assert (stage.min_lon, stage.max_lon) == (pytest.approx(2.0), pytest.approx(2.002))
+
+
+def test_library_import_rewrites_silver_stage_ids_and_preserves_geoparquet_metadata(
+    harness: AppHarness,
+    tmp_path: Path,
+) -> None:
+    user = harness.create_user("geoparquet-rewrite@example.test")
+    standalone_id, standalone_bronze, _ = _seed_standalone_original(harness, user.id)
+    standalone_payload = json.loads(standalone_bronze)
+    standalone_parsed = parse_strava_streams(
+        standalone_payload["streams"],
+        start_date=standalone_payload["activity"]["start_date"],
+        name="Standalone ride",
+    )
+    standalone_geo_df, _ = build_silver_dataframe(
+        standalone_parsed,
+        trip_id=str(standalone_id),
+        stage_id="original",
+    )
+    standalone_geo_bytes = write_silver_parquet(
+        standalone_geo_df, tmp_path / "standalone_geo.parquet"
+    ).read_bytes()
+    with harness.session_factory() as db:
+        standalone_row = db.get(VaultActivity, standalone_id)
+        assert standalone_row is not None and standalone_row.silver_object_key
+        standalone_silver_key = standalone_row.silver_object_key
+    harness.store.put_bytes(standalone_silver_key, standalone_geo_bytes)
+
+    activity_id, source_project_id = _seed_activity(harness, user.id)
+    source_stage = _project_rows(harness, source_project_id)[0]
+    raw_bronze = harness.store.get_bytes(source_stage.bronze_object_key)
+    bronze_payload = json.loads(raw_bronze)
+    parsed = parse_strava_streams(
+        bronze_payload["streams"],
+        start_date=bronze_payload["activity"]["start_date"],
+        name=source_stage.name,
+    )
+    geo_df, _ = build_silver_dataframe(
+        parsed,
+        trip_id=str(source_project_id),
+        stage_id=str(source_stage.id),
+    )
+    source_geo_bytes = write_silver_parquet(geo_df, tmp_path / "source_geo.parquet").read_bytes()
+    harness.store.put_bytes(source_stage.silver_object_key, source_geo_bytes)
+
+    client, csrf = harness.login_client(user.email)
+    headers = {"X-CSRF-Token": csrf}
+
+    created = client.post(
+        "/api/v1/library/projects",
+        json={"title": "GeoParquet copy", "activity_ids": [str(activity_id)]},
+        headers=headers,
+    )
+    assert created.status_code == 201, created.text
+    created_project_id = uuid.UUID(created.json()["project_id"])
+    created_stage = _project_rows(harness, created_project_id)[0]
+    created_silver = harness.store.get_bytes(created_stage.silver_object_key)
+    _assert_copied_silver_matches(
+        created_silver,
+        source_geo_bytes,
+        project_id=created_project_id,
+        stage_id=created_stage.id,
+    )
+    created_pf = pq.ParquetFile(BytesIO(created_silver))
+    assert created_pf.schema_arrow.metadata is not None
+    assert b"geo" in created_pf.schema_arrow.metadata
+    assert b"etl_version" in created_pf.schema_arrow.metadata
+    assert created_pf.metadata.row_group(0).column(0).compression == "ZSTD"
+
+    appended_same = client.post(
+        f"/api/v1/library/projects/{source_project_id}/activities",
+        json={"activity_ids": [str(activity_id)]},
+        headers=headers,
+    )
+    assert appended_same.status_code == 200, appended_same.text
+    same_project_stages = _project_rows(harness, source_project_id)
+    assert len(same_project_stages) == 2
+    appended_stage = same_project_stages[-1]
+    assert appended_stage.id != source_stage.id
+    appended_silver = harness.store.get_bytes(appended_stage.silver_object_key)
+    _assert_copied_silver_matches(
+        appended_silver,
+        source_geo_bytes,
+        project_id=source_project_id,
+        stage_id=appended_stage.id,
+    )
+    appended_pf = pq.ParquetFile(BytesIO(appended_silver))
+    assert appended_pf.schema_arrow.metadata is not None
+    assert b"geo" in appended_pf.schema_arrow.metadata
+    assert b"etl_version" in appended_pf.schema_arrow.metadata
+    assert appended_pf.metadata.row_group(0).column(0).compression == "ZSTD"
+
+    standalone_created = client.post(
+        "/api/v1/library/projects",
+        json={"title": "Standalone GeoParquet copy", "activity_ids": [str(standalone_id)]},
+        headers=headers,
+    )
+    assert standalone_created.status_code == 201, standalone_created.text
+    standalone_project_id = uuid.UUID(standalone_created.json()["project_id"])
+    standalone_stage = _project_rows(harness, standalone_project_id)[0]
+    standalone_copied_silver = harness.store.get_bytes(standalone_stage.silver_object_key)
+    _assert_copied_silver_matches(
+        standalone_copied_silver,
+        standalone_geo_bytes,
+        project_id=standalone_project_id,
+        stage_id=standalone_stage.id,
+    )
+    standalone_pf = pq.ParquetFile(BytesIO(standalone_copied_silver))
+    assert standalone_pf.schema_arrow.metadata is not None
+    assert b"geo" in standalone_pf.schema_arrow.metadata
+    assert b"etl_version" in standalone_pf.schema_arrow.metadata
+    assert standalone_pf.metadata.row_group(0).column(0).compression == "ZSTD"
+
+    assert harness.store.get_bytes(source_stage.silver_object_key) == source_geo_bytes
+    assert harness.store.get_bytes(standalone_silver_key) == standalone_geo_bytes
+
+
+def test_library_multi_activity_import_maps_rewrite_failure_to_409_without_partial_writes(
+    harness: AppHarness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from trip_api.routers import library_projects as library_projects_mod
+
+    user = harness.create_user("rewrite-fail-409@example.test")
+    activity_1_id, _ = _seed_activity(harness, user.id)
+    activity_2_id, _ = _seed_activity(harness, user.id)
+    client, csrf = harness.login_client(user.email)
+
+    before_objects = {path for path in harness.store.root_dir.rglob("*") if path.is_file()}
+    with harness.session_factory() as db:
+        before_projects = len(list(db.scalars(select(Project.id)).all()))
+        before_stages = len(list(db.scalars(select(Stage.id)).all()))
+
+    real_rewrite = library_projects_mod.rewrite_silver_parquet_ids
+    rewrite_calls = 0
+
+    def fail_second_rewrite(parquet_bytes: bytes, *, trip_id: str, stage_id: str) -> bytes:
+        nonlocal rewrite_calls
+        rewrite_calls += 1
+        if rewrite_calls == 2:
+            raise ValueError("Silver Parquet contains duplicate 'trip_id' columns")
+        return real_rewrite(parquet_bytes, trip_id=trip_id, stage_id=stage_id)
+
+    put_calls: list[str] = []
+    real_put_bytes = harness.store.put_bytes
+
+    def spy_put_bytes(
+        key: str, data: bytes, *, content_type: str = "application/octet-stream"
+    ) -> None:
+        put_calls.append(key)
+        real_put_bytes(key, data, content_type=content_type)
+
+    monkeypatch.setattr(library_projects_mod, "rewrite_silver_parquet_ids", fail_second_rewrite)
+    monkeypatch.setattr(harness.store, "put_bytes", spy_put_bytes)
+
+    response = client.post(
+        "/api/v1/library/projects",
+        json={
+            "title": "Failing rewrite batch",
+            "activity_ids": [str(activity_1_id), str(activity_2_id)],
+        },
+        headers={"X-CSRF-Token": csrf},
+    )
+
+    assert response.status_code == 409, response.text
+    assert rewrite_calls == 2
+    assert put_calls == []
+    assert {path for path in harness.store.root_dir.rglob("*") if path.is_file()} == before_objects
+    with harness.session_factory() as db:
+        assert len(list(db.scalars(select(Project.id)).all())) == before_projects
+        assert len(list(db.scalars(select(Stage.id)).all())) == before_stages

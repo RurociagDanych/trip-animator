@@ -3,9 +3,11 @@ import json
 import multiprocessing
 import struct
 from datetime import UTC, datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 from hypothesis import given, settings
@@ -36,6 +38,7 @@ from trip_telemetry import (
     parse_gpx_bytes,
     parse_gpx_with_timeout,
     parse_strava_streams,
+    rewrite_silver_parquet_ids,
     simplify_coord_tuples,
     simplify_track_points,
     unwrap_longitudes,
@@ -1126,3 +1129,258 @@ def test_hypothesis_unwrap_longitudes_preserves_bounded_step_deltas(
         assert -180.0 - 1e-9 <= step <= 180.0 + 1e-9
     if not crosses:
         assert unwrapped == pytest.approx(lons)
+
+
+def test_rewrite_silver_parquet_ids_rewrites_ids_and_preserves_schema_and_metadata(
+    tmp_path: Path,
+) -> None:
+    parsed = parse_gpx_bytes(SAMPLE_GPX)
+    df, _ = build_silver_dataframe(parsed, trip_id="trip-src", stage_id="stage-src")
+    pq_path = write_silver_parquet(df, tmp_path / "source.parquet")
+    original_bytes = pq_path.read_bytes()
+
+    rewritten_bytes = rewrite_silver_parquet_ids(
+        original_bytes,
+        trip_id="trip-dst",
+        stage_id="stage-dst",
+    )
+
+    orig_pf = pq.ParquetFile(BytesIO(original_bytes))
+    rewritten_pf = pq.ParquetFile(BytesIO(rewritten_bytes))
+    orig_table = orig_pf.read()
+    rewritten_table = rewritten_pf.read()
+
+    assert rewritten_table.column_names == orig_table.column_names
+    assert [f.nullable for f in rewritten_table.schema] == [f.nullable for f in orig_table.schema]
+    assert rewritten_table.schema.metadata == orig_table.schema.metadata
+    assert rewritten_table.schema.metadata is not None
+    assert b"geo" in rewritten_table.schema.metadata
+    assert b"etl_version" in rewritten_table.schema.metadata
+    assert rewritten_table.column("trip_id").to_pylist() == ["trip-dst"] * orig_table.num_rows
+    assert rewritten_table.column("stage_id").to_pylist() == ["stage-dst"] * orig_table.num_rows
+
+    for col_name in orig_table.column_names:
+        if col_name not in {"trip_id", "stage_id"}:
+            assert rewritten_table.column(col_name).equals(orig_table.column(col_name))
+
+    rg_meta = rewritten_pf.metadata.row_group(0)
+    assert rg_meta.column(0).compression == "ZSTD"
+
+
+def test_rewrite_silver_parquet_ids_fast_path_returns_identical_bytes(tmp_path: Path) -> None:
+    parsed = parse_gpx_bytes(SAMPLE_GPX)
+    df, _ = build_silver_dataframe(parsed, trip_id="trip-same", stage_id="stage-same")
+    pq_path = write_silver_parquet(df, tmp_path / "same.parquet")
+    original_bytes = pq_path.read_bytes()
+
+    result = rewrite_silver_parquet_ids(
+        original_bytes,
+        trip_id="trip-same",
+        stage_id="stage-same",
+    )
+    assert result == original_bytes
+
+
+def test_rewrite_silver_parquet_ids_rewrites_nulls_and_mixed_values() -> None:
+    table = pa.table(
+        {
+            "trip_id": pa.array(["trip-dst", None, "trip-dst"], type=pa.large_string()),
+            "stage_id": pa.array(["stage-dst", "stage-other", "stage-dst"], type=pa.large_string()),
+            "seq": pa.array([0, 1, 2], type=pa.int64()),
+        }
+    )
+    buf = BytesIO()
+    pq.write_table(table, buf, compression="zstd")
+    raw_bytes = buf.getvalue()
+
+    rewritten_bytes = rewrite_silver_parquet_ids(
+        raw_bytes,
+        trip_id="trip-dst",
+        stage_id="stage-dst",
+    )
+    rewritten_table = pq.read_table(BytesIO(rewritten_bytes))
+    assert rewritten_table.column("trip_id").to_pylist() == ["trip-dst", "trip-dst", "trip-dst"]
+    assert rewritten_table.column("stage_id").to_pylist() == ["stage-dst", "stage-dst", "stage-dst"]
+    assert rewritten_table.column("trip_id").null_count == 0
+    assert rewritten_table.column("stage_id").null_count == 0
+    assert rewritten_table.column("seq").to_pylist() == [0, 1, 2]
+
+
+def test_rewrite_silver_parquet_ids_handles_zero_row_parquet_with_and_without_id_columns() -> None:
+    with_ids = pa.table(
+        {
+            "trip_id": pa.array([], type=pa.large_string()),
+            "stage_id": pa.array([], type=pa.large_string()),
+            "seq": pa.array([], type=pa.int64()),
+        }
+    )
+    buf_with = BytesIO()
+    pq.write_table(with_ids, buf_with, compression="zstd")
+    raw_with = buf_with.getvalue()
+
+    assert (
+        rewrite_silver_parquet_ids(raw_with, trip_id="trip-dst", stage_id="stage-dst") == raw_with
+    )
+
+    without_ids = pa.table({"seq": pa.array([], type=pa.int64())})
+    buf_without = BytesIO()
+    pq.write_table(without_ids, buf_without, compression="zstd")
+
+    rewritten = rewrite_silver_parquet_ids(
+        buf_without.getvalue(),
+        trip_id="trip-dst",
+        stage_id="stage-dst",
+    )
+    rewritten_table = pq.read_table(BytesIO(rewritten))
+    assert rewritten_table.num_rows == 0
+    assert rewritten_table.column_names == ["seq", "trip_id", "stage_id"]
+    assert rewritten_table.schema.field("trip_id").type == pa.large_string()
+    assert rewritten_table.schema.field("trip_id").nullable is True
+    assert rewritten_table.schema.field("stage_id").type == pa.large_string()
+    assert rewritten_table.schema.field("stage_id").nullable is True
+
+
+def test_rewrite_silver_parquet_ids_appends_missing_id_columns_as_nullable_large_string() -> None:
+    table = pa.table(
+        {
+            "seq": pa.array([0, 1], type=pa.int64()),
+            "lat": pa.array([0.1, 0.2], type=pa.float64()),
+        }
+    )
+    buf = BytesIO()
+    pq.write_table(table, buf, compression="zstd")
+
+    rewritten = rewrite_silver_parquet_ids(
+        buf.getvalue(),
+        trip_id="trip-new",
+        stage_id="stage-new",
+    )
+    out = pq.read_table(BytesIO(rewritten))
+    assert out.column_names == ["seq", "lat", "trip_id", "stage_id"]
+    assert out.schema.field("trip_id").type == pa.large_string()
+    assert out.schema.field("trip_id").nullable is True
+    assert out.schema.field("stage_id").type == pa.large_string()
+    assert out.schema.field("stage_id").nullable is True
+    assert out.column("trip_id").to_pylist() == ["trip-new", "trip-new"]
+    assert out.column("stage_id").to_pylist() == ["stage-new", "stage-new"]
+
+
+def test_rewrite_silver_parquet_ids_normalizes_dictionary_and_non_string_id_columns() -> None:
+    dict_ids = pa.array(["trip-src", "trip-src"], type=pa.string()).dictionary_encode()
+    int_stage_ids = pa.array([101, 101], type=pa.int64())
+    table = pa.table(
+        {
+            "trip_id": dict_ids,
+            "stage_id": int_stage_ids,
+            "seq": pa.array([0, 1], type=pa.int64()),
+        }
+    )
+    buf = BytesIO()
+    pq.write_table(table, buf, compression="zstd")
+
+    rewritten = rewrite_silver_parquet_ids(
+        buf.getvalue(),
+        trip_id="trip-dst",
+        stage_id="stage-dst",
+    )
+    out = pq.read_table(BytesIO(rewritten))
+    assert out.schema.field("trip_id").type == pa.large_string()
+    assert out.schema.field("stage_id").type == pa.large_string()
+    assert out.column("trip_id").to_pylist() == ["trip-dst", "trip-dst"]
+    assert out.column("stage_id").to_pylist() == ["stage-dst", "stage-dst"]
+
+
+def test_rewrite_silver_parquet_ids_rejects_empty_ids_and_duplicate_columns() -> None:
+    valid_table = pa.table(
+        {
+            "trip_id": pa.array(["t1"], type=pa.large_string()),
+            "stage_id": pa.array(["s1"], type=pa.large_string()),
+        }
+    )
+    buf = BytesIO()
+    pq.write_table(valid_table, buf, compression="zstd")
+    valid_bytes = buf.getvalue()
+
+    with pytest.raises(ValueError, match="non-empty"):
+        rewrite_silver_parquet_ids(valid_bytes, trip_id="", stage_id="s1")
+    with pytest.raises(ValueError, match="non-empty"):
+        rewrite_silver_parquet_ids(valid_bytes, trip_id="t1", stage_id="")
+
+    dup_schema = pa.schema(
+        [
+            pa.field("trip_id", pa.large_string()),
+            pa.field("trip_id", pa.large_string()),
+            pa.field("stage_id", pa.large_string()),
+        ]
+    )
+    dup_table = pa.Table.from_arrays(
+        [
+            pa.array(["t1"], type=pa.large_string()),
+            pa.array(["t2"], type=pa.large_string()),
+            pa.array(["s1"], type=pa.large_string()),
+        ],
+        schema=dup_schema,
+    )
+    dup_buf = BytesIO()
+    pq.write_table(dup_table, dup_buf, compression="zstd")
+
+    with pytest.raises(ValueError, match="duplicate"):
+        rewrite_silver_parquet_ids(dup_buf.getvalue(), trip_id="t3", stage_id="s3")
+
+
+@pytest.mark.parametrize("id_type", [pa.string_view(), pa.string()])
+def test_rewrite_silver_parquet_ids_handles_string_variants_and_multi_row_group(
+    id_type: pa.DataType,
+) -> None:
+    table = pa.table(
+        {
+            "trip_id": pa.array(["trip-src", "trip-src", "trip-src"], type=id_type),
+            "stage_id": pa.array(["stage-src", "stage-src", "stage-src"], type=id_type),
+            "seq": pa.array([0, 1, 2], type=pa.int64()),
+        }
+    )
+    buf = BytesIO()
+    pq.write_table(table, buf, compression="zstd", row_group_size=1)
+    raw_bytes = buf.getvalue()
+
+    assert pq.ParquetFile(BytesIO(raw_bytes)).num_row_groups == 3
+
+    fast_result = rewrite_silver_parquet_ids(
+        raw_bytes,
+        trip_id="trip-src",
+        stage_id="stage-src",
+    )
+    assert fast_result == raw_bytes
+
+    rewritten_bytes = rewrite_silver_parquet_ids(
+        raw_bytes,
+        trip_id="trip-dst",
+        stage_id="stage-dst",
+    )
+    out = pq.read_table(BytesIO(rewritten_bytes))
+    assert out.schema.field("trip_id").type == id_type
+    assert out.schema.field("stage_id").type == id_type
+    assert out.column("trip_id").to_pylist() == ["trip-dst", "trip-dst", "trip-dst"]
+    assert out.column("stage_id").to_pylist() == ["stage-dst", "stage-dst", "stage-dst"]
+    assert out.column("seq").to_pylist() == [0, 1, 2]
+
+
+def test_rewrite_silver_parquet_ids_rejects_whitespace_ids_and_corrupt_bytes() -> None:
+    valid_table = pa.table(
+        {
+            "trip_id": pa.array(["t1"], type=pa.large_string()),
+            "stage_id": pa.array(["s1"], type=pa.large_string()),
+        }
+    )
+    buf = BytesIO()
+    pq.write_table(valid_table, buf, compression="zstd")
+    valid_bytes = buf.getvalue()
+
+    with pytest.raises(ValueError, match="non-empty"):
+        rewrite_silver_parquet_ids(valid_bytes, trip_id="   ", stage_id="s1")
+    with pytest.raises(ValueError, match="non-empty"):
+        rewrite_silver_parquet_ids(valid_bytes, trip_id="t1", stage_id=" \t ")
+
+    for bad_bytes in (b"", b"not-a-parquet-file", valid_bytes[:16]):
+        with pytest.raises(pa.ArrowInvalid):
+            rewrite_silver_parquet_ids(bad_bytes, trip_id="t1", stage_id="s1")

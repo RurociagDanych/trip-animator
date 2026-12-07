@@ -1153,6 +1153,226 @@ def test_dbt_gold_pipeline_sweeps_stale_silver_cache_files_on_key_rotation(
     assert rows == [(str(stage.id), 2)]
 
 
+def test_dbt_gold_pipeline_handles_legacy_byte_copied_library_stage_with_source(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("legacy-copy@example.com")
+    proj_src = airflow_harness.create_project(user.id, "Source Trip")
+    src_stage = airflow_harness.ingest_sample_stage(proj_src, name="Source Stage")
+    src_silver_bytes = airflow_harness.store.get_bytes(src_stage.silver_object_key)
+
+    proj_copy = airflow_harness.create_project(user.id, "Copied Trip")
+    copy_stage_id = uuid.uuid4()
+    copy_silver_key = f"silver/{proj_copy.id}/{copy_stage_id}.parquet"
+    airflow_harness.store.put_bytes(copy_silver_key, src_silver_bytes)
+
+    with airflow_harness.session_factory() as db:
+        db.add(
+            Stage(
+                id=copy_stage_id,
+                project_id=proj_copy.id,
+                source_type=src_stage.source_type,
+                name="Copied Stage",
+                stage_order=1,
+                day_index=1,
+                bronze_object_key=f"bronze/{proj_copy.id}/{copy_stage_id}.gpx",
+                silver_object_key=copy_silver_key,
+                point_count=src_stage.point_count,
+                distance_m=src_stage.distance_m,
+            )
+        )
+        db.commit()
+
+    with airflow_harness.session_factory() as db:
+        discovered = discover_silver_parquets(db)
+        assert discovered == {
+            "silver_count": 2,
+            "stage_ids_count": 2,
+            "project_ids_count": 2,
+        }
+        mat = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+
+    assert mat["status"] == "success"
+    assert mat["silver_count"] == 2
+    assert mat["stage_ids_count"] == 2
+
+    validated = validate_gold_marts(gold_dir=airflow_harness.gold_dir, expected_stage_count=2)
+    assert validated["validated"] is True
+    assert validated["stage_count"] == 2
+
+    con = duckdb.connect(str(airflow_harness.gold_dir / "trip_analytics.duckdb"), read_only=True)
+    try:
+        rows = sorted(con.execute("SELECT trip_id, stage_id FROM mart_stage_summary").fetchall())
+    finally:
+        con.close()
+
+    assert rows == sorted(
+        [
+            (str(proj_src.id), str(src_stage.id)),
+            (str(proj_copy.id), str(copy_stage_id)),
+        ]
+    )
+
+    staged_copy_path = (
+        airflow_harness.gold_dir / ".silver_cache" / str(proj_copy.id) / f"{copy_stage_id}.parquet"
+    )
+    staged_meta = pq.read_schema(staged_copy_path).metadata
+    assert staged_meta is not None
+    assert b"geo" in staged_meta
+    assert airflow_harness.store.get_bytes(src_stage.silver_object_key) == src_silver_bytes
+
+
+def test_dbt_gold_pipeline_invalidates_legacy_unversioned_silver_cache_manifest(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("legacy-manifest@example.com")
+    proj_src = airflow_harness.create_project(user.id, "Manifest Source")
+    src_stage = airflow_harness.ingest_sample_stage(proj_src, name="Manifest Stage")
+    src_silver_bytes = airflow_harness.store.get_bytes(src_stage.silver_object_key)
+
+    proj_copy = airflow_harness.create_project(user.id, "Manifest Copy")
+    copy_stage_id = uuid.uuid4()
+    copy_silver_key = f"silver/{proj_copy.id}/{copy_stage_id}.parquet"
+    airflow_harness.store.put_bytes(copy_silver_key, src_silver_bytes)
+
+    with airflow_harness.session_factory() as db:
+        db.add(
+            Stage(
+                id=copy_stage_id,
+                project_id=proj_copy.id,
+                source_type=src_stage.source_type,
+                name="Copied Manifest Stage",
+                stage_order=1,
+                day_index=1,
+                bronze_object_key=f"bronze/{proj_copy.id}/{copy_stage_id}.gpx",
+                silver_object_key=copy_silver_key,
+                point_count=src_stage.point_count,
+                distance_m=src_stage.distance_m,
+            )
+        )
+        db.commit()
+
+    cache_dir = airflow_harness.gold_dir / ".silver_cache"
+    src_rel = f"{proj_src.id}/{src_stage.id}.parquet"
+    copy_rel = f"{proj_copy.id}/{copy_stage_id}.parquet"
+    (cache_dir / src_rel).parent.mkdir(parents=True, exist_ok=True)
+    (cache_dir / copy_rel).parent.mkdir(parents=True, exist_ok=True)
+    (cache_dir / src_rel).write_bytes(src_silver_bytes)
+    (cache_dir / copy_rel).write_bytes(src_silver_bytes)
+
+    tokens: dict[str, str] = {}
+    for info in airflow_harness.store.iter_objects("silver/"):
+        if info.key in {src_stage.silver_object_key, copy_silver_key}:
+            lm_str = info.last_modified.isoformat() if info.last_modified is not None else ""
+            if info.etag is not None:
+                tokens[info.key] = f"{info.etag}:{info.size}:{lm_str}"
+            elif lm_str:
+                tokens[info.key] = f"{info.size}:{lm_str}"
+
+    legacy_manifest = {
+        src_rel: f"{src_stage.silver_object_key}|{tokens[src_stage.silver_object_key]}",
+        copy_rel: f"{copy_silver_key}|{tokens[copy_silver_key]}",
+    }
+    (cache_dir / ".silver_cache_manifest.json").write_text(
+        json.dumps(legacy_manifest, sort_keys=True),
+        encoding="utf-8",
+    )
+
+    with airflow_harness.session_factory() as db:
+        run1 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    assert run1["downloaded_count"] == 2
+    assert run1["cached_count"] == 0
+
+    validated = validate_gold_marts(gold_dir=airflow_harness.gold_dir, expected_stage_count=2)
+    assert validated["validated"] is True
+    assert validated["stage_count"] == 2
+
+    with airflow_harness.session_factory() as db:
+        run2 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+    assert run2["downloaded_count"] == 0
+    assert run2["cached_count"] == 2
+
+
+def test_dbt_gold_pipeline_sweeps_leftover_staging_temp_files(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("sweep-tmp@example.com")
+    project = airflow_harness.create_project(user.id, "Sweep Trip")
+    stage = airflow_harness.ingest_sample_stage(project, name="Sweep Stage")
+    cache_project_dir = airflow_harness.gold_dir / ".silver_cache" / str(project.id)
+    cache_project_dir.mkdir(parents=True)
+    leftover = cache_project_dir / f".{stage.id}.parquet.tmp.deadbeef"
+    leftover.write_bytes(b"partial")
+
+    with airflow_harness.session_factory() as db:
+        materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+
+    assert not leftover.exists()
+    assert (cache_project_dir / f"{stage.id}.parquet").is_file()
+
+
+def test_dbt_gold_pipeline_rewrites_ids_for_a_moved_key_library_copy_and_its_source(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("moved-copy@example.com")
+    proj_src = airflow_harness.create_project(user.id, "Source Trip")
+    src_stage = airflow_harness.ingest_sample_stage(proj_src, name="Source Stage")
+    src_bytes = airflow_harness.store.get_bytes(src_stage.silver_object_key)
+
+    proj_copy = airflow_harness.create_project(user.id, "Copied Trip")
+    copy_stage_id = uuid.uuid4()
+    old_key = f"silver/{proj_copy.id}/{copy_stage_id}.parquet"
+    new_key = f"silver/{proj_copy.id}/{copy_stage_id}-moved.parquet"
+    # Legacy byte copy: still carries the source stage's ids.
+    airflow_harness.store.put_bytes(old_key, src_bytes)
+    with airflow_harness.session_factory() as db:
+        db.add(
+            Stage(
+                id=copy_stage_id,
+                project_id=proj_copy.id,
+                source_type=src_stage.source_type,
+                name="Copied Stage",
+                stage_order=1,
+                day_index=1,
+                bronze_object_key=f"bronze/{proj_copy.id}/{copy_stage_id}.gpx",
+                silver_object_key=old_key,
+                point_count=src_stage.point_count,
+                distance_m=src_stage.distance_m,
+            )
+        )
+        db.commit()
+
+    store = airflow_harness.store
+    original_get = store.get_bytes
+
+    def get_bytes(key: str) -> bytes:
+        if key == old_key:
+            # The copy's key is retired between listing the refs and downloading it.
+            store.put_bytes(new_key, src_bytes)
+            store.delete(old_key)
+            with airflow_harness.session_factory() as other:
+                other.get(Stage, copy_stage_id).silver_object_key = new_key  # type: ignore[union-attr]
+                other.commit()
+        return original_get(key)
+
+    store.get_bytes = get_bytes  # type: ignore[method-assign]
+    with airflow_harness.session_factory() as db:
+        mat = materialize_gold_marts(db, store, gold_dir=airflow_harness.gold_dir)
+
+    assert mat["silver_count"] == 2
+    assert mat["stage_ids_count"] == 2
+    validated = validate_gold_marts(gold_dir=airflow_harness.gold_dir, expected_stage_count=2)
+    assert validated["stage_count"] == 2
+    con = duckdb.connect(str(airflow_harness.gold_dir / "trip_analytics.duckdb"), read_only=True)
+    try:
+        rows = sorted(con.execute("SELECT trip_id, stage_id FROM mart_stage_summary").fetchall())
+    finally:
+        con.close()
+    assert rows == sorted(
+        [(str(proj_src.id), str(src_stage.id)), (str(proj_copy.id), str(copy_stage_id))]
+    )
+
+
 class _RetiringStore(FakeObjectStore):
     """Fake store that runs a hook the first time a given key is requested, then reports it gone."""
 
