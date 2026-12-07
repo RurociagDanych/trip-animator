@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import polars as pl
 from fastapi import APIRouter, Body, File, Form, HTTPException, Request, Response, UploadFile
 from sqlalchemy import func, select
+from sqlalchemy.orm import Session
 from trip_telemetry import (
     ActivityType,
     GpxParseError,
@@ -332,6 +333,22 @@ async def upload_track_stage(
     )
 
 
+def _lock_stage_row(db: Session, stage_id: uuid.UUID, project_id: uuid.UUID) -> Stage | None:
+    """Load the stage of a project and lock its row, reading the committed state.
+
+    Takes the same `FOR NO KEY UPDATE` lock as the Silver replay, so an edit and a replay of one
+    stage serialise, while foreign-key writes to the stage (photos, weather) still go through.
+    Callers that also lock the project must do so first: project before stage, as the delete
+    paths do.
+    """
+    return db.scalar(
+        select(Stage)
+        .where(Stage.id == stage_id, Stage.project_id == project_id)
+        .with_for_update(key_share=True)
+        .execution_options(populate_existing=True)
+    )
+
+
 @router.patch("/stages/{stage_id}", response_model=StageOut)
 def update_stage(
     project_id: uuid.UUID,
@@ -342,7 +359,7 @@ def update_stage(
     store: StoreDep,
 ) -> StageOut:
     project = get_owned_project(db, project_id, auth.user.id)
-    stage = db.scalar(select(Stage).where(Stage.id == stage_id, Stage.project_id == project.id))
+    stage = _lock_stage_row(db, stage_id, project.id)
     if stage is None:
         raise HTTPException(status_code=404, detail="Stage not found")
 
@@ -514,6 +531,7 @@ def split_stage(
             detail=f"Maximum of {settings.max_stages_per_project} stages per project reached",
         )
 
+    source_etl_version = stage.etl_version
     try:
         prepared = prepare_split_stage_artifacts(
             store=store,
@@ -538,11 +556,7 @@ def split_stage(
                 raise HTTPException(status_code=404, detail="Project not found")
             project = locked_project
 
-        stage = db.scalar(
-            select(Stage)
-            .where(Stage.id == stage_id, Stage.project_id == project.id)
-            .execution_options(populate_existing=True)
-        )
+        stage = _lock_stage_row(db, stage_id, project.id)
         if stage is None:
             raise HTTPException(status_code=404, detail="Stage not found")
 
@@ -558,6 +572,7 @@ def split_stage(
 
         if (
             stage.silver_object_key != prepared.source_silver_key
+            or stage.etl_version != source_etl_version
             or stage.trim_start_s != prepared.source_trim_start_s
             or stage.trim_end_s != prepared.source_trim_end_s
         ):

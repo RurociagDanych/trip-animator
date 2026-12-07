@@ -1754,3 +1754,91 @@ def test_postgres_silver_replay_write_lock_does_not_block_foreign_key_writes(
         assert not writer.is_alive()
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("edit", ["update", "split"])
+def test_postgres_stage_edit_waits_for_the_silver_replay_row_lock(
+    pg_app_factory: Any,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    edit: str,
+) -> None:
+    import trip_api.routers.stages as stages_router
+    from trip_api.ingest import replay_outdated_silver_stages
+
+    app, _settings, _engine, sf, store = pg_app_factory()
+    _create_pg_user(sf, "edit-vs-replay@example.com")
+    client, csrf = _login_pg_client(app, "edit-vs-replay@example.com")
+    headers = {"X-CSRF-Token": csrf}
+    project_id = client.post("/api/v1/projects", json={"title": "T"}, headers=headers).json()["id"]
+    stage_id = client.post(
+        f"/api/v1/projects/{project_id}/gpx",
+        files={"file": ("s.gpx", sample_gpx, "application/gpx+xml")},
+        data={"day_index": "1", "name": "S"},
+        headers=headers,
+    ).json()["id"]
+    with sf() as db:
+        row = db.get(Stage, uuid.UUID(stage_id))
+        assert row is not None
+        row.etl_version = 0
+        db.commit()
+
+    base = f"/api/v1/projects/{project_id}/stages/{stage_id}"
+    statuses: list[int] = []
+    etl_versions_seen_by_edit: list[int] = []
+
+    def committed_etl_version() -> int:
+        with sf() as other:
+            return int(other.scalar(select(Stage.etl_version).where(Stage.id == stage_id)) or 0)
+
+    real_materialize = stages_router.materialize_silver_parquet
+    real_prepare = stages_router.prepare_split_stage_artifacts
+
+    def materialize_and_record(*args: Any, **kwargs: Any) -> Any:
+        etl_versions_seen_by_edit.append(committed_etl_version())
+        return real_materialize(*args, **kwargs)
+
+    def prepare_and_record(*args: Any, **kwargs: Any) -> Any:
+        etl_versions_seen_by_edit.append(committed_etl_version())
+        return real_prepare(*args, **kwargs)
+
+    monkeypatch.setattr(stages_router, "materialize_silver_parquet", materialize_and_record)
+    monkeypatch.setattr(stages_router, "prepare_split_stage_artifacts", prepare_and_record)
+
+    def run_edit() -> None:
+        if edit == "update":
+            response = client.patch(base, json={"trim_start_s": 0.5}, headers=headers)
+        else:
+            response = client.post(
+                f"{base}/split", json={"split_distance_m": 300.0}, headers=headers
+            )
+        statuses.append(response.status_code)
+
+    editor = Thread(target=run_edit)
+    blocked_while_writing: list[bool] = []
+    real_put = store.put_bytes
+    started: list[bool] = []
+
+    def put_while_edit_waits(key: str, *args: object, **kwargs: object) -> None:
+        real_put(key, *args, **kwargs)  # type: ignore[arg-type]
+        if not started:
+            started.append(True)
+            editor.start()
+            editor.join(timeout=3.0)
+            blocked_while_writing.append(editor.is_alive())
+
+    monkeypatch.setattr(store, "put_bytes", put_while_edit_waits)
+    with sf() as db:
+        stats = replay_outdated_silver_stages(db, store, target_etl_version=50)
+    editor.join(timeout=30.0)
+
+    assert blocked_while_writing == [True]
+    assert stats["replayed_count"] == 1
+    assert not editor.is_alive()
+    if edit == "update":
+        # The edit must build its trim from the replayed Silver, not from the one being replaced.
+        assert etl_versions_seen_by_edit == [50]
+        assert statuses == [200]
+    else:
+        # A split prepared from the pre-replay Silver must not be applied over the replay.
+        assert statuses == [409]
