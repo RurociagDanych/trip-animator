@@ -1290,3 +1290,61 @@ def test_rewrite_silver_parquet_ids_rejects_empty_ids_and_duplicate_columns() ->
 
     with pytest.raises(ValueError, match="duplicate"):
         rewrite_silver_parquet_ids(dup_buf.getvalue(), trip_id="t3", stage_id="s3")
+
+
+@pytest.mark.parametrize("id_type", [pa.string_view(), pa.string()])
+def test_rewrite_silver_parquet_ids_handles_string_variants_and_multi_row_group(
+    id_type: pa.DataType,
+) -> None:
+    table = pa.table(
+        {
+            "trip_id": pa.array(["trip-src", "trip-src", "trip-src"], type=id_type),
+            "stage_id": pa.array(["stage-src", "stage-src", "stage-src"], type=id_type),
+            "seq": pa.array([0, 1, 2], type=pa.int64()),
+        }
+    )
+    buf = BytesIO()
+    pq.write_table(table, buf, compression="zstd", row_group_size=1)
+    raw_bytes = buf.getvalue()
+
+    assert pq.ParquetFile(BytesIO(raw_bytes)).num_row_groups == 3
+
+    fast_result = rewrite_silver_parquet_ids(
+        raw_bytes,
+        trip_id="trip-src",
+        stage_id="stage-src",
+    )
+    assert fast_result == raw_bytes
+
+    rewritten_bytes = rewrite_silver_parquet_ids(
+        raw_bytes,
+        trip_id="trip-dst",
+        stage_id="stage-dst",
+    )
+    out = pq.read_table(BytesIO(rewritten_bytes))
+    assert out.schema.field("trip_id").type == id_type
+    assert out.schema.field("stage_id").type == id_type
+    assert out.column("trip_id").to_pylist() == ["trip-dst", "trip-dst", "trip-dst"]
+    assert out.column("stage_id").to_pylist() == ["stage-dst", "stage-dst", "stage-dst"]
+    assert out.column("seq").to_pylist() == [0, 1, 2]
+
+
+def test_rewrite_silver_parquet_ids_rejects_whitespace_ids_and_corrupt_bytes() -> None:
+    valid_table = pa.table(
+        {
+            "trip_id": pa.array(["t1"], type=pa.large_string()),
+            "stage_id": pa.array(["s1"], type=pa.large_string()),
+        }
+    )
+    buf = BytesIO()
+    pq.write_table(valid_table, buf, compression="zstd")
+    valid_bytes = buf.getvalue()
+
+    with pytest.raises(ValueError, match="non-empty"):
+        rewrite_silver_parquet_ids(valid_bytes, trip_id="   ", stage_id="s1")
+    with pytest.raises(ValueError, match="non-empty"):
+        rewrite_silver_parquet_ids(valid_bytes, trip_id="t1", stage_id=" \t ")
+
+    for bad_bytes in (b"", b"not-a-parquet-file", valid_bytes[:16]):
+        with pytest.raises(pa.ArrowInvalid):
+            rewrite_silver_parquet_ids(bad_bytes, trip_id="t1", stage_id="s1")

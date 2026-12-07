@@ -953,13 +953,17 @@ def rewrite_silver_parquet_ids(
     stage_id: str,
 ) -> bytes:
     """Return Silver Parquet bytes with trip_id and stage_id normalized to the target IDs."""
-    if not trip_id or not stage_id:
+    if not trip_id.strip() or not stage_id.strip():
         raise ValueError("trip_id and stage_id must be non-empty strings")
 
     pf = pq.ParquetFile(BytesIO(parquet_bytes))
     schema = pf.schema_arrow
     trip_indices = schema.get_all_field_indices("trip_id")
     stage_indices = schema.get_all_field_indices("stage_id")
+    if len(trip_indices) > 1:
+        raise ValueError("Silver Parquet contains duplicate 'trip_id' columns")
+    if len(stage_indices) > 1:
+        raise ValueError("Silver Parquet contains duplicate 'stage_id' columns")
 
     if (
         len(trip_indices) == 1
@@ -976,8 +980,9 @@ def rewrite_silver_parquet_ids(
         if (
             trip_col.null_count == 0
             and stage_col.null_count == 0
-            and pc.all(pc.equal(trip_col, trip_id)).as_py() is True
-            and pc.all(pc.equal(stage_col, stage_id)).as_py() is True
+            and pc.all(pc.equal(trip_col, pa.scalar(trip_id, type=trip_col.type))).as_py() is True
+            and pc.all(pc.equal(stage_col, pa.scalar(stage_id, type=stage_col.type))).as_py()
+            is True
         ):
             return parquet_bytes
 
@@ -985,8 +990,6 @@ def rewrite_silver_parquet_ids(
     num_rows = table.num_rows
     for col_name, target_value in (("trip_id", trip_id), ("stage_id", stage_id)):
         indices = table.schema.get_all_field_indices(col_name)
-        if len(indices) > 1:
-            raise ValueError(f"Silver Parquet contains duplicate {col_name!r} columns")
         if not indices:
             field = pa.field(col_name, pa.large_string(), nullable=True)
             arr = pa.repeat(pa.scalar(target_value, type=pa.large_string()), num_rows)
