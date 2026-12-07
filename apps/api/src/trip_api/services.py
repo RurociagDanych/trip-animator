@@ -105,6 +105,26 @@ def current_etl_version() -> int:
     return int(CURRENT_ETL_VERSION)
 
 
+def new_stage_silver_key(
+    project_id: uuid.UUID,
+    stage_id: uuid.UUID,
+    *,
+    previous_key: str | None = None,
+) -> str:
+    """Return a rotated Silver parquet key `silver/{project_id}/{stage_id}_<hex8>.parquet`.
+
+    When `previous_key` is provided, retries suffix generation so the returned key never
+    collides with the stage's current Silver key.
+    """
+    for _ in range(16):
+        candidate = f"silver/{project_id}/{stage_id}_{uuid.uuid4().hex[:8]}.parquet"
+        if candidate != previous_key:
+            return candidate
+    raise RuntimeError(
+        f"Could not generate a distinct Silver key for stage {stage_id} after 16 attempts"
+    )
+
+
 def stage_lod_cache_key(project_id: uuid.UUID, stage_id: uuid.UUID) -> str:
     return f"silver/{project_id}/{stage_id}.lod.json.gz"
 
@@ -774,7 +794,7 @@ def prepare_split_stage_artifacts(
 
     # Compute keys and version before building caches so prebuilt payloads match DB rows.
     etl_version = current_etl_version()
-    part1_silver_key = f"silver/{project_id}/{part1_id}_{part2_id.hex[:8]}.parquet"
+    part1_silver_key = new_stage_silver_key(project_id, part1_id, previous_key=source_silver_key)
     part2_silver_key = f"silver/{project_id}/{part2_id}.parquet"
     part2_lod_key = stage_lod_cache_key(project_id, part2_id)
     part2_chart_key = stage_chart_cache_key(project_id, part2_id)

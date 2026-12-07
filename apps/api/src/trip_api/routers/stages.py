@@ -52,6 +52,7 @@ from trip_api.services import (
     get_project_stages,
     get_silver_total_elapsed_s,
     materialize_silver_parquet,
+    new_stage_silver_key,
     persist_or_delete_stage_chart_cache,
     persist_or_delete_stage_lod_cache,
     persist_prepared_stage,
@@ -384,7 +385,9 @@ def _build_trim_artifacts(
         trim_end_s=trim_end_s,
     )
     # Generate the new Silver key first so prebuilt caches stamp the exact committed key.
-    silver_key = f"silver/{stage.project_id}/{stage.id}_{uuid.uuid4().hex[:8]}.parquet"
+    silver_key = new_stage_silver_key(
+        stage.project_id, stage.id, previous_key=stage.silver_object_key
+    )
     events_bytes: bytes | None = None
     with tempfile.TemporaryDirectory(prefix="trip_trim_") as tmpdir:
         tmp_parquet = write_silver_parquet(trimmed_df, Path(tmpdir) / f"{stage.id}.parquet")
