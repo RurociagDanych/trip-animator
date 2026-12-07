@@ -1746,3 +1746,70 @@ def test_stage_trim_beyond_the_duration_with_a_moved_silver_key_conflicts(
     )
 
     assert response.status_code == 409
+
+
+def _put_orphan_silver(harness: AppHarness, project_id: str, stage_id: str) -> tuple[str, str]:
+    """Store a superseded-looking Silver file of the stage and one of an unrelated stage."""
+    orphan = f"silver/{project_id}/{stage_id}_deadbeef.parquet"
+    sibling = f"silver/{project_id}/{uuid.uuid4()}.parquet"
+    harness.store.put_bytes(orphan, b"orphan")
+    harness.store.put_bytes(sibling, b"sibling")
+    return orphan, sibling
+
+
+def test_stage_delete_sweeps_orphan_silver_files_of_that_stage_only(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "sweep-stage@example.com"
+    )
+    orphan, sibling = _put_orphan_silver(harness, project_id, stage_id)
+    live_key = _silver_key_of(harness, stage_id)
+
+    response = client.delete(f"/api/v1/projects/{project_id}/stages/{stage_id}", headers=headers)
+
+    assert response.status_code == 204
+    assert not harness.store.exists(live_key)
+    assert not harness.store.exists(orphan)
+    assert harness.store.exists(sibling)
+
+
+def test_project_delete_sweeps_every_silver_file_of_the_project(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "sweep-project@example.com"
+    )
+    orphan, sibling = _put_orphan_silver(harness, project_id, stage_id)
+    other_project = f"silver/{uuid.uuid4()}/{uuid.uuid4()}.parquet"
+    harness.store.put_bytes(other_project, b"other")
+
+    response = client.delete(f"/api/v1/projects/{project_id}", headers=headers)
+
+    assert response.status_code == 204
+    assert list(harness.store.iter_objects(f"silver/{project_id}/")) == []
+    assert not harness.store.exists(orphan) and not harness.store.exists(sibling)
+    assert harness.store.exists(other_project)
+
+
+def test_account_delete_sweeps_every_silver_file_of_the_users_projects(
+    harness: AppHarness, sample_gpx: bytes
+) -> None:
+    client, headers, project_id, stage_id = _upload_timed_stage(
+        harness, sample_gpx, "sweep-account@example.com"
+    )
+    orphan, sibling = _put_orphan_silver(harness, project_id, stage_id)
+    other_project = f"silver/{uuid.uuid4()}/{uuid.uuid4()}.parquet"
+    harness.store.put_bytes(other_project, b"other")
+
+    response = client.request(
+        "DELETE",
+        "/api/v1/auth/me",
+        json={"current_password": "correct-horse-battery-staple"},
+        headers=headers,
+    )
+
+    assert response.status_code == 204, response.text
+    assert list(harness.store.iter_objects(f"silver/{project_id}/")) == []
+    assert not harness.store.exists(orphan) and not harness.store.exists(sibling)
+    assert harness.store.exists(other_project)

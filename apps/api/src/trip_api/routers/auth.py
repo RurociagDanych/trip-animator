@@ -106,6 +106,7 @@ from trip_api.security import (
     verify_password,
 )
 from trip_api.services import (
+    delete_objects_by_prefix,
     stage_chart_cache_key,
     stage_events_cache_key,
     stage_lod_cache_key,
@@ -1254,6 +1255,7 @@ async def _deauthorize_strava_best_effort(
 class _AccountCleanupPlan:
     strava_access_token: str | None
     keys_to_delete: list[str]
+    silver_project_ids: list[uuid.UUID]
     job_cleanup: RenderJobCleanup
 
 
@@ -1391,6 +1393,7 @@ def _delete_account_records(
         return _AccountCleanupPlan(
             strava_access_token=strava_access_token,
             keys_to_delete=keys_to_delete,
+            silver_project_ids=project_ids,
             job_cleanup=job_cleanup,
         )
 
@@ -1449,6 +1452,8 @@ async def delete_account(
             await asyncio.to_thread(store.delete, obj_key)
         except Exception:
             logger.warning("Failed to delete object key %s during account cleanup", obj_key)
+    for project_id in cleanup.silver_project_ids:
+        await asyncio.to_thread(delete_objects_by_prefix, store, f"silver/{project_id}/")
 
     resp = Response(status_code=204)
     resp.delete_cookie(

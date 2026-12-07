@@ -48,6 +48,7 @@ from trip_api.services import (
     align_project_photos,
     build_stage_chart_cache_bytes,
     current_etl_version,
+    delete_objects_by_prefix,
     get_owned_project,
     get_project_stages,
     get_silver_total_elapsed_s,
@@ -909,6 +910,7 @@ def delete_stage(
             store.delete(key)
         except Exception:
             logger.warning("Failed to delete stage object key %s", key)
+    delete_objects_by_prefix(store, f"silver/{project_id}/{stage_id}")
 
     return Response(status_code=204)
 

@@ -110,6 +110,24 @@ def stage_chart_cache_key(project_id: uuid.UUID, stage_id: uuid.UUID) -> str:
     return f"silver/{project_id}/{stage_id}.chart.json.gz"
 
 
+def delete_objects_by_prefix(store: ObjectStore, prefix: str) -> None:
+    """Delete every object whose key starts with `prefix`, logging instead of raising.
+
+    Sweeps Silver files that a failed best-effort delete or a crash left behind, which the
+    database no longer references.
+    """
+    try:
+        keys = [info.key for info in store.iter_objects(prefix)]
+    except Exception:
+        logger.warning("Failed to list objects under %s", prefix)
+        return
+    for key in keys:
+        try:
+            store.delete(key)
+        except Exception:
+            logger.warning("Failed to delete object key %s under %s", key, prefix)
+
+
 def stage_events_cache_key(project_id: uuid.UUID, stage_id: uuid.UUID) -> str:
     return f"silver/{project_id}/{stage_id}_events.parquet"
 
