@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
 from sqlalchemy import select
 from trip_airflow.maintenance_audit import (
+    ORPHAN_SILVER_MIN_AGE_HOURS,
     ReconciliationError,
     SilverAuditError,
     reconcile_postgres_and_object_store,
@@ -29,7 +31,13 @@ from trip_api.db import (
     Stage,
     VaultActivity,
 )
-from trip_api.services import stage_lod_cache_key
+from trip_api.services import (
+    stage_chart_cache_key,
+    stage_events_cache_key,
+    stage_lod_cache_key,
+    stage_timeline_cache_key,
+)
+from trip_object_store import ObjectInfo
 
 if TYPE_CHECKING:
     from conftest import AirflowTaskHarness
@@ -532,3 +540,156 @@ def test_silver_parquet_metadata_audit_comprehensive(
 
         with pytest.raises(SilverAuditError, match="validation failed for 1 stage"):
             validate_silver_parquet_metadata(db, airflow_harness.store, fail_on_corrupt=True)
+
+
+def test_reconciliation_delete_silver_orphans_enforces_age_and_reference_safety(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("silver-orphan-cleanup@example.com")
+    proj = airflow_harness.create_project(user.id, "Silver Cleanup Tour")
+    stage = airflow_harness.ingest_sample_stage(proj, name="Active Trimmed Stage")
+    now = datetime.now(UTC)
+
+    # Rotate the active stage to a trimmed _hex8 key and leave the superseded file behind.
+    superseded_silver = stage.silver_object_key
+    active_trimmed_silver = f"silver/{proj.id}/{stage.id}_deadbeef.parquet"
+    airflow_harness.store.put_bytes(
+        active_trimmed_silver, airflow_harness.store.get_bytes(superseded_silver)
+    )
+
+    vault_id = uuid.uuid4()
+    vault_silver = f"silver/{vault_id}/{uuid.uuid4()}.parquet"
+    airflow_harness.store.put_bytes(vault_silver, b"vault-silver-bytes")
+
+    with airflow_harness.session_factory() as db:
+        stage_row = db.get(Stage, stage.id)
+        assert stage_row is not None
+        stage_row.silver_object_key = active_trimmed_silver
+        db.add(
+            VaultActivity(
+                id=vault_id,
+                user_id=user.id,
+                source_provider="strava",
+                external_activity_id="cleanup-vault-1",
+                name="Protected Library Activity",
+                started_at=now,
+                local_date=now.date(),
+                silver_object_key=vault_silver,
+            )
+        )
+        db.commit()
+
+    live_lod = stage_lod_cache_key(proj.id, stage.id)
+    live_chart = stage_chart_cache_key(proj.id, stage.id)
+    live_events = stage_events_cache_key(proj.id, stage.id)
+    live_timeline = stage_timeline_cache_key(proj.id, stage.id)
+    for key in (live_lod, live_chart, live_events, live_timeline):
+        airflow_harness.store.put_bytes(key, b"live-sidecar")
+
+    boundary_orphan_silver = f"silver/{proj.id}/{stage.id}_boundary.parquet"
+    young_orphan_silver = f"silver/{proj.id}/{stage.id}_young123.parquet"
+    null_mtime_orphan_silver = f"silver/{proj.id}/{stage.id}_nomtime1.parquet"
+    old_orphan_bronze = f"bronze/{proj.id}/old-orphan.gpx"
+    old_orphan_output = f"outputs/{proj.id}/old-orphan.mp4"
+    old_orphan_timeline = f"silver/{proj.id}/{uuid.uuid4()}.timeline.v1.json.gz"
+
+    for key in (
+        boundary_orphan_silver,
+        young_orphan_silver,
+        null_mtime_orphan_silver,
+        old_orphan_bronze,
+        old_orphan_output,
+        old_orphan_timeline,
+    ):
+        airflow_harness.store.put_bytes(key, b"orphan-bytes")
+
+    old_ts = (now - timedelta(hours=ORPHAN_SILVER_MIN_AGE_HOURS + 24)).timestamp()
+    boundary_ts = (now - timedelta(hours=ORPHAN_SILVER_MIN_AGE_HOURS)).timestamp()
+    young_ts = (now - timedelta(hours=ORPHAN_SILVER_MIN_AGE_HOURS - 1)).timestamp()
+
+    for key in (
+        active_trimmed_silver,
+        superseded_silver,
+        vault_silver,
+        live_lod,
+        live_chart,
+        live_events,
+        live_timeline,
+        old_orphan_bronze,
+        old_orphan_output,
+        old_orphan_timeline,
+    ):
+        os.utime(airflow_harness.store.resolve_existing_path(key), (old_ts, old_ts))
+    os.utime(
+        airflow_harness.store.resolve_existing_path(boundary_orphan_silver),
+        (boundary_ts, boundary_ts),
+    )
+    os.utime(
+        airflow_harness.store.resolve_existing_path(young_orphan_silver),
+        (young_ts, young_ts),
+    )
+
+    class _NullMtimeWrapper:
+        def __init__(self, inner: Any, null_key: str) -> None:
+            self._inner = inner
+            self._null_key = null_key
+
+        def iter_objects(self, prefix: str = "") -> Iterator[ObjectInfo]:
+            for info in self._inner.iter_objects(prefix):
+                if info.key == self._null_key:
+                    yield ObjectInfo(
+                        key=info.key,
+                        size=info.size,
+                        last_modified=None,
+                        etag=info.etag,
+                    )
+                else:
+                    yield info
+
+        def delete(self, key: str) -> None:
+            self._inner.delete(key)
+
+    wrapped_store = _NullMtimeWrapper(airflow_harness.store, null_mtime_orphan_silver)
+
+    with airflow_harness.session_factory() as db:
+        dry_summary = reconcile_postgres_and_object_store(
+            db,
+            wrapped_store,  # type: ignore[arg-type]
+            dry_run=True,
+            delete_orphans=False,
+            delete_silver_orphans=True,
+            orphan_min_age_hours=ORPHAN_SILVER_MIN_AGE_HOURS,
+            now=now,
+        )
+    assert dry_summary["deleted_orphans_count"] == 0
+    assert live_timeline not in dry_summary["orphaned_silver"]
+    assert old_orphan_timeline in dry_summary["orphaned_lod"]
+    assert object_exists(airflow_harness.store, superseded_silver)
+    assert object_exists(airflow_harness.store, boundary_orphan_silver)
+
+    with airflow_harness.session_factory() as db:
+        summary = reconcile_postgres_and_object_store(
+            db,
+            wrapped_store,  # type: ignore[arg-type]
+            dry_run=False,
+            delete_orphans=False,
+            delete_silver_orphans=True,
+            orphan_min_age_hours=ORPHAN_SILVER_MIN_AGE_HOURS,
+            now=now,
+        )
+
+    assert summary["deleted_orphans_count"] == 2
+    assert summary["skipped_recent_orphans_count"] == 2
+    assert not object_exists(airflow_harness.store, superseded_silver)
+    assert not object_exists(airflow_harness.store, boundary_orphan_silver)
+    assert object_exists(airflow_harness.store, active_trimmed_silver)
+    assert object_exists(airflow_harness.store, vault_silver)
+    assert object_exists(airflow_harness.store, live_lod)
+    assert object_exists(airflow_harness.store, live_chart)
+    assert object_exists(airflow_harness.store, live_events)
+    assert object_exists(airflow_harness.store, live_timeline)
+    assert object_exists(airflow_harness.store, young_orphan_silver)
+    assert object_exists(airflow_harness.store, null_mtime_orphan_silver)
+    assert object_exists(airflow_harness.store, old_orphan_bronze)
+    assert object_exists(airflow_harness.store, old_orphan_output)
+    assert object_exists(airflow_harness.store, old_orphan_timeline)
