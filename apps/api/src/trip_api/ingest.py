@@ -1054,6 +1054,19 @@ def is_infrastructure_error(exc: BaseException) -> bool:
     )
 
 
+def _is_replay_outage(exc: BaseException, *, phase: str) -> bool:
+    """Return whether a replay failure is a fault of the environment, not of the stage's data.
+
+    While building, the code only parses and transforms bytes already in memory, so the data
+    can fail with `TrackParseError`, `ValueError` or decode errors, all deterministic. An
+    `OSError` there (disk full while writing the temp files, no descriptors or memory to start
+    the parser) or a `MemoryError` is a limit of this worker and would hit healthy stages too.
+    """
+    if phase == "build":
+        return isinstance(exc, (OSError, MemoryError))
+    return is_infrastructure_error(exc)
+
+
 def silver_replay_candidate_clause(target_etl_version: int, now: datetime) -> ColumnElement[bool]:
     """Return the filter for stages that still need a replay at `target_etl_version`.
 
@@ -1383,9 +1396,10 @@ def replay_one_stage(
     (keys are fixed per stage and overwritten in place); that window is the residual risk.
 
     Deterministic failures (parse, build, missing Bronze) keep the counted attempt and, at the
-    limit, dead-letter the stage. Infrastructure failures (`is_infrastructure_error` while
-    reading or writing) refund it and schedule a retry with backoff instead. Commits or
-    rolls back the caller's session.
+    limit, dead-letter the stage. Infrastructure failures refund it and schedule a retry with
+    backoff instead: `is_infrastructure_error` while reading or writing, and an `OSError` or
+    `MemoryError` while building (`_is_replay_outage`), because those are limits of this
+    worker, not of the stage. Commits or rolls back the caller's session.
 
     Leases and row locks only coordinate replay runners with each other. Row locks do not exist
     on SQLite, and the stage update and split endpoints do not take the row lock, so an edit
@@ -1435,7 +1449,7 @@ def replay_one_stage(
         if phase == "write" and not _stage_exists(db, stage_id):
             _discard_replay_objects(store, object_keys)
             return StageReplayResult("skipped")
-        if phase != "build" and is_infrastructure_error(exc):
+        if _is_replay_outage(exc, phase=phase):
             _defer_stage(db, stage_id, exc, target_etl_version=target_etl_version)
             return StageReplayResult("deferred", project_id)
         locked = _lock_stage(db, stage_id)

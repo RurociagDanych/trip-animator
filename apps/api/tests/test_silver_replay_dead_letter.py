@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import gzip
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -681,6 +682,15 @@ def test_cli_stage_id_reports_a_dead_lettered_stage_instead_of_skipping_silently
     assert "dead-lettered" in capsys.readouterr().err
 
 
+def _clear_backoff(h: AppHarness, stage_ids: list[uuid.UUID]) -> None:
+    with h.session_factory() as db:
+        for sid in stage_ids:
+            row = db.get(Stage, sid)
+            assert row is not None
+            row.silver_replay_next_attempt_at = None
+        db.commit()
+
+
 def _expire_lease(h: AppHarness, stage_id: uuid.UUID) -> None:
     with h.session_factory() as db:
         row = db.get(Stage, stage_id)
@@ -832,7 +842,67 @@ def test_stage_deleted_while_writing_has_its_objects_removed(
     assert [k for k in _replay_object_keys(stage) if harness.store.exists(k)] == []
 
 
-def test_replay_bronze_in_the_isolated_timeout_parser(
+@pytest.mark.parametrize(
+    "failure",
+    [OSError(errno.ENOSPC, "No space left on device"), MemoryError()],
+    ids=["disk-full", "out-of-memory"],
+)
+def test_worker_local_failure_while_building_is_deferred_not_counted(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
+) -> None:
+    _, good_ids = _seed(harness, poisoned=0, valid=4, gpx=sample_gpx)
+    calls: list[str] = []
+
+    def fail_to_parse(raw: bytes, **kwargs: object) -> object:
+        calls.append("parse")
+        raise failure
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", fail_to_parse)
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            stats = replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+        assert stats["deferred_count"] == 1
+        assert stats["failed_count"] == 0
+        _clear_backoff(harness, good_ids)
+
+    assert len(calls) == SILVER_REPLAY_MAX_ATTEMPTS
+    stages = [_stage(harness, sid) for sid in good_ids]
+    assert all(s.silver_replay_dead_lettered_at is None for s in stages)
+    assert all(s.silver_replay_attempts == 0 for s in stages)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        TrackParseError("not a track"),
+        ValueError("bad payload"),
+        UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"),
+    ],
+    ids=["parse-error", "value-error", "unicode-error"],
+)
+def test_data_failure_while_building_still_counts_toward_the_dead_letter(
+    harness: AppHarness,
+    sample_gpx: bytes,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: BaseException,
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+
+    def fail_to_parse(raw: bytes, **kwargs: object) -> object:
+        raise failure
+
+    monkeypatch.setattr(ingest, "parse_track_with_timeout", fail_to_parse)
+    for _ in range(SILVER_REPLAY_MAX_ATTEMPTS):
+        with harness.session_factory() as db:
+            replay_outdated_silver_stages(db, harness.store, target_etl_version=TARGET)
+
+    assert _stage(harness, sid).silver_replay_dead_lettered_at is not None
+
+
+def test_replay_parses_bronze_in_the_isolated_timeout_parser(
     harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
