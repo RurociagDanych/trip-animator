@@ -933,8 +933,8 @@ class MetricSplit(BaseModel):
     end_dist_m: float
     distance_m: float
     duration_s: float
-    elev_gain_m: float
-    elev_loss_m: float
+    elev_gain_m: float | None = None
+    elev_loss_m: float | None = None
     avg_speed_mps: float
     avg_grade_pct: float | None = None
     avg_hr_bpm: float | None = None

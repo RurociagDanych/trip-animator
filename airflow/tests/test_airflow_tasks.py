@@ -15,6 +15,7 @@ import httpx
 import pyarrow as pa  # type: ignore[import-untyped]
 import pyarrow.parquet as pq  # type: ignore[import-untyped]
 import pytest
+from airflow.exceptions import AirflowTaskTerminated, AirflowTaskTimeout
 from sqlalchemy import select
 from trip_airflow.dbt_gold import (
     discover_silver_parquets,
@@ -660,6 +661,34 @@ def test_dbt_gold_task_replaces_the_stored_names_when_a_build_is_loaded(
     assert captured["summit_names_keep_stored"] is False
 
 
+def _write_minimal_marts(db_path: Path) -> None:
+    """Create the smallest mart set that passes `validate_gold_marts` for one stage."""
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE OR REPLACE TABLE mart_stage_summary AS SELECT 1::BIGINT AS point_count, "
+            "1.0 AS total_distance_m, 0.0 AS elevation_gain_m, 0.0 AS elevation_loss_m, "
+            "0.0 AS moving_seconds, 0.0 AS elapsed_seconds"
+        )
+        con.execute(
+            "CREATE OR REPLACE TABLE mart_trip_daily_summary AS SELECT 1::BIGINT AS stage_count, "
+            "1::BIGINT AS total_points, 1.0 AS total_distance_m, 0.0 AS total_elevation_gain_m, "
+            "0.0 AS total_elevation_loss_m, 0.0 AS total_moving_seconds, "
+            "0.0 AS total_elapsed_seconds"
+        )
+        for table in (
+            "fct_climbs",
+            "fct_splits",
+            "fct_dwell_stops",
+            "mart_stage_geo_context",
+            "mart_user_career_summary",
+            "mart_spatial_coverage_h3",
+        ):
+            con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT 1 AS x")
+    finally:
+        con.close()
+
+
 def _materialize_with_failing_incremental(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -683,7 +712,7 @@ def _materialize_with_failing_incremental(
         calls.append(kwargs)
         if not kwargs.get("full_refresh"):
             raise DbtBuildError("incremental failed", returncode=1, failures=failures)
-        duckdb.connect(str(Path(args[1]) / "trip_analytics.duckdb")).close()
+        _write_minimal_marts(Path(args[1]) / "trip_analytics.duckdb")
         return {}
 
     monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
@@ -816,3 +845,88 @@ def test_dbt_gold_task_propagates_data_test_and_model_failures_without_a_full_re
     assert len(calls) == 1
     assert not calls[0].get("full_refresh")
     assert (gold_dir / "trip_analytics.duckdb").is_file()
+
+
+@pytest.mark.parametrize("break_with", ["missing_tables", "negative_distance"])
+def test_dbt_gold_task_keeps_the_previous_db_when_the_built_db_fails_validation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, break_with: str
+) -> None:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+    target = gold_dir / "trip_analytics.duckdb"
+    previous = duckdb.connect(str(target))
+    previous.execute("CREATE TABLE previous_marker AS SELECT 1 AS id")
+    previous.close()
+    before = target.read_bytes()
+
+    def _fake_run(silver_glob: str, gold_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        con = duckdb.connect(str(gold_dir / "trip_analytics.duckdb"))
+        try:
+            if break_with == "missing_tables":
+                con.execute("CREATE TABLE mart_stage_summary AS SELECT 1 AS point_count")
+            else:
+                con.execute(
+                    "CREATE OR REPLACE TABLE mart_trip_daily_summary AS SELECT 1::BIGINT AS "
+                    "stage_count, 1::BIGINT AS total_points, -1.0 AS total_distance_m, "
+                    "0.0 AS total_elevation_gain_m, 0.0 AS total_elevation_loss_m, "
+                    "0.0 AS total_moving_seconds, 0.0 AS total_elapsed_seconds"
+                )
+                for table in (
+                    "fct_climbs",
+                    "fct_splits",
+                    "fct_dwell_stops",
+                    "mart_stage_geo_context",
+                    "mart_user_career_summary",
+                    "mart_spatial_coverage_h3",
+                ):
+                    con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT 1 AS x")
+                con.execute(
+                    "CREATE OR REPLACE TABLE mart_stage_summary AS SELECT 1::BIGINT AS "
+                    "point_count, -1.0 AS total_distance_m, 0.0 AS elevation_gain_m, "
+                    "0.0 AS elevation_loss_m, 0.0 AS moving_seconds, 0.0 AS elapsed_seconds"
+                )
+        finally:
+            con.close()
+        return {}
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    with pytest.raises(ValueError, match="missing required mart tables|invalid/negative"):
+        materialize_gold_marts(
+            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+        )
+
+    assert target.read_bytes() == before
+    assert sorted(p.name for p in gold_dir.iterdir() if p.name.startswith(".trip_analytics")) == []
+    assert not any(key.startswith("gold/") for key in fake_store.blobs)
+
+
+@pytest.mark.parametrize("exc_type", [AirflowTaskTimeout, AirflowTaskTerminated, KeyboardInterrupt])
+def test_dbt_gold_task_removes_the_staged_candidate_when_validation_is_interrupted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, exc_type: type[BaseException]
+) -> None:
+    fake_store = FakeObjectStore()
+    df, _ = build_silver_dataframe(parse_gpx_bytes(SAMPLE_GPX), trip_id="proj", stage_id="stage")
+    pq_path = write_silver_parquet(df, tmp_path / "stage.parquet")
+    fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
+    gold_dir = tmp_path / "gold"
+    gold_dir.mkdir()
+
+    def _fake_run(silver_glob: str, out_dir: Path, **kwargs: Any) -> dict[str, Any]:
+        _write_minimal_marts(out_dir / "trip_analytics.duckdb")
+        return {}
+
+    def _interrupted(*args: Any, **kwargs: Any) -> None:
+        raise exc_type("simulated")
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake_run)
+    monkeypatch.setattr("trip_airflow.dbt_gold._validate_gold_db", _interrupted)
+    with pytest.raises(exc_type):
+        materialize_gold_marts(
+            fake_store, gold_dir=gold_dir, summit_names=_summit_names_loader(tmp_path)
+        )
+
+    assert sorted(p.name for p in gold_dir.iterdir() if p.name.startswith(".trip_analytics")) == []

@@ -39,7 +39,8 @@ from trip_telemetry.summit_names import (
     match_summit_name,
 )
 
-EVENTS_SIDECAR_VERSION = 1
+# Bump when serialized event payloads change meaning so stale sidecars are recomputed.
+EVENTS_SIDECAR_VERSION = 2
 
 
 def _connect_duckdb_with_spatial() -> duckdb.DuckDBPyConnection:
@@ -316,6 +317,7 @@ def _detect_splits(
             SELECT
                 FLOOR(GREATEST(rel_dist_m, 0.0) / ?)::INTEGER + 1 AS split_index,
                 rel_dist_m,
+                elev_m,
                 speed_mps,
                 grade_pct,
                 hr_bpm,
@@ -337,8 +339,12 @@ def _detect_splits(
             MIN(rel_dist_m)::DOUBLE AS start_dist_m,
             MAX(rel_dist_m)::DOUBLE AS end_dist_m,
             SUM(d_sec)::DOUBLE AS duration_s,
-            SUM(CASE WHEN d_elev > 0 THEN d_elev ELSE 0.0 END)::DOUBLE AS elev_gain_m,
-            SUM(CASE WHEN d_elev < 0 THEN ABS(d_elev) ELSE 0.0 END)::DOUBLE AS elev_loss_m,
+            CASE WHEN COUNT(elev_m) = 0 THEN NULL
+                ELSE SUM(CASE WHEN d_elev > 0 THEN d_elev ELSE 0.0 END)::DOUBLE
+            END AS elev_gain_m,
+            CASE WHEN COUNT(elev_m) = 0 THEN NULL
+                ELSE SUM(CASE WHEN d_elev < 0 THEN ABS(d_elev) ELSE 0.0 END)::DOUBLE
+            END AS elev_loss_m,
             AVG(speed_mps)::DOUBLE AS avg_speed_mps,
             AVG(grade_pct)::DOUBLE AS avg_grade_pct,
             AVG(hr_bpm)::DOUBLE AS avg_hr_bpm,
@@ -365,8 +371,8 @@ def _detect_splits(
                 end_dist_m=round(end_d, 1),
                 distance_m=round(dist_m, 1),
                 duration_s=round(dur_s, 1),
-                elev_gain_m=round(float(row[4] or 0.0), 1),
-                elev_loss_m=round(float(row[5] or 0.0), 1),
+                elev_gain_m=round(float(row[4]), 1) if row[4] is not None else None,
+                elev_loss_m=round(float(row[5]), 1) if row[5] is not None else None,
                 avg_speed_mps=round(avg_spd, 3),
                 avg_grade_pct=round(float(row[7]), 2) if row[7] is not None else None,
                 avg_hr_bpm=round(float(row[8]), 1) if row[8] is not None else None,
