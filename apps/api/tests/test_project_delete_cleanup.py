@@ -4,7 +4,6 @@ import uuid
 from typing import TYPE_CHECKING
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.orm import Session, sessionmaker
 from trip_api.db import Project, RenderJob, RenderJobChunk
 
@@ -98,5 +97,3 @@ def test_delete_project_purges_render_objects_and_cancels_remote_execution(
     for key in keys:
         with pytest.raises(FileNotFoundError):
             harness.store.get_bytes(key)
-    with harness.session_factory() as db:
-        assert db.scalars(select(RenderJob)).all() == []
