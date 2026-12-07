@@ -1173,13 +1173,16 @@ def _materialize_with_two_stages(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     retire: Any,
+    stage_count: int = 2,
 ) -> tuple[dict[str, Any], list[str], _RetiringStore]:
-    """Stage two stages, let `retire(db, store, keys)` race the first download, run the build."""
+    """Stage `stage_count` stages, let `retire(engine, store, keys, stage)` race the first download."""
     store = _RetiringStore()
     proj = uuid.uuid4()
-    stage_a, stage_b = uuid.uuid4(), uuid.uuid4()
-    keys = {"a": f"silver/{proj}/a.parquet", "b": f"silver/{proj}/b.parquet"}
-    for label, stage in (("a", stage_a), ("b", stage_b)):
+    labels = [chr(ord("a") + i) for i in range(stage_count)]
+    stage_ids = {label: uuid.uuid4() for label in labels}
+    stage_a = stage_ids["a"]
+    keys = {label: f"silver/{proj}/{label}.parquet" for label in labels}
+    for label, stage in stage_ids.items():
         df, _ = build_silver_dataframe(
             parse_gpx_bytes(SAMPLE_GPX), trip_id=str(proj), stage_id=str(stage)
         )
@@ -1198,7 +1201,7 @@ def _materialize_with_two_stages(
     Stage.__table__.create(engine)
     try:
         with Session(engine) as db:
-            for order, (label, stage) in enumerate((("a", stage_a), ("b", stage_b)), start=1):
+            for order, (label, stage) in enumerate(stage_ids.items(), start=1):
                 db.add(
                     Stage(
                         id=stage,
@@ -1214,7 +1217,17 @@ def _materialize_with_two_stages(
                     )
                 )
             db.commit()
-            store.on_get[keys["a"]] = lambda: retire(engine, store, keys, stage_a)
+            # Stages download in id order, so any key can be the first one fetched.
+            raced = False
+
+            def race() -> None:
+                nonlocal raced
+                if not raced:
+                    raced = True
+                    retire(engine, store, keys, stage_a)
+
+            for key in keys.values():
+                store.on_get[key] = race
             result = materialize_gold_marts(
                 db, store, gold_dir=tmp_path / "gold", summit_names=_summit_names_loader(tmp_path)
             )
@@ -1282,3 +1295,53 @@ def test_gold_build_still_fails_on_a_download_error_other_than_not_found(
 
     with pytest.raises(PermissionError):
         _materialize_with_two_stages(monkeypatch, tmp_path, retire)
+
+
+def _stage_id_for_key(engine: Any, silver_key: str) -> uuid.UUID:
+    """Look up the id of the stage that references `silver_key`."""
+    with Session(engine) as other:
+        return other.execute(
+            select(Stage.id).where(Stage.silver_object_key == silver_key)
+        ).scalar_one()
+
+
+def test_gold_build_reports_the_skipped_stages(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        store.delete(keys["a"])
+
+    result, _, _ = _materialize_with_two_stages(monkeypatch, tmp_path, retire)
+    assert result["skipped_count"] == 1
+    assert len(result["skipped_stage_ids"]) == 1
+
+
+def test_gold_build_fails_and_keeps_the_previous_db_when_too_many_objects_are_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    previous = tmp_path / "gold" / "trip_analytics.duckdb"
+    previous.parent.mkdir(parents=True)
+    _write_minimal_marts(previous, stages=1)
+    before = previous.read_bytes()
+
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        for label in "abcdef":
+            store.delete(keys[label])
+
+    with pytest.raises(ValueError, match="6 of 7"):
+        _materialize_with_two_stages(monkeypatch, tmp_path, retire, stage_count=7)
+    assert previous.read_bytes() == before
+
+
+def test_gold_build_ignores_deleted_stages_when_counting_missing_objects(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def retire(engine: Any, store: _RetiringStore, keys: dict[str, str], stage: uuid.UUID) -> None:
+        for label in "abcdefg":
+            row_id = _stage_id_for_key(engine, keys[label])
+            store.delete(keys[label])
+            _set_key(engine, row_id, None)
+
+    result, _, _ = _materialize_with_two_stages(monkeypatch, tmp_path, retire, stage_count=8)
+    assert result["silver_count"] == 1
+    assert result["skipped_count"] == 7
