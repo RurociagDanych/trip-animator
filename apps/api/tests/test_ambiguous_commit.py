@@ -185,3 +185,31 @@ def test_split_with_lost_commit_ack_keeps_the_committed_silver(
     assert harness.store.exists(part1.silver_object_key)
     assert harness.store.exists(part2.silver_object_key)
     assert not harness.store.exists(old_key)
+
+
+def test_stage_delete_sweeps_the_silver_prefix_only_after_commit(
+    harness: AppHarness, sample_gpx: bytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, (sid,) = _seed(harness, poisoned=0, valid=1, gpx=sample_gpx)
+    events: list[str] = []
+    real_iter = harness.store.iter_objects
+
+    def iter_objects(prefix: str) -> Any:
+        events.append("sweep")
+        return real_iter(prefix)
+
+    monkeypatch.setattr(harness.store, "iter_objects", iter_objects)
+    with harness.session_factory() as db:
+        row = db.get(Stage, sid)
+        assert row is not None
+        real_commit = db.commit
+
+        def commit() -> None:
+            events.append("commit")
+            real_commit()
+
+        monkeypatch.setattr(db, "commit", commit)
+        ingest._delete_stage_and_artifacts(db, harness.store, row)
+        db.commit()
+
+    assert events.index("commit") < events.index("sweep")

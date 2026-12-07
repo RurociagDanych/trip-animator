@@ -369,13 +369,16 @@ def _claim_ingest_jobs(
 
 
 def _delete_stage_and_artifacts(db: Session, store: ObjectStore, stage: Stage) -> None:
+    """Delete a stage row and commit, then remove its objects outside the row lock."""
+    project_id = stage.project_id
+    stage_id = stage.id
     bronze_key = stage.bronze_object_key
     keys = [
         stage.silver_object_key,
-        stage_lod_cache_key(stage.project_id, stage.id),
-        stage_chart_cache_key(stage.project_id, stage.id),
-        stage_timeline_cache_key(stage.project_id, stage.id),
-        stage_events_cache_key(stage.project_id, stage.id),
+        stage_lod_cache_key(project_id, stage_id),
+        stage_chart_cache_key(project_id, stage_id),
+        stage_timeline_cache_key(project_id, stage_id),
+        stage_events_cache_key(project_id, stage_id),
     ]
     db.delete(stage)
     db.flush()
@@ -384,12 +387,13 @@ def _delete_stage_and_artifacts(db: Session, store: ObjectStore, stage: Stage) -
     )
     if shared_bronze is None:
         keys.insert(0, bronze_key)
+    db.commit()
     for key in keys:
         try:
             store.delete(key)
         except Exception:
             logger.warning("Failed deleting stage artifact %s", key)
-    delete_objects_by_prefix(store, f"silver/{stage.project_id}/{stage.id}")
+    delete_objects_by_prefix(store, f"silver/{project_id}/{stage_id}")
 
 
 def _catalog_target_is_current(
