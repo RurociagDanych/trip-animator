@@ -90,6 +90,7 @@ def trip_platform_maintenance_and_audit() -> None:
             "orphaned_outputs_count": full["orphaned_outputs_count"],
             "deleted_orphans_count": full["deleted_orphans_count"],
             "skipped_recent_orphans_count": full["skipped_recent_orphans_count"],
+            "deletion_skipped_reason": full["deletion_skipped_reason"],
             "dry_run": full["dry_run"],
         }
 
