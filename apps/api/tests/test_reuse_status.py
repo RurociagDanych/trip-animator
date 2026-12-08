@@ -131,27 +131,23 @@ def test_identity_change_invalidates_the_stored_verification(
     assert _list_eligibility(client, activity_id) == "waiting"
 
 
-def test_stored_verification_expires_after_the_ttl(harness: AppHarness) -> None:
-    user = harness.create_user("ttl@example.test")
+def test_stored_verification_never_expires(harness: AppHarness) -> None:
+    user = harness.create_user("no-expiry@example.test")
     activity_id, _, _ = _seed_standalone_original(harness, user.id)
     _verify(harness, user.email, [activity_id])
-    client, _ = harness.login_client(user.email)
-    assert _list_eligibility(client, activity_id) == "ready"
     with harness.session_factory() as db:
         activity = db.get(VaultActivity, activity_id)
         assert activity is not None
-        activity.reuse_verified_at = datetime.now(UTC) - timedelta(days=7, minutes=1)
+        activity.reuse_verified_at = datetime.now(UTC) - timedelta(days=3650)
         db.commit()
-    assert _list_eligibility(client, activity_id) == "waiting"
-    assert _verify(harness, user.email, [activity_id]) == {str(activity_id): "ready"}
+    client, _ = harness.login_client(user.email)
     assert _list_eligibility(client, activity_id) == "ready"
 
 
 def test_reuse_settings_have_documented_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("REUSE_PREVIEW_TTL_S", raising=False)
     monkeypatch.delenv("REUSE_STATUS_BUDGET_S", raising=False)
     settings = Settings(_env_file=None)  # type: ignore[call-arg]
-    assert settings.reuse_preview_ttl_s == 604_800
+    assert not hasattr(settings, "reuse_preview_ttl_s")
     assert settings.reuse_status_budget_s == 5.0
 
 

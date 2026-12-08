@@ -8,7 +8,6 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
 from time import monotonic
 
 from sqlalchemy import text
@@ -36,21 +35,14 @@ def reuse_fingerprint(activity: VaultActivity) -> str:
     return hashlib.sha256(repr(identity).encode()).hexdigest()
 
 
-def has_valid_verification(
-    activity: VaultActivity, ttl_s: int, now: datetime | None = None
-) -> bool:
-    """Return True when a recent stored verification matches the connected source."""
-    verified_at = activity.reuse_verified_at
-    if (
-        not activity.has_gps
-        or activity.disconnected_at is not None
-        or verified_at is None
-        or activity.reuse_verified_fingerprint != reuse_fingerprint(activity)
-    ):
-        return False
-    if verified_at.tzinfo is None:
-        verified_at = verified_at.replace(tzinfo=UTC)
-    return (now or datetime.now(UTC)) - verified_at < timedelta(seconds=ttl_s)
+def has_valid_verification(activity: VaultActivity) -> bool:
+    """Return True when the stored verification matches the connected source."""
+    return (
+        activity.has_gps
+        and activity.disconnected_at is None
+        and activity.reuse_verified_fingerprint is not None
+        and activity.reuse_verified_fingerprint == reuse_fingerprint(activity)
+    )
 
 
 _FAILURE_TTL_S = 600.0

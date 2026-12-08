@@ -109,11 +109,11 @@ def _owned_activities(
 
 
 def project_reuse_eligibility(
-    db: Session, store: StoreDep, activity: VaultActivity, ttl_s: int
+    db: Session, store: StoreDep, activity: VaultActivity
 ) -> Literal["ready", "waiting", "no_gps", "unavailable"]:
     if not activity.has_gps:
         return "no_gps"
-    if has_valid_verification(activity, ttl_s):
+    if has_valid_verification(activity):
         return "ready"
     try:
         sources = _owned_activities(db, store, activity.user_id, [activity.id])
@@ -150,7 +150,6 @@ def batch_reuse_preview(
     user_id: uuid.UUID,
     activities: list[VaultActivity],
     *,
-    ttl_s: int,
     budget_s: float,
 ) -> dict[uuid.UUID, ProjectReuseEligibility]:
     """Report reuse readiness, verifying serially within budget_s and persisting successes."""
@@ -159,7 +158,7 @@ def batch_reuse_preview(
     for activity in activities:
         if not activity.has_gps:
             statuses[activity.id] = "no_gps"
-        elif has_valid_verification(activity, ttl_s):
+        elif has_valid_verification(activity):
             statuses[activity.id] = "ready"
         else:
             pending.append(activity)

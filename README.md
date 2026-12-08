@@ -145,7 +145,7 @@ Every variable in [`.env.example`](.env.example) belongs to a row below. Copy it
 | Security and encryption | `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY`, `ALLOWED_ORIGINS` |
 | Object storage (`local` or `s3`) | `OBJECT_STORE_BACKEND`, `LOCAL_OBJECT_STORE_DIR`, `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_REGION` |
 | Strava OAuth2 and sync budget | `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REDIRECT_URI`, `STRAVA_DAILY_SYNC_INTERVAL_S`, `STRAVA_LOGIN_SYNC_COOLDOWN_S`, `STRAVA_MANUAL_SYNC_LIMIT`, `STRAVA_MANUAL_SYNC_WINDOW_S` |
-| Activity Library reuse readiness | `REUSE_PREVIEW_TTL_S`, `REUSE_STATUS_BUDGET_S` |
+| Activity Library reuse readiness | `REUSE_STATUS_BUDGET_S` |
 | Marked Trails overlay and Summit Names | `MARKED_TRAILS_BASE_URL` (empty turns the overlay off; the API, the worker and Airflow also read `summit_names.parquet` of the current build from it), `TRIP_SUMMIT_NAMES_CACHE_DIR` (optional local cache of that file, not set in `.env.example`), publisher: `MARKED_TRAILS_STORE`, `MARKED_TRAILS_S3_BUCKET`, `MARKED_TRAILS_S3_PREFIX`, `MARKED_TRAILS_STORE_DIR`; Airflow build: `MARKED_TRAILS_BUILD_BACKEND`, `MARKED_TRAILS_FARGATE_CLUSTER`, `MARKED_TRAILS_FARGATE_TASK_DEFINITION`, `MARKED_TRAILS_FARGATE_SUBNETS`, `MARKED_TRAILS_FARGATE_SECURITY_GROUPS`, `MARKED_TRAILS_FARGATE_TIMEOUT_SECONDS`; the s3 publisher reuses `AWS_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
 | Weather Sync | `VISUAL_CROSSING_API_KEY` (empty disables Weather Sync), `WEATHER_SYNC_BUDGET_S` |
 | Google OIDC Sign-In | `GOOGLE_AUTH_CLIENT_ID`, `GOOGLE_AUTH_CLIENT_SECRET`, `GOOGLE_AUTH_REDIRECT_URI` |

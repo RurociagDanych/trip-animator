@@ -375,7 +375,7 @@ def list_vault_activities(
                 "no_gps"
                 if not item.has_gps
                 else "ready"
-                if has_valid_verification(item, settings.reuse_preview_ttl_s)
+                if has_valid_verification(item)
                 else "waiting",
             )
             for item, sport in activities
@@ -419,7 +419,6 @@ def get_vault_reuse_status(
         store,
         user_id,
         activities,
-        ttl_s=settings.reuse_preview_ttl_s,
         budget_s=settings.reuse_status_budget_s,
     )
     return VaultReuseStatusOut(statuses=statuses)
@@ -558,7 +557,7 @@ def get_vault_activity(
         if activity.source_provider == "strava" and activity.strava_activity_id is not None
         else None
     )
-    eligibility = project_reuse_eligibility(db, store, activity, settings.reuse_preview_ttl_s)
+    eligibility = project_reuse_eligibility(db, store, activity)
     return VaultActivityDetailOut(
         **_activity_item(activity, sport, eligibility).model_dump(),
         strava_activity_id=activity.strava_activity_id,
