@@ -37,6 +37,7 @@ from trip_telemetry import (
 from trip_api.config import Settings
 from trip_api.db import IngestJob, OAuthConnection, Project, Stage, User, VaultActivity
 from trip_api.deps import ensure_utc
+from trip_api.reuse_preview import clear_reuse_verification, mark_reuse_verified
 from trip_api.security import validate_outbound_url
 from trip_api.services import (
     CommitOutcome,
@@ -665,6 +666,7 @@ def process_pending_ingest_jobs(
                     activity.silver_object_key = None
                     activity.source_sha256 = None
                     activity.source_stage_id = None
+                    clear_reuse_verification(activity)
                     apply_strava_track_geometry(
                         db,
                         activity,
@@ -777,6 +779,8 @@ def process_pending_ingest_jobs(
                 vault_activity.silver_object_key = artifacts.silver_key
                 vault_activity.source_sha256 = artifacts.full_sha256
                 vault_activity.source_stage_id = None
+                # prepare_stage_artifacts stored and hashed these bytes, so no re-read is needed.
+                mark_reuse_verified(vault_activity, current_time)
                 apply_strava_track_geometry(db, vault_activity, vault_geom, now=current_time)
                 recompute_user_chronological_new_tiles(db, conn.user_id)
                 bump_user_vault_version(db, conn.user_id)

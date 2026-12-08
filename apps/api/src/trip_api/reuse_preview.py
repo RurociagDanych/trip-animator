@@ -33,6 +33,20 @@ def reuse_fingerprint(activity: VaultActivity) -> str:
     return hashlib.sha256(repr(identity).encode()).hexdigest()
 
 
+def mark_reuse_verified(activity: VaultActivity, now: datetime) -> None:
+    """Mark the activity's just-written artifacts as verified; the caller commits."""
+    activity.reuse_verified_fingerprint = reuse_fingerprint(activity)
+    activity.reuse_verified_at = now
+    activity.reuse_verify_failed_at = None
+
+
+def clear_reuse_verification(activity: VaultActivity) -> None:
+    """Drop the stored verification and failure record after the artifacts were cleared."""
+    activity.reuse_verified_fingerprint = None
+    activity.reuse_verified_at = None
+    activity.reuse_verify_failed_at = None
+
+
 def has_valid_verification(activity: VaultActivity) -> bool:
     """Return True when the stored verification matches the connected source."""
     return (
