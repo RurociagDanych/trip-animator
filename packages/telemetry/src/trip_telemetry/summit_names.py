@@ -19,7 +19,7 @@ from trip_telemetry.gpx_parser import EARTH_RADIUS_M, haversine_distance_m
 
 # Thresholds of the matching rule. They come from the owner's measurement on 75 real climbs
 # (true matches were 6 to 142 m from the track, false names 217 to 342 m); see
-# docs/decisions/0004-summit-names-from-osm.md, section Decision, "Revised 2026-11-30".
+# docs/specs/SPEC_SUMMARY.md, section Summit Names (revised 2026-11-30).
 SUMMIT_NAME_CANDIDATE_RADIUS_M = 500.0
 SUMMIT_NAME_TRACK_RADIUS_M = 150.0
 SUMMIT_NAME_PEAK_ELEVATION_TOLERANCE_M = 30.0
