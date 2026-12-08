@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from copy import deepcopy
 from datetime import UTC, datetime
 from io import BytesIO
+from time import monotonic
 from typing import Any, Literal
 
 import polars as pl
@@ -142,29 +143,33 @@ def batch_reuse_preview(
     store: StoreDep,
     user_id: uuid.UUID,
     activities: list[VaultActivity],
+    *,
     ttl_s: int,
+    budget_s: float,
 ) -> dict[uuid.UUID, ProjectReuseEligibility]:
+    """Report reuse readiness; verify serially within budget_s and persist the successes.
+
+    Database reads end before any object store read, and the successes are written in a
+    separate short transaction. Activities left unchecked when the budget runs out are
+    reported as waiting.
+    """
     statuses: dict[uuid.UUID, ProjectReuseEligibility] = {}
-    unresolved = []
-    verified: dict[uuid.UUID, str] = {}
+    pending: list[VaultActivity] = []
     for activity in activities:
         if not activity.has_gps:
             statuses[activity.id] = "no_gps"
         elif has_valid_verification(activity, ttl_s):
             statuses[activity.id] = "ready"
-        elif _standalone_original(store, activity) is not None:
-            verified[activity.id] = reuse_fingerprint(activity)
-            statuses[activity.id] = "ready"
         else:
-            unresolved.append(activity)
-    _store_verifications(db, user_id, verified)
-    if not unresolved:
+            pending.append(activity)
+    if not pending:
+        db.commit()
         return statuses
 
-    linked_ids = {a.source_stage_id for a in unresolved if a.source_stage_id is not None}
+    linked_ids = {a.source_stage_id for a in pending if a.source_stage_id is not None}
     provider_ids = {
         a.strava_activity_id
-        for a in unresolved
+        for a in pending
         if a.source_stage_id is None
         and a.source_provider == "strava"
         and a.strava_activity_id is not None
@@ -186,8 +191,35 @@ def batch_reuse_preview(
             if stage.strava_activity_id is not None:
                 by_provider[stage.strava_activity_id].append(stage)
 
-    waiting = []
-    for activity in unresolved:
+    unlinked = [a for a in pending if not (a.silver_object_key or a.source_stage_id is not None)]
+    failed: set[str] = set()
+    if unlinked:
+        catalog_id = IngestJob.payload_json["catalog_activity_id"].as_string()
+        failed = set(
+            db.scalars(
+                select(catalog_id)
+                .where(
+                    IngestJob.provider == "strava",
+                    IngestJob.payload_json["kind"].as_string() == "library_enrichment",
+                    IngestJob.payload_json["owner_user_id"].as_string() == str(user_id),
+                    catalog_id.in_([str(a.id) for a in unlinked]),
+                    IngestJob.status.in_(["failed", "ignored"]),
+                )
+                .distinct()
+            )
+        )
+    db.commit()
+
+    deadline = monotonic() + budget_s
+    verified: dict[uuid.UUID, str] = {}
+    for activity in pending:
+        if monotonic() >= deadline:
+            statuses[activity.id] = "waiting"
+            continue
+        if _standalone_original(store, activity) is not None:
+            verified[activity.id] = reuse_fingerprint(activity)
+            statuses[activity.id] = "ready"
+            continue
         if activity.source_stage_id is not None:
             source = linked.get(activity.source_stage_id)
             if source is not None and source.vault_activity_id != activity.id:
@@ -214,25 +246,8 @@ def batch_reuse_preview(
         if activity.silver_object_key or activity.source_stage_id is not None:
             statuses[activity.id] = "unavailable"
         else:
-            waiting.append(activity)
-
-    if waiting:
-        catalog_id = IngestJob.payload_json["catalog_activity_id"].as_string()
-        failed = set(
-            db.scalars(
-                select(catalog_id)
-                .where(
-                    IngestJob.provider == "strava",
-                    IngestJob.payload_json["kind"].as_string() == "library_enrichment",
-                    IngestJob.payload_json["owner_user_id"].as_string() == str(user_id),
-                    catalog_id.in_([str(a.id) for a in waiting]),
-                    IngestJob.status.in_(["failed", "ignored"]),
-                )
-                .distinct()
-            )
-        )
-        for activity in waiting:
             statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
+    _store_verifications(db, user_id, verified)
     return statuses
 
 
@@ -240,12 +255,20 @@ def _store_verifications(db: Session, user_id: uuid.UUID, verified: dict[uuid.UU
     if not verified:
         return
     now = datetime.now(UTC)
-    for activity_id, fingerprint in verified.items():
+    current = db.scalars(
+        select(VaultActivity)
+        .where(VaultActivity.user_id == user_id, VaultActivity.id.in_(list(verified)))
+        .execution_options(populate_existing=True)
+    )
+    for activity in current:
+        # A source changed while the objects were being read must not be marked verified.
+        if reuse_fingerprint(activity) != verified[activity.id]:
+            continue
         db.execute(
             update(VaultActivity)
-            .where(VaultActivity.id == activity_id, VaultActivity.user_id == user_id)
+            .where(VaultActivity.id == activity.id)
             .values(
-                reuse_verified_fingerprint=fingerprint,
+                reuse_verified_fingerprint=verified[activity.id],
                 reuse_verified_at=now,
                 updated_at=VaultActivity.updated_at,
             )

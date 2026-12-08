@@ -415,7 +415,12 @@ def get_vault_reuse_status(
         )
     )
     statuses = batch_reuse_preview(
-        db, store, user_id, activities, ttl_s=settings.reuse_preview_ttl_s
+        db,
+        store,
+        user_id,
+        activities,
+        ttl_s=settings.reuse_preview_ttl_s,
+        budget_s=settings.reuse_status_budget_s,
     )
     return VaultReuseStatusOut(statuses=statuses)
 

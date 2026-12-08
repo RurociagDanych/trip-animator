@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from test_library_projects import _seed_standalone_original
+from test_reuse_status import _row, _verify
+from trip_api.db import VaultActivity
+from trip_api.routers import library_projects
+
+if TYPE_CHECKING:
+    from conftest import AppHarness
+
+
+def test_time_budget_returns_unchecked_activities_as_waiting(
+    make_harness: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    harness = make_harness(reuse_status_budget_s=5.0)
+    user = harness.create_user("budget@example.test")
+    ids = [_seed_standalone_original(harness, user.id)[0] for _ in range(4)]
+    now = [0.0]
+    original = library_projects._standalone_original
+
+    def slow(store: Any, activity: VaultActivity) -> Any:
+        now[0] += 2.0
+        return original(store, activity)
+
+    monkeypatch.setattr(library_projects, "_standalone_original", slow)
+    monkeypatch.setattr(library_projects, "monotonic", lambda: now[0])
+
+    statuses = _verify(harness, user.email, ids)
+
+    assert [statuses[str(i)] for i in ids].count("ready") == 3
+    assert [statuses[str(i)] for i in ids].count("waiting") == 1
+    verified = [i for i in ids if _row(harness, i).reuse_verified_at is not None]
+    assert sorted(verified) == sorted(i for i in ids if statuses[str(i)] == "ready")
+
+
+def test_no_database_transaction_is_open_during_object_reads(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = harness.create_user("txn@example.test")
+    ids = [_seed_standalone_original(harness, user.id)[0] for _ in range(2)]
+    sessions: list[Any] = []
+    real_factory = harness.session_factory
+
+    def tracking_factory() -> Any:
+        session = real_factory()
+        sessions.append(session)
+        return session
+
+    harness.app.state.session_factory = tracking_factory
+    real_get = harness.store.get_bytes
+    reads: list[str] = []
+
+    def checked_get(key: str) -> bytes:
+        reads.append(key)
+        assert sessions
+        assert not any(s.in_transaction() for s in sessions), "transaction open during I/O"
+        return real_get(key)
+
+    monkeypatch.setattr(harness.store, "get_bytes", checked_get)
+
+    assert set(_verify(harness, user.email, ids).values()) == {"ready"}
+    assert len(reads) == 4
+
+
+def test_source_changed_during_verification_is_not_marked_verified(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = harness.create_user("race@example.test")
+    activity_id, _, _ = _seed_standalone_original(harness, user.id)
+    original = library_projects._standalone_original
+
+    def verify_then_change(store: Any, activity: VaultActivity) -> Any:
+        result = original(store, activity)
+        with harness.session_factory() as db:
+            row = db.get(VaultActivity, activity_id)
+            assert row is not None
+            row.source_sha256 = "e" * 64
+            db.commit()
+        return result
+
+    monkeypatch.setattr(library_projects, "_standalone_original", verify_then_change)
+
+    _verify(harness, user.email, [activity_id])
+
+    assert _row(harness, activity_id).reuse_verified_at is None
