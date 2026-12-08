@@ -2818,3 +2818,47 @@ def test_postgres_login_sync_skips_instead_of_waiting_on_a_locked_vault_sync_row
         final = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
         assert final is not None
         assert final.status == "completed"
+
+
+def test_postgres_plain_user_update_is_not_blocked_while_manual_sync_waits_on_state_row(
+    pg_app_factory: Any,
+) -> None:
+    _app, settings, engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-sync-vs-password@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900004")
+    _seed_completed_vault_state(sf, user.id)
+
+    worker = engine.connect()
+    worker_tx = worker.begin()
+    worker.execute(
+        text("UPDATE vault_sync_states SET total_scanned = total_scanned + 1 WHERE user_id = :u"),
+        {"u": user.id},
+    )
+
+    def _manual() -> None:
+        with sf() as db:
+            start_or_resume_strava_vault_sync_with_result(
+                db, settings, user_id=user.id, mode="incremental", charge_manual_budget=True
+            )
+
+    manual = Thread(target=_manual)
+    manual.start()
+    update_error: str | None = None
+    try:
+        assert _wait_for_lock_waiter(engine, timeout_s=5.0)
+        with engine.connect() as conn:
+            tx = conn.begin()
+            conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+            try:
+                conn.execute(
+                    text("UPDATE users SET password_hash = password_hash WHERE id = :u"),
+                    {"u": user.id},
+                )
+            except Exception as exc:
+                update_error = type(exc).__name__
+            tx.rollback()
+    finally:
+        worker_tx.rollback()
+        worker.close()
+        manual.join(20)
+    assert update_error is None

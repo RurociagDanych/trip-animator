@@ -176,7 +176,9 @@ def _lock_user_vault_sync_state(
     try:
         # Account deletion locks users before vault_sync_states; keep the same order.
         db.execute(
-            select(User.id).where(User.id == user_id).with_for_update(read=True, nowait=not wait)
+            select(User.id)
+            .where(User.id == user_id)
+            .with_for_update(read=True, key_share=True, nowait=not wait)
         )
         lock_fn = "pg_advisory_xact_lock" if wait else "pg_try_advisory_xact_lock"
         acquired = db.scalar(
