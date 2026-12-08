@@ -16,7 +16,7 @@ import polars as pl
 import pyarrow as pa  # type: ignore[import-untyped]
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 from trip_telemetry import (
     build_silver_dataframe,
@@ -27,7 +27,7 @@ from trip_telemetry import (
 
 from trip_api.db import IngestJob, Project, Stage, User, VaultActivity
 from trip_api.deps import AppSettings, CsrfAuth, DbSession, StoreDep
-from trip_api.reuse_preview import ReusePreviewCache
+from trip_api.reuse_preview import has_valid_verification, reuse_fingerprint
 from trip_api.schemas import ProjectReuseEligibility
 
 router = APIRouter(prefix="/api/v1/library/projects", tags=["library-projects"])
@@ -102,10 +102,12 @@ def _owned_activities(
 
 
 def project_reuse_eligibility(
-    db: Session, store: StoreDep, activity: VaultActivity
+    db: Session, store: StoreDep, activity: VaultActivity, ttl_s: int
 ) -> Literal["ready", "waiting", "no_gps", "unavailable"]:
     if not activity.has_gps:
         return "no_gps"
+    if has_valid_verification(activity, ttl_s):
+        return "ready"
     try:
         sources = _owned_activities(db, store, activity.user_id, [activity.id])
         _validate_artifacts(store, sources)
@@ -138,22 +140,24 @@ def project_reuse_eligibility(
 def batch_reuse_preview(
     db: Session,
     store: StoreDep,
-    cache: ReusePreviewCache,
     user_id: uuid.UUID,
     activities: list[VaultActivity],
+    ttl_s: int,
 ) -> dict[uuid.UUID, ProjectReuseEligibility]:
     statuses: dict[uuid.UUID, ProjectReuseEligibility] = {}
     unresolved = []
+    verified: dict[uuid.UUID, str] = {}
     for activity in activities:
         if not activity.has_gps:
             statuses[activity.id] = "no_gps"
-        elif cache.is_ready(activity):
+        elif has_valid_verification(activity, ttl_s):
             statuses[activity.id] = "ready"
         elif _standalone_original(store, activity) is not None:
-            cache.mark_ready(activity)
+            verified[activity.id] = reuse_fingerprint(activity)
             statuses[activity.id] = "ready"
         else:
             unresolved.append(activity)
+    _store_verifications(db, user_id, verified)
     if not unresolved:
         return statuses
 
@@ -230,6 +234,23 @@ def batch_reuse_preview(
         for activity in waiting:
             statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
     return statuses
+
+
+def _store_verifications(db: Session, user_id: uuid.UUID, verified: dict[uuid.UUID, str]) -> None:
+    if not verified:
+        return
+    now = datetime.now(UTC)
+    for activity_id, fingerprint in verified.items():
+        db.execute(
+            update(VaultActivity)
+            .where(VaultActivity.id == activity_id, VaultActivity.user_id == user_id)
+            .values(
+                reuse_verified_fingerprint=fingerprint,
+                reuse_verified_at=now,
+                updated_at=VaultActivity.updated_at,
+            )
+        )
+    db.commit()
 
 
 def _standalone_original(store: StoreDep, activity: VaultActivity) -> Stage | None:

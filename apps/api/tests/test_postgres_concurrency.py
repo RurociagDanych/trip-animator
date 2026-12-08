@@ -321,7 +321,7 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
         }
         with engine_reup.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0020_strava_sync_budget"
+            assert ver == "0021_reuse_verification"
     finally:
         engine_reup.dispose()
 
@@ -2231,7 +2231,7 @@ def test_postgres_alembic_0020_backfills_completion_and_failure_timestamps(
     finally:
         engine_pre.dispose()
 
-    command.upgrade(cfg, "0020_strava_sync_budget")
+    command.upgrade(cfg, "head")
     command.check(cfg)
 
     engine_post = create_db_engine(pg_temp_db_url)
