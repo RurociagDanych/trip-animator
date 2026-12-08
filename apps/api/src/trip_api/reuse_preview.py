@@ -7,8 +7,9 @@ import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
+from typing import NamedTuple
 
-from sqlalchemy import select, text, update
+from sqlalchemy import text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -63,41 +64,62 @@ def verification_order(activity: VaultActivity) -> tuple[bool, str]:
     return (activity.reuse_verify_failed_at is not None, str(activity.id))
 
 
+class CheckedSource(NamedTuple):
+    """The artifact identity a verification read, used to guard the write-back."""
+
+    fingerprint: str
+    bronze_object_key: str | None
+    silver_object_key: str | None
+    source_sha256: str | None
+
+
+def checked_source(activity: VaultActivity) -> CheckedSource:
+    """Snapshot the identity of the artifacts about to be read."""
+    return CheckedSource(
+        reuse_fingerprint(activity),
+        activity.bronze_object_key,
+        activity.silver_object_key,
+        activity.source_sha256,
+    )
+
+
 def store_verification_results(
     db: Session,
-    verified: dict[uuid.UUID, str],
-    failed: dict[uuid.UUID, str],
+    verified: dict[uuid.UUID, CheckedSource],
+    failed: dict[uuid.UUID, CheckedSource],
     *,
     user_id: uuid.UUID | None = None,
     now: datetime | None = None,
 ) -> None:
-    """Persist verification outcomes of the fingerprints that were checked; commits."""
-    ids = [*verified, *failed]
-    if not ids:
+    """Persist verification outcomes for rows that still hold the checked artifacts; commits."""
+    if not verified and not failed:
         return
     now = now or datetime.now(UTC)
-    query = select(VaultActivity).where(VaultActivity.id.in_(ids))
-    if user_id is not None:
-        query = query.where(VaultActivity.user_id == user_id)
-    for activity in db.scalars(query.execution_options(populate_existing=True)):
-        current = reuse_fingerprint(activity)
-        # A source changed while the objects were being read must not be marked.
-        if verified.get(activity.id) == current:
-            values: dict[str, object] = {
-                "reuse_verified_fingerprint": current,
-                "reuse_verified_at": now,
-                "reuse_verify_failed_at": None,
-            }
-        elif failed.get(activity.id) == current:
-            values = {"reuse_verify_failed_at": now}
-        else:
-            continue
-        # Self-assign so the column's onupdate does not bump updated_at on a verification.
-        db.execute(
-            update(VaultActivity)
-            .where(VaultActivity.id == activity.id)
-            .values(**values, updated_at=VaultActivity.updated_at)
-        )
+    for outcome, checked in [(True, verified), (False, failed)]:
+        for activity_id, source in checked.items():
+            if outcome:
+                values: dict[str, object] = {
+                    "reuse_verified_fingerprint": source.fingerprint,
+                    "reuse_verified_at": now,
+                    "reuse_verify_failed_at": None,
+                }
+            else:
+                values = {"reuse_verify_failed_at": now}
+            # The identity in the WHERE keeps a stale result from overwriting a fresher mark.
+            # Self-assigning updated_at stops the column's onupdate from bumping it.
+            statement = (
+                update(VaultActivity)
+                .where(
+                    VaultActivity.id == activity_id,
+                    VaultActivity.bronze_object_key.is_not_distinct_from(source.bronze_object_key),
+                    VaultActivity.silver_object_key.is_not_distinct_from(source.silver_object_key),
+                    VaultActivity.source_sha256.is_not_distinct_from(source.source_sha256),
+                )
+                .values(**values, updated_at=VaultActivity.updated_at)
+            )
+            if user_id is not None:
+                statement = statement.where(VaultActivity.user_id == user_id)
+            db.execute(statement)
     db.commit()
 
 

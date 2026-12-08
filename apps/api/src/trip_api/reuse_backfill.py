@@ -12,7 +12,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from trip_object_store import ObjectStore
 
 from trip_api.db import VaultActivity
-from trip_api.reuse_preview import reuse_fingerprint, store_verification_results
+from trip_api.reuse_preview import (
+    CheckedSource,
+    checked_source,
+    store_verification_results,
+)
 from trip_api.routers.library_projects import standalone_original
 
 logger = logging.getLogger(__name__)
@@ -54,19 +58,20 @@ def backfill_reuse_verifications(
         )
         db.expunge_all()
     # No transaction is open from here until the results are stored.
-    verified: dict[uuid.UUID, str] = {}
-    failed: dict[uuid.UUID, str] = {}
+    verified: dict[uuid.UUID, CheckedSource] = {}
+    failed: dict[uuid.UUID, CheckedSource] = {}
     deadline = monotonic() + budget_s
     for activity in candidates:
         if monotonic() >= deadline:
             break
+        checked = checked_source(activity)
         try:
             ok = standalone_original(store, activity) is not None
         except Exception:
             # Likely an object store outage: stop instead of marking the whole batch failed.
             logger.warning("Reuse backfill stopped on an unexpected error", exc_info=True)
             break
-        (verified if ok else failed)[activity.id] = reuse_fingerprint(activity)
+        (verified if ok else failed)[activity.id] = checked
     with session_factory() as db:
         store_verification_results(db, verified, failed, now=current)
     return {"verified": len(verified), "failed": len(failed)}

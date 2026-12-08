@@ -5,11 +5,16 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from sqlalchemy import event
 from test_library_projects import _seed_standalone_original
 from trip_api import reuse_backfill
 from trip_api.db import VaultActivity
 from trip_api.reuse_backfill import backfill_reuse_verifications
-from trip_api.reuse_preview import has_valid_verification
+from trip_api.reuse_preview import (
+    has_valid_verification,
+    mark_reuse_verified,
+    reuse_fingerprint,
+)
 
 if TYPE_CHECKING:
     from conftest import AppHarness
@@ -181,3 +186,30 @@ def test_a_source_changed_during_the_read_is_not_marked(
     _run(harness)
 
     assert _row(harness, activity_id).reuse_verified_fingerprint is None
+
+
+def test_a_stale_result_does_not_overwrite_a_fresher_mark(harness: AppHarness) -> None:
+    user = harness.create_user("backfill-clobber@example.test")
+    activity_id, _, _ = _seed_standalone_original(harness, user.id)
+    fired: list[bool] = []
+
+    def rewrite_before_update(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        if fired or not statement.lstrip().upper().startswith("UPDATE VAULT_ACTIVITIES"):
+            return
+        fired.append(True)
+        with harness.session_factory() as db:
+            row = db.get(VaultActivity, activity_id)
+            assert row is not None
+            row.source_sha256 = "e" * 64
+            mark_reuse_verified(row, NOW)
+            db.commit()
+
+    event.listen(harness.engine, "before_cursor_execute", rewrite_before_update)
+    try:
+        _run(harness)
+    finally:
+        event.remove(harness.engine, "before_cursor_execute", rewrite_before_update)
+
+    row = _row(harness, activity_id)
+    assert fired
+    assert row.reuse_verified_fingerprint == reuse_fingerprint(row)

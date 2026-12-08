@@ -29,8 +29,9 @@ from trip_telemetry import (
 from trip_api.db import IngestJob, Project, Stage, User, VaultActivity
 from trip_api.deps import AppSettings, CsrfAuth, DbSession, StoreDep
 from trip_api.reuse_preview import (
+    CheckedSource,
+    checked_source,
     has_valid_verification,
-    reuse_fingerprint,
     store_verification_results,
     user_verification_lock,
     verification_order,
@@ -218,14 +219,15 @@ def batch_reuse_preview(
                 statuses[activity.id] = "waiting"
             return statuses
         deadline = monotonic() + budget_s
-        verified: dict[uuid.UUID, str] = {}
-        failed_sources: dict[uuid.UUID, str] = {}
+        verified: dict[uuid.UUID, CheckedSource] = {}
+        failed_sources: dict[uuid.UUID, CheckedSource] = {}
         for activity in pending:
             if monotonic() >= deadline:
                 statuses[activity.id] = "waiting"
                 continue
+            checked = checked_source(activity)
             if standalone_original(store, activity) is not None:
-                verified[activity.id] = reuse_fingerprint(activity)
+                verified[activity.id] = checked
                 statuses[activity.id] = "ready"
                 continue
             if activity.source_stage_id is not None:
@@ -252,7 +254,7 @@ def batch_reuse_preview(
                     statuses[activity.id] = "ready"
                     continue
             if activity.silver_object_key or activity.source_stage_id is not None:
-                failed_sources[activity.id] = reuse_fingerprint(activity)
+                failed_sources[activity.id] = checked
                 statuses[activity.id] = "unavailable"
             else:
                 statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
