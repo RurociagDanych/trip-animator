@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 
+from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session, sessionmaker
 from trip_object_store import ObjectStore
@@ -67,10 +68,14 @@ def backfill_reuse_verifications(
         checked = checked_source(activity)
         try:
             ok = standalone_original(store, activity) is not None
-        except Exception:
-            # Likely an object store outage: stop instead of marking the whole batch failed.
-            logger.warning("Reuse backfill stopped on an unexpected error", exc_info=True)
+        except (OSError, BotoCoreError, ClientError):
+            # An unavailable store would fail every row: stop instead of marking the batch.
+            logger.warning("Reuse backfill stopped on an object store error", exc_info=True)
             break
+        except Exception:
+            # A row-specific error must not block the rows behind it on every run.
+            logger.warning("Reuse backfill failed for %s", activity.id, exc_info=True)
+            ok = False
         (verified if ok else failed)[activity.id] = checked
     with session_factory() as db:
         store_verification_results(db, verified, failed, now=current)

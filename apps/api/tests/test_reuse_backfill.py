@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import pytest
+from botocore.exceptions import EndpointConnectionError
 from sqlalchemy import event
 from test_library_projects import _seed_standalone_original
 from trip_api import reuse_backfill
@@ -213,3 +214,37 @@ def test_a_stale_result_does_not_overwrite_a_fresher_mark(harness: AppHarness) -
     row = _row(harness, activity_id)
     assert fired
     assert row.reuse_verified_fingerprint == reuse_fingerprint(row)
+
+
+def test_a_row_that_raises_a_parse_error_is_failed_and_does_not_block_the_rest(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = harness.create_user("backfill-poison@example.test")
+    ids = sorted(_seed_standalone_original(harness, user.id)[0] for _ in range(3))
+    original = reuse_backfill.standalone_original
+
+    def poisoned(store: Any, activity: VaultActivity) -> Any:
+        if activity.id == ids[0]:
+            raise KeyError("odd bronze")
+        return original(store, activity)
+
+    monkeypatch.setattr(reuse_backfill, "standalone_original", poisoned)
+
+    assert _run(harness) == {"verified": 2, "failed": 1}
+    assert _row(harness, ids[0]).reuse_verify_failed_at is not None
+    assert all(has_valid_verification(_row(harness, i)) for i in ids[1:])
+
+
+def test_botocore_errors_end_the_batch_without_recording_failures(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = harness.create_user("backfill-botocore@example.test")
+    ids = [_seed_standalone_original(harness, user.id)[0] for _ in range(2)]
+
+    def outage(store: Any, activity: VaultActivity) -> Any:
+        raise EndpointConnectionError(endpoint_url="http://store")
+
+    monkeypatch.setattr(reuse_backfill, "standalone_original", outage)
+
+    assert _run(harness) == {"verified": 0, "failed": 0}
+    assert all(_row(harness, i).reuse_verify_failed_at is None for i in ids)
