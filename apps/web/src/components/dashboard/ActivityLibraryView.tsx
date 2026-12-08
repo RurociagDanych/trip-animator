@@ -16,6 +16,7 @@ const REUSE_BATCH_SIZE = 200;
 const POLL_INTERVAL = 3000;
 const MAX_MANUAL_SYNC_RESET_TIMER_MS = 86_400_000;
 const MANUAL_SYNC_RESET_BUFFER_MS = 1_000;
+const MANUAL_SYNC_RESET_RETRY_MS = 5_000;
 const reuseLabel = (eligibility?: ProjectReuseEligibility) => eligibility === "ready" ? "Ready" : eligibility === "no_gps" ? "No GPS track" : eligibility === "unavailable" ? "Unavailable" : "Waiting for reusable track";
 const baseInput = "rounded border border-border bg-surface px-2 py-1.5 text-sm text-ink";
 const metric = (value: number | null, unit: string) => value == null ? "Unknown" : unit === "h" ? duration(value) : `${(value / unitFactor(unit)).toFixed(1)} ${unit}`;
@@ -67,18 +68,18 @@ function ActivityLibraryOwnerView({ ownerId }: { ownerId: string | null }) {
     onError: () => { void client.invalidateQueries({ queryKey: ["vault", ownerId, "sync-status"] }); },
   });
   useEffect(() => {
-    if (status.data?.manual_sync_remaining !== 0 || !status.data.manual_sync_reset_at) return;
+    if (!status.data?.connected || status.data.manual_sync_remaining !== 0 || !status.data.manual_sync_reset_at) return;
     const resetAtMs = Date.parse(status.data.manual_sync_reset_at);
     if (!Number.isFinite(resetAtMs)) return;
-    const delayMs = Math.min(
-      MAX_MANUAL_SYNC_RESET_TIMER_MS,
-      Math.max(MANUAL_SYNC_RESET_BUFFER_MS, resetAtMs - Date.now() + MANUAL_SYNC_RESET_BUFFER_MS),
-    );
+    const remainingMs = resetAtMs - Date.now();
+    const delayMs = remainingMs <= 0
+      ? MANUAL_SYNC_RESET_RETRY_MS
+      : Math.min(MAX_MANUAL_SYNC_RESET_TIMER_MS, remainingMs + MANUAL_SYNC_RESET_BUFFER_MS);
     const timerId = window.setTimeout(() => {
       void client.invalidateQueries({ queryKey: ["vault", ownerId, "sync-status"] });
     }, delayMs);
     return () => window.clearTimeout(timerId);
-  }, [client, ownerId, status.data?.manual_sync_remaining, status.data?.manual_sync_reset_at]);
+  }, [client, ownerId, status.data?.connected, status.data?.manual_sync_remaining, status.data?.manual_sync_reset_at, status.dataUpdatedAt]);
   useEffect(() => {
     const version = status.data?.vault_version;
     if (version !== undefined && previousVaultVersion.current !== undefined && version !== previousVaultVersion.current) {

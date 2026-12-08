@@ -641,4 +641,90 @@ describe("ActivityLibraryView", () => {
       vi.useRealTimers();
     }
   });
+
+  it("re-arms the reset timer when a post-timer refetch still reports zero remaining due to clock skew", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      vi.setSystemTime(new Date("2026-12-08T15:00:00.000Z"));
+      const resetAt = "2026-12-08T15:00:10.000Z";
+      vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+      vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Skew Ride")], 0));
+      const statusSpy = vi
+        .spyOn(vaultApi, "status")
+        .mockResolvedValueOnce(
+          syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 0, manual_sync_reset_at: resetAt }),
+        )
+        .mockResolvedValueOnce(
+          syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 0, manual_sync_reset_at: resetAt }),
+        )
+        .mockResolvedValue(
+          syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 1, manual_sync_reset_at: null }),
+        );
+      renderLibrary();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(3);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeEnabled();
+      expect(screen.getByText("Manual syncs remaining: 1 of 3")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not schedule a reset timer when Strava is disconnected", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      vi.setSystemTime(new Date("2026-12-08T15:00:00.000Z"));
+      const resetAt = "2026-12-08T15:00:10.000Z";
+      vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+      vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Disconnected Ride")], 0));
+      const statusSpy = vi.spyOn(vaultApi, "status").mockResolvedValue(
+        syncStatus(1, "idle", {
+          connected: false,
+          manual_sync_limit: 3,
+          manual_sync_remaining: 0,
+          manual_sync_reset_at: resetAt,
+        }),
+      );
+      renderLibrary();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

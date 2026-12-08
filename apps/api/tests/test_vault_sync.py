@@ -15,6 +15,7 @@ from alembic.config import Config as AlembicConfig
 from sqlalchemy import inspect, select, text
 from trip_api.cli import run_process_ingest_jobs
 from trip_api.db import (
+    AuditEvent,
     IngestJob,
     OAuthConnection,
     Project,
@@ -2206,3 +2207,195 @@ def test_auth_login_and_dev_login_trigger_login_sync_but_auth_me_does_not(
         assert client_resilient.get("/api/v1/auth/me").status_code == 200
     finally:
         client_resilient.close()
+
+
+def test_noop_early_returns_release_db_transaction(
+    make_harness: HarnessFactory,
+) -> None:
+    h = make_harness()
+    user = h.create_user("noop-tx@example.com")
+    t0 = datetime(2026, 8, 6, 10, 0, 0, tzinfo=UTC)
+
+    with h.session_factory() as db:
+        assert enqueue_login_strava_vault_sync(db, h.settings, user_id=user.id, now=t0) is False
+        assert not db.in_transaction()
+
+    _seed_strava_oauth(h, user.id, athlete_id="580001")
+
+    with h.session_factory() as db:
+        first = start_or_resume_strava_vault_sync(
+            db, h.settings, user_id=user.id, mode="incremental", now=t0
+        )
+        assert first.status == "queued"
+        assert not db.in_transaction()
+
+        noop = start_or_resume_strava_vault_sync(
+            db, h.settings, user_id=user.id, mode="incremental", now=t0
+        )
+        assert not db.in_transaction()
+        assert noop.status == "queued"
+        db.rollback()
+
+        assert enqueue_login_strava_vault_sync(db, h.settings, user_id=user.id, now=t0) is False
+        assert not db.in_transaction()
+
+        st = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert st is not None
+        st.status = "failed"
+        st.backfill_completed_at = None
+        db.commit()
+        assert enqueue_login_strava_vault_sync(db, h.settings, user_id=user.id, now=t0) is False
+        assert not db.in_transaction()
+
+        st = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert st is not None
+        st.status = "completed"
+        st.backfill_completed_at = t0 - timedelta(days=1)
+        st.last_completed_at = t0
+        db.commit()
+        assert (
+            enqueue_login_strava_vault_sync(
+                db, h.settings, user_id=user.id, now=t0 + timedelta(minutes=5)
+            )
+            is False
+        )
+        assert not db.in_transaction()
+
+
+def test_login_sync_failed_cooldown_falls_back_to_started_at(
+    make_harness: HarnessFactory,
+) -> None:
+    h = make_harness()
+    user = h.create_user("failed-started-at@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="580002")
+    t0 = datetime(2026, 8, 6, 12, 0, 0, tzinfo=UTC)
+
+    with h.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="failed",
+                phase="failed",
+                mode="incremental",
+                backfill_completed_at=t0 - timedelta(days=1),
+                last_completed_at=t0 - timedelta(hours=2),
+                last_failed_at=None,
+                started_at=t0,
+            )
+        )
+        db.commit()
+
+        assert (
+            enqueue_login_strava_vault_sync(
+                db, h.settings, user_id=user.id, now=t0 + timedelta(minutes=14, seconds=59)
+            )
+            is False
+        )
+        assert not db.in_transaction()
+        assert (
+            enqueue_login_strava_vault_sync(
+                db, h.settings, user_id=user.id, now=t0 + timedelta(minutes=15)
+            )
+            is True
+        )
+
+
+def test_lazy_athlete_gear_fetch_malformed_json_does_not_fail_sync(
+    make_harness: HarnessFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_public_getaddrinfo)
+    h = make_harness()
+    user = h.create_user("malformed-gear@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="580003")
+    t0 = datetime(2026, 8, 6, 14, 0, 0, tzinfo=UTC)
+
+    with h.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="full_backfill",
+                backfill_completed_at=t0 - timedelta(days=1),
+                last_completed_at=t0 - timedelta(days=1),
+            )
+        )
+        db.commit()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/v3/athlete":
+            return httpx.Response(200, content=b"<html>not json</html>")
+        if req.url.path == "/api/v3/athlete/activities":
+            return httpx.Response(
+                200,
+                json=[
+                    _make_strava_summary(
+                        840001,
+                        started_at_utc=t0 - timedelta(minutes=30),
+                        name="Ride With Unparseable Gear Fetch",
+                        gear_id="b-malformed",
+                    )
+                ],
+            )
+        return httpx.Response(404)
+
+    with h.session_factory() as db:
+        start_or_resume_strava_vault_sync(
+            db, h.settings, user_id=user.id, mode="incremental", now=t0
+        )
+        res = process_pending_vault_syncs(
+            db,
+            h.settings,
+            http_client_factory=lambda: httpx.Client(
+                transport=httpx.MockTransport(handler), follow_redirects=False
+            ),
+            now=t0,
+        )
+        assert res["completed"] == 1
+        act = db.scalar(
+            select(VaultActivity).where(
+                VaultActivity.user_id == user.id,
+                VaultActivity.external_activity_id == "840001",
+            )
+        )
+        assert act is not None
+        assert act.gear_name is None
+
+
+def test_active_manual_sync_noop_does_not_write_extra_audit_event(
+    make_harness: HarnessFactory,
+) -> None:
+    h = make_harness()
+    user = h.create_user("audit-noop@example.com")
+    client, csrf = h.login_client("audit-noop@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="580004")
+    try:
+        r1 = client.post(
+            "/api/v1/vault/sync/strava",
+            json={"mode": "incremental"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert r1.status_code == 202
+
+        r2 = client.post(
+            "/api/v1/vault/sync/strava",
+            json={"mode": "incremental"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert r2.status_code == 202
+    finally:
+        client.close()
+
+    with h.session_factory() as db:
+        events = list(
+            db.scalars(
+                select(AuditEvent).where(
+                    AuditEvent.user_id == user.id,
+                    AuditEvent.event_type == "vault.strava_sync_triggered",
+                )
+            ).all()
+        )
+        assert len(events) == 1

@@ -48,7 +48,7 @@ from trip_api.vault_sync import (
     ManualSyncBudgetExceededError,
     backfill_user_stages_to_vault,
     build_vault_sync_status,
-    start_or_resume_strava_vault_sync,
+    start_or_resume_strava_vault_sync_with_result,
 )
 
 router = APIRouter(prefix="/api/v1/vault", tags=["vault"])
@@ -613,7 +613,7 @@ def sync_strava_vault(
     req = body or VaultSyncStravaRequest()
 
     try:
-        start_or_resume_strava_vault_sync(
+        _state, enqueued = start_or_resume_strava_vault_sync_with_result(
             db,
             settings,
             user_id=auth.user.id,
@@ -635,19 +635,20 @@ def sync_strava_vault(
         ) from exc
 
     status_out = build_vault_sync_status(db, settings, user_id=auth.user.id)
-    write_audit_event(
-        db,
-        user_id=auth.user.id,
-        event_type="vault.strava_sync_triggered",
-        metadata={
-            "mode": status_out.mode,
-            "status": status_out.status,
-            "phase": status_out.phase,
-            "imported_count": status_out.imported_count,
-            "processed_activities": status_out.processed_activities,
-        },
-    )
-    db.commit()
+    if enqueued:
+        write_audit_event(
+            db,
+            user_id=auth.user.id,
+            event_type="vault.strava_sync_triggered",
+            metadata={
+                "mode": status_out.mode,
+                "status": status_out.status,
+                "phase": status_out.phase,
+                "imported_count": status_out.imported_count,
+                "processed_activities": status_out.processed_activities,
+            },
+        )
+        db.commit()
 
     response.status_code = (
         202 if status_out.status in {"queued", "running", "rate_limited"} else 200

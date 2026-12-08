@@ -1186,7 +1186,10 @@ def run_vault_sync_steps(
                     _apply_rate_limit_info(state, rl)
                     _apply_rate_limit_info(state, gear_rl)
                     if athlete_resp.status_code == 200:
-                        athlete_json = athlete_resp.json()
+                        try:
+                            athlete_json = athlete_resp.json()
+                        except ValueError:
+                            athlete_json = None
                         if isinstance(athlete_json, dict):
                             gear_names = upsert_strava_gears(
                                 db,
@@ -1421,7 +1424,7 @@ def _enqueue_strava_vault_sync_locked(
     return state
 
 
-def start_or_resume_strava_vault_sync(
+def start_or_resume_strava_vault_sync_with_result(
     db: Session,
     settings: Settings,
     *,
@@ -1433,8 +1436,8 @@ def start_or_resume_strava_vault_sync(
     http_client_factory: Callable[[], httpx.Client] | None = None,
     now: datetime | None = None,
     charge_manual_budget: bool = False,
-) -> VaultSyncState:
-    """Durably enqueue a Strava sync; provider requests belong to the worker only."""
+) -> tuple[VaultSyncState, bool]:
+    """Durably enqueue a Strava sync and return `(state, enqueued)`."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     resolved_mode: VaultSyncMode = (
         "full_backfill" if mode in {"full", "full_backfill"} else "incremental"
@@ -1458,7 +1461,8 @@ def start_or_resume_strava_vault_sync(
     # Active/waiting work is authoritative: repeated requests must not erase its
     # cursor, progress, retry deadline, or lease, nor charge manual sync budget.
     if state is not None and state.status in {"queued", "running", "rate_limited"}:
-        return state
+        db.rollback()
+        return state, False
 
     if charge_manual_budget:
         budget = compute_manual_sync_budget(db, settings, user_id=user_id, now=current_time)
@@ -1493,6 +1497,35 @@ def start_or_resume_strava_vault_sync(
         before_epoch=before_epoch,
     )
     db.commit()
+    return state, True
+
+
+def start_or_resume_strava_vault_sync(
+    db: Session,
+    settings: Settings,
+    *,
+    user_id: uuid.UUID,
+    mode: str = "incremental",
+    after: str | None = None,
+    before: str | None = None,
+    inline_first_page: bool = True,
+    http_client_factory: Callable[[], httpx.Client] | None = None,
+    now: datetime | None = None,
+    charge_manual_budget: bool = False,
+) -> VaultSyncState:
+    """Durably enqueue a Strava sync; provider requests belong to the worker only."""
+    state, _enqueued = start_or_resume_strava_vault_sync_with_result(
+        db,
+        settings,
+        user_id=user_id,
+        mode=mode,
+        after=after,
+        before=before,
+        inline_first_page=inline_first_page,
+        http_client_factory=http_client_factory,
+        now=now,
+        charge_manual_budget=charge_manual_budget,
+    )
     return state
 
 
@@ -1513,6 +1546,7 @@ def enqueue_login_strava_vault_sync(
             )
         )
         if conn is None:
+            db.rollback()
             return False
 
         state = _lock_user_vault_sync_state(db, user_id, provider="strava")
@@ -1528,9 +1562,11 @@ def enqueue_login_strava_vault_sync(
             return True
 
         if state.status in {"queued", "running", "rate_limited"}:
+            db.rollback()
             return False
 
         if state.backfill_completed_at is None:
+            db.rollback()
             return False
 
         cooldown = timedelta(seconds=settings.strava_login_sync_cooldown_s)
@@ -1539,13 +1575,13 @@ def enqueue_login_strava_vault_sync(
                 state.last_completed_at is not None
                 and ensure_utc(state.last_completed_at) + cooldown > current_time
             ):
+                db.rollback()
                 return False
-            if (
-                state.status == "failed"
-                and state.last_failed_at is not None
-                and ensure_utc(state.last_failed_at) + cooldown > current_time
-            ):
-                return False
+            if state.status == "failed":
+                failure_ref = state.last_failed_at or state.started_at
+                if failure_ref is not None and ensure_utc(failure_ref) + cooldown > current_time:
+                    db.rollback()
+                    return False
 
         _enqueue_strava_vault_sync_locked(
             db,
