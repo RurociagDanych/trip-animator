@@ -2338,6 +2338,35 @@ def test_login_sync_cooldown_falls_back_when_last_completed_at_is_null(
         )
 
 
+def test_login_sync_promotes_completed_state_without_backfill_to_full_backfill(
+    make_harness: HarnessFactory,
+) -> None:
+    h = make_harness()
+    user = h.create_user("legacy-completed-login@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="580004")
+    t0 = datetime(2026, 8, 6, 12, 0, 0, tzinfo=UTC)
+
+    with h.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="incremental",
+                backfill_completed_at=None,
+                last_completed_at=t0 - timedelta(days=2),
+            )
+        )
+        db.commit()
+
+        assert enqueue_login_strava_vault_sync(db, h.settings, user_id=user.id, now=t0) is True
+        state = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert state is not None
+        assert state.status == "queued"
+        assert state.mode == "full_backfill"
+
+
 def test_lazy_athlete_gear_fetch_malformed_json_does_not_fail_sync(
     make_harness: HarnessFactory,
     monkeypatch: pytest.MonkeyPatch,

@@ -1574,7 +1574,9 @@ def enqueue_login_strava_vault_sync(
             return False
 
         state = _lock_user_vault_sync_state(db, user_id, provider="strava", wait=False)
-        if state is None or (state.status == "idle" and state.backfill_completed_at is None):
+        if state is None or (
+            state.status in {"idle", "completed"} and state.backfill_completed_at is None
+        ):
             _enqueue_strava_vault_sync_locked(
                 db,
                 user_id=user_id,

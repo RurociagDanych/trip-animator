@@ -71,8 +71,9 @@ def discover_queue_and_process_vault_syncs(
                 mode = "full_backfill"
             elif state.status in {"queued", "running", "rate_limited"}:
                 continue
-            elif state.status == "idle" and state.backfill_completed_at is None:
-                # GPX-first users can get an idle row from vault_version bumps before connect.
+            elif state.status in {"idle", "completed"} and state.backfill_completed_at is None:
+                # Idle rows come from GPX-first vault_version bumps; completed rows without
+                # history come from old incremental-only runs. Completion sets the timestamp.
                 mode = "full_backfill"
             elif state.backfill_completed_at is None:
                 # Failed incomplete backfills require manual retry, never automatic re-queueing.
