@@ -28,7 +28,12 @@ from trip_telemetry import (
 
 from trip_api.db import IngestJob, Project, Stage, User, VaultActivity
 from trip_api.deps import AppSettings, CsrfAuth, DbSession, StoreDep
-from trip_api.reuse_preview import has_valid_verification, reuse_fingerprint
+from trip_api.reuse_preview import (
+    has_valid_verification,
+    record_verification_failure,
+    reuse_fingerprint,
+    verification_order,
+)
 from trip_api.schemas import ProjectReuseEligibility
 
 router = APIRouter(prefix="/api/v1/library/projects", tags=["library-projects"])
@@ -147,12 +152,7 @@ def batch_reuse_preview(
     ttl_s: int,
     budget_s: float,
 ) -> dict[uuid.UUID, ProjectReuseEligibility]:
-    """Report reuse readiness; verify serially within budget_s and persist the successes.
-
-    Database reads end before any object store read, and the successes are written in a
-    separate short transaction. Activities left unchecked when the budget runs out are
-    reported as waiting.
-    """
+    """Report reuse readiness, verifying serially within budget_s and persisting successes."""
     statuses: dict[uuid.UUID, ProjectReuseEligibility] = {}
     pending: list[VaultActivity] = []
     for activity in activities:
@@ -166,6 +166,7 @@ def batch_reuse_preview(
         db.commit()
         return statuses
 
+    pending.sort(key=verification_order)
     linked_ids = {a.source_stage_id for a in pending if a.source_stage_id is not None}
     provider_ids = {
         a.strava_activity_id
@@ -244,6 +245,7 @@ def batch_reuse_preview(
                 statuses[activity.id] = "ready"
                 continue
         if activity.silver_object_key or activity.source_stage_id is not None:
+            record_verification_failure(activity)
             statuses[activity.id] = "unavailable"
         else:
             statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
@@ -270,6 +272,7 @@ def _store_verifications(db: Session, user_id: uuid.UUID, verified: dict[uuid.UU
             .values(
                 reuse_verified_fingerprint=verified[activity.id],
                 reuse_verified_at=now,
+                # Self-assign so the column's onupdate does not bump updated_at on a verification.
                 updated_at=VaultActivity.updated_at,
             )
         )

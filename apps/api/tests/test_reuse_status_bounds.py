@@ -86,3 +86,30 @@ def test_source_changed_during_verification_is_not_marked_verified(
     _verify(harness, user.email, [activity_id])
 
     assert _row(harness, activity_id).reuse_verified_at is None
+
+
+def test_permanently_failing_items_do_not_starve_the_rest(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = harness.create_user("starve@example.test")
+    ids = [_seed_standalone_original(harness, user.id)[0] for _ in range(6)]
+    for failing in ids[:3]:
+        key = _row(harness, failing).silver_object_key
+        assert key is not None
+        harness.store.put_bytes(key, b"not a parquet file")
+    now = [0.0]
+    original = library_projects._standalone_original
+
+    def slow(store: Any, activity: VaultActivity) -> Any:
+        now[0] += 2.0
+        return original(store, activity)
+
+    monkeypatch.setattr(library_projects, "_standalone_original", slow)
+    monkeypatch.setattr(library_projects, "monotonic", lambda: now[0])
+
+    for _ in range(2):
+        now[0] = 0.0
+        statuses = _verify(harness, user.email, ids)
+
+    assert [statuses[str(i)] for i in ids[3:]] == ["ready"] * 3
+    assert {statuses[str(i)] for i in ids[:3]} <= {"unavailable", "waiting"}
