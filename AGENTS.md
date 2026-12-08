@@ -13,7 +13,7 @@ Repository guide for AI coding agents working on Trip Animator: a GPX/TCX and St
   - `apps/api`: FastAPI + SQLAlchemy 2.0 + Alembic + PostgreSQL + S3/Local `ObjectStore`. Handles auth/sessions (Argon2id + HMAC-SHA256 + CSRF), Strava OAuth2 PKCE + webhooks (`IngestJob`), project/stage/photo uploads, Gold DuckDB sync (`gold_sync.py`) and render job SSE (`LISTEN render_job_events`).
   - `apps/worker`: Playwright Chromium + FFmpeg MP4 render worker (`FOR UPDATE SKIP LOCKED` lease queue, chunked rendering, anti-SSRF IP-pinned HTTP proxy).
 - `dbt/`: DuckDB Gold marts (`mart_stage_summary`, `fct_climbs`, `fct_splits`, `fct_dwell_stops`, `mart_stage_geo_context`, `mart_spatial_coverage_h3`, `mart_trip_daily_summary`, `mart_user_career_summary`) and data tests.
-- `docs/`: architecture, operations, threat model, deployment docs, decision records (`docs/decisions/`), specifications (`docs/specs/`) and demo assets (`docs/demo/`).
+- `docs/`: architecture, operations, threat model, deployment docs, the glossary (`docs/GLOSSARY.md`), the spec summary (`docs/specs/SPEC_SUMMARY.md`; no decision records) and demo assets (`docs/demo/`).
 - `infra/`: Docker Compose (`compose.yaml`), Caddy, nginx, Dockerfiles and optional AWS Terraform (`infra/terraform/`).
 - `packages/`: `packages/telemetry`, the Polars + DuckDB + GeoParquet Bronze-to-Silver pipeline, DEM elevation backfill, climb/split/dwell analytics and photo alignment; `packages/object-store`, the shared Local and S3-compatible `ObjectStore` (`trip_object_store`); `packages/marked-trails`, the build-and-publish CLI for Marked Trails PMTiles with its Java Planetiler profile (`infra/docker/Dockerfile.marked-trails-builder`).
 - `scripts/`: local bootstrap and publication secret gates with their tests.
@@ -38,6 +38,11 @@ Repository guide for AI coding agents working on Trip Animator: a GPX/TCX and St
 - PR branches: use `feat/`, `fix/`, `docs/`, or `chore/` followed by a short lowercase kebab-case description (for example, `fix/preview-aspect-matches-resolution`). Branch from current `origin/main` and open the PR against `main` unless the task specifies another base.
 - PR titles: use `type(scope): short imperative summary` in English (for example, `fix(web): fit preview to the selected aspect ratio`). Choose the type for the change and the scope for the affected component, regardless of the branch prefix.
 - PR body: follow the default template at [`RurociagDanych/.github` (`PULL_REQUEST_TEMPLATE.md`)](https://github.com/RurociagDanych/.github/blob/main/.github/PULL_REQUEST_TEMPLATE.md) (`Summary`, `Changes`, `Not changed and why`, `Owner decisions applied`, `Verification`, `Open risks`), filling every section and removing HTML comments; never merge PRs (the owner merges).
+- Specs and decisions:
+  - `docs/specs/SPEC_SUMMARY.md` is the only home of settled spec and decision text. A detailed spec file is temporary: it may live in `docs/specs/` only while its feature is being built.
+  - The PR that completes the feature condenses it into a few bullets in one section of the summary and deletes the original.
+  - Decisions settled while grilling go directly into the summary; do not create ADR files or a `docs/decisions/` directory. A decision recorded before its feature exists gets `Status: planned`, updated by the PR that ships it.
+  - A changed decision is edited in place with a dated "Revised YYYY-MM-DD" bullet. The glossary lives at `docs/GLOSSARY.md`.
 - Test locations: `apps/api/tests`, `apps/worker/tests`, `packages/telemetry/tests`, `packages/object-store/tests`, `packages/marked-trails/tests`, `airflow/tests`, `scripts/tests`, `infra/scripts/tests`, `dbt/tests`, and Vitest tests in `apps/web/src/test`.
 
 ### Code invariants
@@ -51,6 +56,6 @@ Repository guide for AI coding agents working on Trip Animator: a GPX/TCX and St
 
 - Secrets: never commit `.env`, credentials, Terraform state or plans, object-store data or raw activity files; only `.env.example` with placeholders. Follow [SECURITY.md](SECURITY.md) and run `scripts/check-publication-secrets.sh` (Gitleaks with `.gitleaks.toml`).
 - Git: no force-push and no history rewrite on shared branches; never merge PRs (the owner merges).
-- Deletes: do not delete files, data or directories without owner approval.
+- Deletes: do not delete files, data or directories without owner approval, except folding a finished spec into `docs/specs/SPEC_SUMMARY.md` and deleting it, which the Specs and decisions rule approves.
 - Generated paths: `.venv/`, `node_modules/`, `apps/web/dist/`, `dbt/target/`, `.tmp/` and other ignored build or cache output stay untracked; do not edit or commit them.
 - Lock files: `uv.lock` (workspace), `airflow/uv.lock` and `pnpm-lock.yaml` are authoritative; update them only through `uv` and `pnpm`.

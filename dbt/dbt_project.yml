@@ -30,7 +30,7 @@ vars:
   summit_names_keep_stored: false
   # Thresholds of the Summit Name rule, kept equal to the constants in
   # packages/telemetry/src/trip_telemetry/summit_names.py (a test compares them).
-  # See docs/decisions/0004-summit-names-from-osm.md.
+  # See docs/specs/SPEC_SUMMARY.md, section Summit Names.
   summit_name_candidate_radius_m: 500.0
   summit_name_track_radius_m: 150.0
   summit_name_peak_elevation_tolerance_m: 30.0
