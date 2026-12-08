@@ -18,7 +18,7 @@ Sections:
 - Evidence and constraints to resolve
 - Glossary
 
-Status: first-release scope approved for incremental implementation; implementation and verification in progress.
+Status: first-release scope implemented; Strava sync budget (Daily Sync, Login Sync, Manual Sync Budget per [ADR 0005](../decisions/0005-strava-sync-budget.md)) implemented and verified; broader-release provider-policy review deferred.
 Product name: provisional.
 
 ## Provider-policy risk — deferred by the product owner

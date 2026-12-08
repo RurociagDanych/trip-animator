@@ -14,7 +14,7 @@ Basemap: [OpenFreeMap](https://openfreemap.org), © [OpenMapTiles](https://openm
 
 ## Status
 
-Active, self-hosted. Last substantive change: 2026-12-02. See [docs/OPERATIONS.md](docs/OPERATIONS.md) for what has and has not been validated.
+Active, self-hosted. Last substantive change: 2026-12-08. See [docs/OPERATIONS.md](docs/OPERATIONS.md) for what has and has not been validated.
 
 ## Architecture
 
@@ -95,7 +95,7 @@ make dev-web                        # Vite on :5173
 Airflow is included in the default Compose stack and is required to execute Strava Vault synchronization. Catalog browsing and GPX import remain available when it is stopped; sync requests stay queued until it recovers. The isolated project (`airflow/pyproject.toml`) uses a dedicated PostgreSQL database (`${AIRFLOW_DB:-airflow}`), avoiding application migration collisions. The supervised single-host runtime exposes its UI only on loopback `127.0.0.1:${AIRFLOW_PORT:-8081}` (`read_only: true`, UID `10001`). API and execution JWT keys are persisted in the Airflow logs volume unless explicitly configured. The sync DAG starts unpaused; other schedules are opt-in:
 
 - `trip_dbt_gold_pipeline` (`0 * * * *`): Discovers Silver GeoParquet objects, stages them locally, runs `dbt-duckdb`, atomically swaps `trip_analytics.duckdb` into `GOLD_OUTPUT_DIR`, verifies mart parity, and uploads to `gold/trip_analytics.duckdb` (S3 backend) after validation. Publishing happens on any S3 backend, including MinIO in compose, although the compose API reads the shared volume.
-- `trip_strava_incremental_sync` (`* * * * *`): Drains the durable Vault queue in bounded batches, resumes historical backfill and rate-limited jobs, and schedules incremental reconciliation every 30 minutes. Activities without GPS are retained; synchronization never creates projects or stages. Tokens remain out of XCom.
+- `trip_strava_incremental_sync` (`* * * * *`): Drains the durable Vault queue in bounded batches (manual syncs, Login Syncs, Daily Syncs, historical backfills, rate-limited retries, webhooks, and one-time track enrichment), and schedules a rolling Daily Sync once per 24 hours after each user's last completed sync (configurable via `STRAVA_DAILY_SYNC_INTERVAL_S`). Manual triggers enforce a rolling Manual Sync Budget (default 3 per hour per user). Activities without GPS are retained; synchronization never creates projects or stages. Tokens remain out of XCom.
 - `trip_platform_maintenance_and_audit` (`0 3 * * *`): Executes `reap_expired`, reconciles PostgreSQL `Stage`/`RenderJob` records against `ObjectStore`, and validates Silver GeoParquet schemas and metadata.
 
 ```bash
@@ -129,7 +129,7 @@ Copy [`.env.example`](.env.example) to `.env` (`make bootstrap` does this when `
 | Database (PostgreSQL 17) | `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `DATABASE_URL` |
 | Security and encryption | `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY`, `ALLOWED_ORIGINS` |
 | Object storage (`local` or `s3`) | `OBJECT_STORE_BACKEND`, `LOCAL_OBJECT_STORE_DIR`, `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_REGION` |
-| Strava OAuth2 | `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REDIRECT_URI` |
+| Strava OAuth2 and sync budget | `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REDIRECT_URI`, `STRAVA_DAILY_SYNC_INTERVAL_S`, `STRAVA_LOGIN_SYNC_COOLDOWN_S`, `STRAVA_MANUAL_SYNC_LIMIT`, `STRAVA_MANUAL_SYNC_WINDOW_S` |
 | Marked Trails overlay and Summit Names | `MARKED_TRAILS_BASE_URL` (empty turns the overlay off; the API, the worker and Airflow also read `summit_names.parquet` of the current build from it), `TRIP_SUMMIT_NAMES_CACHE_DIR` (local cache of that file), publisher: `MARKED_TRAILS_STORE`, `MARKED_TRAILS_S3_BUCKET`, `MARKED_TRAILS_S3_PREFIX`; the s3 publisher reuses `AWS_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
 | Weather Sync | `VISUAL_CROSSING_API_KEY` (empty disables Weather Sync), `WEATHER_SYNC_BUDGET_S` |
 | Google OIDC Sign-In | `GOOGLE_AUTH_CLIENT_ID`, `GOOGLE_AUTH_CLIENT_SECRET`, `GOOGLE_AUTH_REDIRECT_URI` |
@@ -194,6 +194,7 @@ A VPS deployment exists.
 - [docs/decisions/0002-shared-object-store.md](docs/decisions/0002-shared-object-store.md): one shared object store package for the API and the worker.
 - [docs/decisions/0003-on-demand-activity-weather.md](docs/decisions/0003-on-demand-activity-weather.md): on-demand Activity Weather from Visual Crossing with a shared cache.
 - [docs/decisions/0004-summit-names-from-osm.md](docs/decisions/0004-summit-names-from-osm.md): Summit Names from OpenStreetMap shown in films instead of climb categories.
+- [docs/decisions/0005-strava-sync-budget.md](docs/decisions/0005-strava-sync-budget.md): Daily Sync, Login Sync, and rolling Manual Sync Budget for Strava quota control.
 - [docs/specs/ACTIVITY_LIBRARY_SPEC.md](docs/specs/ACTIVITY_LIBRARY_SPEC.md): Activity Library specification.
 - [docs/specs/ACTIVITY_WEATHER_SPEC.md](docs/specs/ACTIVITY_WEATHER_SPEC.md): Activity Weather, Weather Sync and two Statistics Panels specification.
 - [docs/specs/CINEMATIC_PHOTOS_SPEC.md](docs/specs/CINEMATIC_PHOTOS_SPEC.md): cinematic photo-stop specification.
