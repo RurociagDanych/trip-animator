@@ -631,6 +631,58 @@ def test_scheduler_promotes_idle_gpx_first_state_to_full_backfill(
         assert state.backfill_completed_at is not None
 
 
+def test_scheduler_uses_last_synced_at_then_updated_at_when_last_completed_at_is_null(
+    airflow_harness: AirflowTaskHarness,
+    monkeypatch: Any,
+) -> None:
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    users = {}
+    for name, synced_at, updated_at in (
+        ("null-completed-synced", t0 - timedelta(hours=30), t0 - timedelta(hours=1)),
+        ("null-completed-updated", None, t0 - timedelta(hours=30)),
+        ("null-completed-recent", t0 - timedelta(hours=2), t0 - timedelta(hours=40)),
+    ):
+        user = airflow_harness.create_user(f"{name}@example.com")
+        _seed_strava_connection(airflow_harness, user.id, athlete_id=f"92{len(users)}0")
+        users[name] = user.id
+        with airflow_harness.session_factory() as db:
+            db.add(
+                VaultSyncState(
+                    user_id=user.id,
+                    provider="strava",
+                    status="completed",
+                    phase="completed",
+                    mode="incremental",
+                    backfill_completed_at=t0 - timedelta(days=3),
+                    last_completed_at=None,
+                    last_synced_at=synced_at,
+                    updated_at=updated_at,
+                )
+            )
+            db.commit()
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_public_getaddrinfo)
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=[]))
+    result = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=t0,
+        http_client_factory=lambda: httpx.Client(transport=transport, follow_redirects=False),
+    )
+
+    assert result["incrementals_queued"] == 2
+    with airflow_harness.session_factory() as db:
+        started = {
+            name: db.scalar(
+                select(VaultSyncState.started_at).where(VaultSyncState.user_id == user_id)
+            )
+            for name, user_id in users.items()
+        }
+    assert started["null-completed-synced"] is not None
+    assert started["null-completed-updated"] is not None
+    assert started["null-completed-recent"] is None
+
+
 def test_scheduler_drains_webhooks_and_enrichment_regardless_of_sync_budget(
     airflow_harness: AirflowTaskHarness,
     monkeypatch: Any,

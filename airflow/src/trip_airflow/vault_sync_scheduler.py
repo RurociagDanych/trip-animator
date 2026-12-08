@@ -12,7 +12,11 @@ from trip_api.config import Settings, object_store_config
 from trip_api.db import OAuthConnection, User, VaultSyncState
 from trip_api.ingest import process_pending_ingest_jobs
 from trip_api.library_enrichment import enqueue_library_enrichment
-from trip_api.vault_sync import process_pending_vault_syncs, start_or_resume_strava_vault_sync
+from trip_api.vault_sync import (
+    completed_sync_reference_at,
+    process_pending_vault_syncs,
+    start_or_resume_strava_vault_sync,
+)
 from trip_object_store import build_object_store
 
 
@@ -80,9 +84,10 @@ def discover_queue_and_process_vault_syncs(
                 else:
                     continue
             elif state.status == "completed":
+                completed_ref = completed_sync_reference_at(state)
                 if (
-                    state.last_completed_at is not None
-                    and _as_utc(state.last_completed_at) + daily_interval <= current_time
+                    completed_ref is not None
+                    and _as_utc(completed_ref) + daily_interval <= current_time
                 ):
                     mode = "incremental"
                 else:

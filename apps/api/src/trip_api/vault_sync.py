@@ -1548,6 +1548,11 @@ def start_or_resume_strava_vault_sync(
     return state
 
 
+def completed_sync_reference_at(state: VaultSyncState) -> datetime | None:
+    """Return when a completed sync last finished, tolerating rows written before 0020."""
+    return state.last_completed_at or state.last_synced_at or state.updated_at
+
+
 def enqueue_login_strava_vault_sync(
     db: Session,
     settings: Settings,
@@ -1590,10 +1595,12 @@ def enqueue_login_strava_vault_sync(
 
         cooldown = timedelta(seconds=settings.strava_login_sync_cooldown_s)
         if cooldown > timedelta(0):
-            if (
-                state.last_completed_at is not None
-                and ensure_utc(state.last_completed_at) + cooldown > current_time
-            ):
+            completed_ref = (
+                completed_sync_reference_at(state)
+                if state.status == "completed"
+                else state.last_completed_at
+            )
+            if completed_ref is not None and ensure_utc(completed_ref) + cooldown > current_time:
                 db.rollback()
                 return False
             if state.status == "failed":

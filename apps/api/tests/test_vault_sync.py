@@ -2301,6 +2301,43 @@ def test_login_sync_failed_cooldown_falls_back_to_started_at(
         )
 
 
+def test_login_sync_cooldown_falls_back_when_last_completed_at_is_null(
+    make_harness: HarnessFactory,
+) -> None:
+    h = make_harness()
+    user = h.create_user("null-completed-login@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="580003")
+    t0 = datetime(2026, 8, 6, 12, 0, 0, tzinfo=UTC)
+
+    with h.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="incremental",
+                backfill_completed_at=t0 - timedelta(days=1),
+                last_completed_at=None,
+                last_synced_at=t0,
+            )
+        )
+        db.commit()
+
+        assert (
+            enqueue_login_strava_vault_sync(
+                db, h.settings, user_id=user.id, now=t0 + timedelta(minutes=14, seconds=59)
+            )
+            is False
+        )
+        assert (
+            enqueue_login_strava_vault_sync(
+                db, h.settings, user_id=user.id, now=t0 + timedelta(minutes=15)
+            )
+            is True
+        )
+
+
 def test_lazy_athlete_gear_fetch_malformed_json_does_not_fail_sync(
     make_harness: HarnessFactory,
     monkeypatch: pytest.MonkeyPatch,
