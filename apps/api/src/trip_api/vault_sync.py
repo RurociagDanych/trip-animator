@@ -155,9 +155,11 @@ def _lock_user_vault_sync_state(
     provider: str = "strava",
     wait: bool = True,
 ) -> VaultSyncState | None:
-    stmt = select(VaultSyncState).where(
-        VaultSyncState.user_id == user_id,
-        VaultSyncState.provider == provider,
+    # populate_existing: a row loaded earlier in this session must not be re-checked stale.
+    stmt = (
+        select(VaultSyncState)
+        .where(VaultSyncState.user_id == user_id, VaultSyncState.provider == provider)
+        .execution_options(populate_existing=True)
     )
     if db.get_bind().dialect.name != "postgresql":
         return db.scalar(stmt)
@@ -173,8 +175,7 @@ def _lock_user_vault_sync_state(
         )
         if not wait and not acquired:
             raise _VaultSyncLockUnavailableError
-        # populate_existing: a row loaded earlier in this session must not be re-checked stale.
-        stmt = stmt.with_for_update(nowait=not wait).execution_options(populate_existing=True)
+        stmt = stmt.with_for_update(nowait=not wait)
         return db.scalar(stmt)
     except OperationalError as exc:
         if not wait and getattr(exc.orig, "sqlstate", None) == "55P03":
