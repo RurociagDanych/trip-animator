@@ -159,7 +159,8 @@ def _lock_user_vault_sync_state(
             text("SELECT pg_advisory_xact_lock(:lock_key)"),
             {"lock_key": _vault_sync_advisory_lock_key(user_id, provider)},
         )
-        stmt = stmt.with_for_update()
+        # A row loaded earlier in this session must be refreshed, or the re-check reads stale data.
+        stmt = stmt.with_for_update().execution_options(populate_existing=True)
     return db.scalar(stmt)
 
 

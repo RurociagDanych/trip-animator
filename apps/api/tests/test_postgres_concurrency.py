@@ -51,7 +51,11 @@ from trip_api.ingest import process_pending_ingest_jobs
 from trip_api.main import create_app
 from trip_api.rate_limit import check_rate_limit
 from trip_api.security import encrypt_secret, hash_password
-from trip_api.vault_sync import process_pending_vault_syncs, upsert_strava_activity_to_vault
+from trip_api.vault_sync import (
+    process_pending_vault_syncs,
+    start_or_resume_strava_vault_sync_with_result,
+    upsert_strava_activity_to_vault,
+)
 from trip_object_store import LocalObjectStore
 from trip_telemetry import build_silver_dataframe, parse_track_bytes
 
@@ -2662,3 +2666,58 @@ def test_postgres_lazy_athlete_gear_fetch_holds_no_row_lock_during_http(
         )
         assert gear is not None and gear.name == "PG Lazy Bike"
         assert activity is not None and activity.gear_name == "PG Lazy Bike"
+
+
+def _seed_completed_vault_state(sf: Any, user_id: uuid.UUID) -> None:
+    now = datetime.now(UTC)
+    with sf() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user_id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="incremental",
+                backfill_completed_at=now - timedelta(days=3),
+                last_completed_at=now - timedelta(days=2),
+                last_synced_at=now - timedelta(days=2),
+            )
+        )
+        db.commit()
+
+
+def test_postgres_locked_recheck_sees_state_changed_after_an_unlocked_read(
+    pg_app_factory: Any,
+) -> None:
+    _app, settings, _engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-stale-identity@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900001")
+    _seed_completed_vault_state(sf, user.id)
+
+    with sf() as scheduler_db:
+        seen = scheduler_db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert seen is not None and seen.status == "completed"
+        scheduler_db.commit()
+
+        with sf() as other:
+            row = other.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+            assert row is not None
+            row.status = "running"
+            row.phase = "importing_activities"
+            row.current_page = 5
+            row.total_upserted = 100
+            row.lease_expires_at = datetime.now(UTC) + timedelta(minutes=10)
+            other.commit()
+
+        _state, enqueued = start_or_resume_strava_vault_sync_with_result(
+            scheduler_db, settings, user_id=user.id, mode="incremental"
+        )
+
+    with sf() as db:
+        final = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert final is not None
+        assert enqueued is False
+        assert final.status == "running"
+        assert final.current_page == 5
+        assert final.total_upserted == 100
+        assert final.lease_expires_at is not None
