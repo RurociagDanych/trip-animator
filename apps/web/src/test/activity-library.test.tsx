@@ -143,6 +143,7 @@ function renderLibrary(ownerId = "owner-a", savedViews: LibrarySavedView[] = [])
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   mapHarness.instances.length = 0;
   mapHarness.holdLoad = false;
@@ -194,6 +195,7 @@ describe("ActivityLibraryView", () => {
   });
   it("batches visible and off-page readiness without refreshing the catalog or opening details", async () => {
     let enriched = false;
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
     vi.spyOn(vaultApi, "status").mockResolvedValue(syncStatus(1));
     const list = vi.spyOn(vaultApi, "list").mockImplementation(async (filters) => listResult([
@@ -211,7 +213,8 @@ describe("ActivityLibraryView", () => {
     expect(screen.getByRole("button", { name: "Create project" })).toBeDisabled();
     await waitFor(() => expect(post).toHaveBeenCalledWith("/api/v1/vault/activities/reuse-status", { activity_ids: ["1", "2"] }, undefined, expect.any(AbortSignal)));
     enriched = true;
-    await waitFor(() => expect(screen.getByRole("button", { name: "Create project" })).toBeEnabled(), { timeout: 5000 });
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_500); });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Create project" })).toBeEnabled());
     expect(list).toHaveBeenCalledTimes(2);
     expect(get).not.toHaveBeenCalled();
     expect(screen.getByText("Ready")).toBeInTheDocument();
@@ -726,5 +729,47 @@ describe("ActivityLibraryView", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("Activity Library readiness polling", () => {
+  function setup(post: (ids: string[]) => Promise<unknown>) {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+    const status = vi.spyOn(vaultApi, "status").mockResolvedValue(syncStatus(1));
+    vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([
+      { ...item("1", "First ride"), project_reuse_eligibility: "waiting" },
+    ], 0));
+    const reuse = vi.spyOn(apiClient, "post").mockImplementation(async (_path, body) => post((body as { activity_ids: string[] }).activity_ids));
+    renderLibrary();
+    return { status, reuse };
+  }
+
+  it("polls waiting readiness every 10 seconds", async () => {
+    const { reuse } = setup(async (ids) => ({ statuses: Object.fromEntries(ids.map((id) => [id, "waiting"])) }));
+    await waitFor(() => expect(reuse).toHaveBeenCalledTimes(1));
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    expect(reuse).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    expect(reuse).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not start another readiness request while one is in flight", async () => {
+    const { reuse } = setup(() => new Promise(() => {}));
+    await waitFor(() => expect(reuse).toHaveBeenCalledTimes(1));
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(35_000); });
+    expect(reuse).toHaveBeenCalledTimes(1);
+  });
+
+  it("polls sync status every 10 seconds while readiness is pending", async () => {
+    const { status } = setup(async (ids) => ({ statuses: Object.fromEntries(ids.map((id) => [id, "waiting"])) }));
+    await waitFor(() => expect(status).toHaveBeenCalledTimes(1));
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(9_000); });
+    expect(status).toHaveBeenCalledTimes(1);
+    await act(async () => { await vi.advanceTimersByTimeAsync(1_500); });
+    expect(status).toHaveBeenCalledTimes(2);
   });
 });

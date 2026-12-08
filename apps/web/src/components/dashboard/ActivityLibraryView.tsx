@@ -13,7 +13,7 @@ import { loadActivityLibrarySelection, saveActivityLibrarySelection } from "./ac
 
 const PAGE_SIZE = 50;
 const REUSE_BATCH_SIZE = 200;
-const POLL_INTERVAL = 3000;
+const POLL_INTERVAL = 10_000;
 const MAX_MANUAL_SYNC_RESET_TIMER_MS = 86_400_000;
 const MANUAL_SYNC_RESET_BUFFER_MS = 1_000;
 const MANUAL_SYNC_RESET_RETRY_MS = 5_000;
