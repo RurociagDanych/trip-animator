@@ -32,6 +32,7 @@ def test_build_s3_store_passes_the_config_to_boto3(
     calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
 
     def fake_boto_client(*args: Any, **kwargs: Any) -> object:
+        kwargs.pop("config")
         calls.append((args, kwargs))
         return object()
 

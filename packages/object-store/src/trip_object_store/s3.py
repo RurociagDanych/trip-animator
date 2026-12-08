@@ -29,6 +29,11 @@ DEFAULT_TRANSFER_CONFIG = TransferConfig(
 )
 
 
+# botocore defaults (60 s timeouts, up to 5 attempts) let one hung read run for minutes. The
+# longest expected object is a few MB of bronze JSON, so 30 s per read with 3 attempts is ample.
+DEFAULT_BOTOCORE_CONFIG = Config(connect_timeout=5, read_timeout=30, retries={"max_attempts": 3})
+
+
 def is_not_found_error(exc: ClientError) -> bool:
     """Return whether a boto3 error means the object is missing.
 
@@ -111,11 +116,9 @@ class S3ObjectStore:
                 )
             self.client: Any = client
             return
-        extra: dict[str, Any] = {}
+        extra: dict[str, Any] = {"config": botocore_config or DEFAULT_BOTOCORE_CONFIG}
         if token is not None:
             extra["aws_session_token"] = token
-        if botocore_config is not None:
-            extra["config"] = botocore_config
         self.client = boto3.client(
             "s3",
             endpoint_url=endpoint,
