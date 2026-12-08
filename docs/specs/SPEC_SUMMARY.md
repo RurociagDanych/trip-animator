@@ -23,6 +23,7 @@ Sections:
 - A detailed spec may live in `docs/specs/` only while its feature is being built. It is temporary working material.
 - The PR that completes the feature folds the spec into one section of this file (a few bullets) and deletes the original.
 - Decisions settled while grilling a plan go directly into this file. There are no ADR files and no `docs/decisions/` directory.
+- A section for a decision recorded before its feature exists starts with `Status: planned`. The PR that ships the feature updates the status and checks the bullets against the code.
 - A changed decision is edited in place with a short dated "Revised YYYY-MM-DD" bullet that keeps the reason.
 
 ## Activity Library
@@ -68,6 +69,7 @@ Status: partly shipped. Hiking, cycling and MTB overlays, the build CLI, the Air
 - The build is an operator-triggered DAG: no schedule, `max_active_runs=1`, its own one-slot pool. The CLI refuses to start with less than 24 GiB free (`MARKED_TRAILS_MIN_FREE_BYTES`). The Europe extract is processed one country at a time because it does not fit on the VPS.
 - Revised 2026-11-28: the first full Europe build on the VPS was disk-bound (15% of the ways after 2 h 38 min), so an optional ECS Fargate backend (`MARKED_TRAILS_BUILD_BACKEND=fargate`) was added. The VPS stays the default and the rollback path.
 - Publication: one immutable prefix per build plus a `current.json` pointer. A build replaces the pointer only if it is at most 1 GiB and its size and counts are within 20% of the previous build. At most two builds are kept. A render pins the build id at enqueue and falls back to the current build when the pinned one is gone.
+- Hosting: builds live in a private S3 bucket in us-east-1 behind CloudFront, read by the editor and by the render Lambdas, because Lambda cannot reach a path on the VPS and S3 keeps tile traffic off the VPS. Serving through Caddy or the RustFS bucket was rejected.
 - Without `MARKED_TRAILS_BASE_URL` or a usable build the toggles are disabled and renders still succeed. Russia and areas outside the Geofabrik `europe` children are not covered.
 
 ## Observability
@@ -78,6 +80,7 @@ Status: shipped as an optional stack, off by default (`OBSERVABILITY_ENABLED=fal
 - The application must keep working when monitoring is down. Missing or stale signals show as unknown, never as zero or healthy.
 - No alert rules and no notifications. Dashboards, checks and logs are viewed on demand.
 - Retention is 7 days of logs (`168h`) and 15 days of metrics. Observability history is not backed up.
+- An optional synthetic editor-startup check runs in Chromium (`infra/observability/editor-probe.py`). `/metrics` is answered with 403 at Caddy; `METRICS_TOKEN` must be set before `apply-observability.sh` enables the stack.
 - Alloy reads container logs over a read-only Docker socket mounted only on the `alloy` container, and promotes only low-cardinality labels. Per-job fields stay in the JSON body.
 - One flag in `.env` controls it, applied through `infra/scripts/apply-observability.sh`; disabling stops only monitoring and keeps its data.
 
@@ -85,10 +88,10 @@ Status: shipped as an optional stack, off by default (`OBSERVABILITY_ENABLED=fal
 
 Status: shipped.
 
-- Registration is open (`REGISTRATION_ENABLED`, default true) with mandatory email verification, uniform anti-enumeration responses, async SMTP and optional Cloudflare Turnstile. Google OIDC sign-in is optional and links to an existing account only when both emails are verified.
+- Registration is open (`REGISTRATION_ENABLED`, default true) with mandatory email verification, uniform anti-enumeration responses, async SMTP and optional Cloudflare Turnstile. Google OIDC sign-in is optional and links to an existing account only when both emails are verified. Public `/privacy` and `/terms` pages exist (`router.tsx`).
 - Users can delete their own account (`DELETE /api/v1/auth/me`), which also purges their stored objects.
 - Local Export stays free and unlimited. Server Render is paid in Render Credits, granted through operator vouchers (`trip-api` CLI) into an append-only ledger. There is no payment gateway and no admin UI.
-- Price is proportional to pixel-frames: 1920x1080 at 30 fps for 60 s costs 100 credits, with a minimum of 10 and a 1.5 factor for 3D terrain. Failures refund idempotently; a cache hit costs 0; an insufficient balance returns 402.
+- Price is proportional to pixel-frames: 1920x1080 at 30 fps for 60 s of film costs 100 credits, with a minimum of 10 and a 1.5 factor for 3D terrain. Failures refund idempotently; a cache hit costs 0; an insufficient balance returns 402.
 - Quotas: `MAX_PROJECTS_PER_USER=25`, `MAX_STAGES_PER_PROJECT=30`, `MAX_ACTIVE_RENDERS_PER_USER=1`. Server Render caps: `SERVER_RENDER_MAX_DURATION_S=120.0`, `SERVER_RENDER_MAX_FPS_LOCAL=30`, `SERVER_RENDER_MAX_FPS_REMOTE=60`.
 - `RENDER_REMOTE_MAX_INFLIGHT=3` bounds concurrent remote renders; pair it with `reserved_concurrent_executions = 24` in the standalone Terraform root.
 
