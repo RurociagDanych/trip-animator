@@ -45,6 +45,7 @@ from trip_api.schemas import (
 )
 from trip_api.services import write_audit_event
 from trip_api.vault_sync import (
+    FullBackfillNotNeededError,
     ManualSyncBudgetExceededError,
     backfill_user_stages_to_vault,
     build_vault_sync_status,
@@ -627,6 +628,8 @@ def sync_strava_vault(
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FullBackfillNotNeededError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ManualSyncBudgetExceededError as exc:
         raise HTTPException(
             status_code=429,

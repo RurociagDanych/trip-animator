@@ -112,6 +112,15 @@ class ManualSyncBudgetSnapshot:
     retry_after_seconds: int | None
 
 
+class FullBackfillNotNeededError(Exception):
+    """Raised when a manual full re-scan is requested but Strava history is already complete."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Strava history is already complete; incremental sync and webhooks keep it current."
+        )
+
+
 class ManualSyncBudgetExceededError(RuntimeError):
     """Raised when a user exhausts the rolling manual Strava sync budget."""
 
@@ -1396,6 +1405,15 @@ def _enqueue_strava_vault_sync_locked(
         state = VaultSyncState(user_id=user_id, provider="strava")
         db.add(state)
 
+    resume_cursor = (
+        state.backfill_cursor_before_epoch
+        if resolved_mode == "full_backfill"
+        and before_epoch is None
+        and state.status == "failed"
+        and state.mode == "full_backfill"
+        and state.backfill_completed_at is None
+        else None
+    )
     state.mode = resolved_mode
     state.status = "queued"
     state.phase = "discovering_pages"
@@ -1415,9 +1433,12 @@ def _enqueue_strava_vault_sync_locked(
 
     if resolved_mode == "full_backfill":
         state.backfill_completed_at = None
-        state.backfill_cursor_before_epoch = (
-            before_epoch if before_epoch is not None else int(current_time.timestamp())
-        )
+        if resume_cursor is not None:
+            state.backfill_cursor_before_epoch = resume_cursor
+        else:
+            state.backfill_cursor_before_epoch = (
+                before_epoch if before_epoch is not None else int(current_time.timestamp())
+            )
         state.incremental_after_epoch = after_epoch
     else:
         resolved_after = after_epoch
@@ -1483,6 +1504,15 @@ def start_or_resume_strava_vault_sync_with_result(
     if state is not None and state.status in {"queued", "running", "rate_limited"}:
         db.rollback()
         return state, False
+
+    if (
+        charge_manual_budget
+        and mode in {"full", "full_backfill"}
+        and state is not None
+        and state.backfill_completed_at is not None
+    ):
+        db.rollback()
+        raise FullBackfillNotNeededError
 
     if charge_manual_budget:
         budget = compute_manual_sync_budget(db, settings, user_id=user_id, now=current_time)

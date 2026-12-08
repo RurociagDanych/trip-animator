@@ -12,7 +12,7 @@ import httpx
 import pytest
 from alembic import command as alembic_command
 from alembic.config import Config as AlembicConfig
-from sqlalchemy import inspect, select, text
+from sqlalchemy import func, inspect, select, text
 from trip_api.cli import run_process_ingest_jobs
 from trip_api.db import (
     AuditEvent,
@@ -1592,7 +1592,7 @@ def test_manual_sync_budget_rolling_window_modes_pruning_and_429(
         )
         db.commit()
 
-        for offset_min, mode in [(0, "incremental"), (10, "full"), (20, "full_backfill")]:
+        for offset_min, mode in [(0, "incremental"), (10, "incremental"), (20, "incremental")]:
             now = t0 + timedelta(minutes=offset_min)
             state = start_or_resume_strava_vault_sync(
                 db,
@@ -2365,6 +2365,97 @@ def test_login_sync_promotes_completed_state_without_backfill_to_full_backfill(
         assert state is not None
         assert state.status == "queued"
         assert state.mode == "full_backfill"
+
+
+def _overwrite_sync_state(h: AppHarness, user_id: uuid.UUID, **fields: Any) -> None:
+    with h.session_factory() as db:
+        state = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user_id))
+        assert state is not None
+        for name, value in fields.items():
+            setattr(state, name, value)
+        db.commit()
+
+
+@pytest.mark.parametrize("mode", ["full", "full_backfill"])
+def test_manual_full_rescan_is_rejected_and_not_charged_once_history_is_complete(
+    make_harness: HarnessFactory,
+    mode: str,
+) -> None:
+    h = make_harness()
+    user = h.create_user(f"complete-{mode}@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="590001")
+    client, csrf = h.login_client(f"complete-{mode}@example.com")
+    t0 = datetime.now(UTC) - timedelta(days=2)
+    _overwrite_sync_state(
+        h,
+        user.id,
+        status="completed",
+        phase="completed",
+        mode="full_backfill",
+        backfill_completed_at=t0,
+        last_completed_at=t0,
+    )
+
+    response = client.post(
+        "/api/v1/vault/sync/strava", json={"mode": mode}, headers={"X-CSRF-Token": csrf}
+    )
+
+    assert response.status_code == 409, response.text
+    assert "history" in response.json()["detail"].lower()
+    with h.session_factory() as db:
+        state = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert state is not None
+        assert state.status == "completed"
+        assert state.backfill_completed_at is not None
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(VaultManualSyncCharge)
+                .where(VaultManualSyncCharge.user_id == user.id)
+            )
+            == 0
+        )
+
+
+@pytest.mark.parametrize("mode", ["incremental", "full_backfill"])
+def test_manual_retry_of_a_failed_backfill_resumes_from_the_stored_cursor(
+    make_harness: HarnessFactory,
+    mode: str,
+) -> None:
+    h = make_harness()
+    user = h.create_user(f"resume-{mode}@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="590002")
+    client, csrf = h.login_client(f"resume-{mode}@example.com")
+    _overwrite_sync_state(
+        h,
+        user.id,
+        status="failed",
+        phase="failed",
+        mode="full_backfill",
+        backfill_completed_at=None,
+        backfill_cursor_before_epoch=1_600_000_000,
+        last_failed_at=datetime.now(UTC) - timedelta(hours=1),
+    )
+
+    response = client.post(
+        "/api/v1/vault/sync/strava", json={"mode": mode}, headers={"X-CSRF-Token": csrf}
+    )
+
+    assert response.status_code == 202, response.text
+    with h.session_factory() as db:
+        state = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert state is not None
+        assert state.status == "queued"
+        assert state.mode == "full_backfill"
+        assert state.backfill_cursor_before_epoch == 1_600_000_000
+        assert (
+            db.scalar(
+                select(func.count())
+                .select_from(VaultManualSyncCharge)
+                .where(VaultManualSyncCharge.user_id == user.id)
+            )
+            == 1
+        )
 
 
 def test_lazy_athlete_gear_fetch_malformed_json_does_not_fail_sync(
