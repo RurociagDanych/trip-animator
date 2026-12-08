@@ -53,6 +53,7 @@ from trip_api.rate_limit import check_rate_limit
 from trip_api.security import encrypt_secret, hash_password
 from trip_api.vault_sync import (
     _lock_user_vault_sync_state,
+    enqueue_login_strava_vault_sync,
     process_pending_vault_syncs,
     start_or_resume_strava_vault_sync_with_result,
     upsert_strava_activity_to_vault,
@@ -2862,3 +2863,47 @@ def test_postgres_plain_user_update_is_not_blocked_while_manual_sync_waits_on_st
         worker.close()
         manual.join(20)
     assert update_error is None
+
+
+def test_postgres_login_sync_does_not_wait_on_an_uncommitted_state_row_insert(
+    pg_app_factory: Any,
+) -> None:
+    _app, settings, engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-login-insert@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900005")
+
+    holder = engine.connect()
+    tx = holder.begin()
+    holder.execute(
+        text(
+            "INSERT INTO vault_sync_states (id, user_id, provider, status, phase, mode,"
+            " vault_version, current_page, total_scanned, total_upserted,"
+            " total_skipped_existing, total_skipped_no_gps, total_failed,"
+            " tiles_computed_count, retry_count)"
+            " VALUES (gen_random_uuid(), :u, 'strava', 'idle', 'idle', 'incremental', 2,"
+            " 0, 0, 0, 0, 0, 0, 0, 0)"
+        ),
+        {"u": user.id},
+    )
+    result: dict[str, Any] = {}
+
+    def _login() -> None:
+        with sf() as db:
+            started = time.monotonic()
+            result["enqueued"] = enqueue_login_strava_vault_sync(db, settings, user_id=user.id)
+            result["elapsed"] = time.monotonic() - started
+            result["lock_timeout"] = db.execute(text("SHOW lock_timeout")).scalar()
+
+    login = Thread(target=_login)
+    login.start()
+    try:
+        login.join(5)
+        finished_while_locked = not login.is_alive()
+    finally:
+        tx.rollback()
+        holder.close()
+        login.join(15)
+    assert finished_while_locked
+    assert result["enqueued"] is False
+    assert result["elapsed"] < 1.0
+    assert result["lock_timeout"] == "0"

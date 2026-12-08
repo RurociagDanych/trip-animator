@@ -1597,6 +1597,9 @@ def enqueue_login_strava_vault_sync(
     """Best-effort enqueue of a Strava Vault sync on explicit login (no manual charge)."""
     current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
     try:
+        if db.get_bind().dialect.name == "postgresql":
+            # An uncommitted first-row insert by another writer is only visible as a wait.
+            db.execute(text("SET LOCAL lock_timeout = '200ms'"))
         conn = db.scalar(
             select(OAuthConnection).where(
                 OAuthConnection.user_id == user_id,
@@ -1662,6 +1665,9 @@ def enqueue_login_strava_vault_sync(
     except Exception as exc:
         with contextlib.suppress(Exception):
             db.rollback()
+        if getattr(getattr(exc, "orig", None), "sqlstate", None) == "55P03":
+            logger.info("Login Strava sync skipped: lock timeout on the vault sync row")
+            return False
         logger.warning("Best-effort login Strava sync enqueue failed (%s)", type(exc).__name__)
         return False
 
