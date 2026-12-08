@@ -41,6 +41,8 @@ from trip_api.db import (
     Stage,
     User,
     VaultActivity,
+    VaultGear,
+    VaultManualSyncCharge,
     VaultSyncState,
     create_db_engine,
     create_session_factory,
@@ -49,7 +51,13 @@ from trip_api.ingest import process_pending_ingest_jobs
 from trip_api.main import create_app
 from trip_api.rate_limit import check_rate_limit
 from trip_api.security import encrypt_secret, hash_password
-from trip_api.vault_sync import upsert_strava_activity_to_vault
+from trip_api.vault_sync import (
+    _lock_user_vault_sync_state,
+    enqueue_login_strava_vault_sync,
+    process_pending_vault_syncs,
+    start_or_resume_strava_vault_sync_with_result,
+    upsert_strava_activity_to_vault,
+)
 from trip_object_store import LocalObjectStore
 from trip_telemetry import build_silver_dataframe, parse_track_bytes
 
@@ -241,6 +249,7 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
         "vault_activity_tiles",
         "vault_sync_states",
         "vault_gears",
+        "vault_manual_sync_charges",
         "library_views",
     }
 
@@ -307,9 +316,12 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
             "credit_voucher_redemptions",
             "credit_ledger_entries",
         } <= set(insp_reup.get_table_names())
+        assert {"last_completed_at", "last_failed_at"} <= {
+            c["name"] for c in insp_reup.get_columns("vault_sync_states")
+        }
         with engine_reup.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0019_silver_replay_dead_letter"
+            assert ver == "0020_strava_sync_budget"
     finally:
         engine_reup.dispose()
 
@@ -2134,3 +2146,764 @@ def test_postgres_rename_patch_and_replay_dead_letter_do_not_deadlock(
     renamer.join(30)
 
     assert outcomes == {"replay": "dead_lettered", "patch": 200}
+
+
+def _seed_pg_strava_oauth(
+    sf: sessionmaker[Session],
+    settings: Settings,
+    user_id: uuid.UUID,
+    *,
+    athlete_id: str,
+) -> None:
+    key = settings.decoded_encryption_key
+    aad = f"oauth:{user_id}:strava".encode()
+    with sf() as db:
+        db.add(
+            OAuthConnection(
+                user_id=user_id,
+                provider="strava",
+                external_athlete_id=athlete_id,
+                access_token_enc=encrypt_secret("pg-strava-access", key, aad=aad),
+                refresh_token_enc=encrypt_secret("pg-strava-refresh", key, aad=aad),
+                expires_at=datetime.now(UTC) + timedelta(hours=6),
+                scope="read,activity:read_all",
+            )
+        )
+        db.commit()
+
+
+def test_postgres_alembic_0020_backfills_completion_and_failure_timestamps(
+    pg_temp_db_url: str,
+) -> None:
+    cfg = _make_alembic_config(pg_temp_db_url)
+    command.upgrade(cfg, "0019_silver_replay_dead_letter")
+
+    completed_user_id = uuid.uuid4()
+    failed_user_id = uuid.uuid4()
+    idle_user_id = uuid.uuid4()
+    completed_state_id = uuid.uuid4()
+    failed_state_id = uuid.uuid4()
+    idle_state_id = uuid.uuid4()
+
+    engine_pre = create_db_engine(pg_temp_db_url)
+    try:
+        with engine_pre.begin() as conn:
+            for uid, email in [
+                (completed_user_id, "pg-completed@example.com"),
+                (failed_user_id, "pg-failed@example.com"),
+                (idle_user_id, "pg-idle@example.com"),
+            ]:
+                conn.execute(
+                    text(
+                        "INSERT INTO users (id, email, display_name, is_active) "
+                        "VALUES (:id, :email, 'PG Test User', TRUE)"
+                    ),
+                    {"id": uid, "email": email},
+                )
+            conn.execute(
+                text(
+                    "INSERT INTO vault_sync_states "
+                    "(id, user_id, provider, status, phase, mode, last_synced_at, "
+                    "backfill_completed_at, updated_at) "
+                    "VALUES (:id, :uid, 'strava', 'completed', 'completed', 'incremental', "
+                    "'2026-07-01T10:00:00Z', '2026-06-01T08:00:00Z', '2026-07-05T12:00:00Z')"
+                ),
+                {"id": completed_state_id, "uid": completed_user_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO vault_sync_states "
+                    "(id, user_id, provider, status, phase, mode, started_at, updated_at) "
+                    "VALUES (:id, :uid, 'strava', 'failed', 'failed', 'incremental', "
+                    "'2026-07-02T09:00:00Z', '2026-07-06T15:00:00Z')"
+                ),
+                {"id": failed_state_id, "uid": failed_user_id},
+            )
+            conn.execute(
+                text(
+                    "INSERT INTO vault_sync_states "
+                    "(id, user_id, provider, status, phase, mode, updated_at) "
+                    "VALUES (:id, :uid, 'strava', 'idle', 'idle', 'incremental', "
+                    "'2026-07-03T11:00:00Z')"
+                ),
+                {"id": idle_state_id, "uid": idle_user_id},
+            )
+    finally:
+        engine_pre.dispose()
+
+    command.upgrade(cfg, "0020_strava_sync_budget")
+    command.check(cfg)
+
+    engine_post = create_db_engine(pg_temp_db_url)
+    try:
+        with engine_post.connect() as conn:
+            rows = {
+                row[0]: (row[1], row[2])
+                for row in conn.execute(
+                    text("SELECT id, last_completed_at, last_failed_at FROM vault_sync_states")
+                ).all()
+            }
+            assert rows[completed_state_id] == (datetime(2026, 7, 1, 10, 0, tzinfo=UTC), None)
+            assert rows[failed_state_id] == (None, datetime(2026, 7, 2, 9, 0, tzinfo=UTC))
+            assert rows[idle_state_id] == (None, None)
+    finally:
+        engine_post.dispose()
+
+
+def test_postgres_parallel_first_time_manual_sync_creates_single_state_and_charge(
+    pg_app_factory: Any,
+) -> None:
+    app, settings, _engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-first-manual-sync@example.com")
+    client, csrf = _login_pg_client(app, "pg-first-manual-sync@example.com")
+    cookies = dict(client.cookies)
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="700001")
+
+    workers = 8
+    barrier = Barrier(workers)
+
+    def _enqueue(_idx: int) -> tuple[int, dict[str, Any]]:
+        c = TestClient(app, cookies=cookies)
+        barrier.wait(timeout=10.0)
+        resp = c.post(
+            "/api/v1/vault/sync/strava",
+            json={"mode": "incremental"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        return int(resp.status_code), dict(resp.json())
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        results = list(pool.map(_enqueue, range(workers)))
+
+    assert all(code == 202 for code, _ in results), results
+    assert all(body["mode"] == "full_backfill" for _, body in results), results
+    assert all(body["manual_sync_remaining"] == 2 for _, body in results), results
+
+    with sf() as db:
+        states = list(
+            db.scalars(select(VaultSyncState).where(VaultSyncState.user_id == user.id)).all()
+        )
+        charges = list(
+            db.scalars(
+                select(VaultManualSyncCharge).where(VaultManualSyncCharge.user_id == user.id)
+            ).all()
+        )
+        assert len(states) == 1
+        assert states[0].mode == "full_backfill"
+        assert states[0].status == "queued"
+        assert len(charges) == 1
+
+
+def test_postgres_parallel_manual_sync_budget_ceiling_never_exceeds_limit(
+    pg_app_factory: Any,
+) -> None:
+    limit = 3
+    app, settings, _engine, sf, _store = pg_app_factory(strava_manual_sync_limit=limit)
+    user = _create_pg_user(sf, "pg-budget-ceiling@example.com")
+    client, csrf = _login_pg_client(app, "pg-budget-ceiling@example.com")
+    cookies = dict(client.cookies)
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="700002")
+
+    now = datetime.now(UTC)
+    with sf() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="full_backfill",
+                backfill_completed_at=now - timedelta(days=1),
+                last_completed_at=now - timedelta(days=1),
+                last_synced_at=now - timedelta(days=1),
+            )
+        )
+        for sec in (120, 60):
+            db.add(VaultManualSyncCharge(user_id=user.id, created_at=now - timedelta(seconds=sec)))
+        db.commit()
+
+    workers = 6
+    barrier_last_slot = Barrier(workers)
+
+    def _hit_last_slot(_idx: int) -> tuple[int, int | None]:
+        c = TestClient(app, cookies=cookies)
+        barrier_last_slot.wait(timeout=10.0)
+        resp = c.post(
+            "/api/v1/vault/sync/strava",
+            json={"mode": "incremental"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        retry_after = int(resp.headers["Retry-After"]) if "Retry-After" in resp.headers else None
+        return int(resp.status_code), retry_after
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        last_slot_results = list(pool.map(_hit_last_slot, range(workers)))
+
+    assert all(code == 202 for code, _ in last_slot_results), last_slot_results
+    with sf() as db:
+        charge_count = db.scalar(
+            select(func.count())
+            .select_from(VaultManualSyncCharge)
+            .where(VaultManualSyncCharge.user_id == user.id)
+        )
+        assert charge_count == limit
+        state = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert state is not None
+        state.status = "completed"
+        state.phase = "completed"
+        db.commit()
+
+    barrier_exhausted = Barrier(workers)
+
+    def _hit_exhausted(_idx: int) -> tuple[int, int | None]:
+        c = TestClient(app, cookies=cookies)
+        barrier_exhausted.wait(timeout=10.0)
+        resp = c.post(
+            "/api/v1/vault/sync/strava",
+            json={"mode": "incremental"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        retry_after = int(resp.headers["Retry-After"]) if "Retry-After" in resp.headers else None
+        return int(resp.status_code), retry_after
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        exhausted_results = list(pool.map(_hit_exhausted, range(workers)))
+
+    assert all(code == 429 for code, _ in exhausted_results), exhausted_results
+    assert all(ra is not None and ra >= 1 for _, ra in exhausted_results), exhausted_results
+    with sf() as db:
+        final_charges = db.scalar(
+            select(func.count())
+            .select_from(VaultManualSyncCharge)
+            .where(VaultManualSyncCharge.user_id == user.id)
+        )
+        assert final_charges == limit
+
+
+def test_postgres_manual_sync_budget_cross_user_isolation_under_concurrency(
+    pg_app_factory: Any,
+) -> None:
+    app, settings, _engine, sf, _store = pg_app_factory(strava_manual_sync_limit=3)
+    user_a = _create_pg_user(sf, "pg-iso-a@example.com")
+    user_b = _create_pg_user(sf, "pg-iso-b@example.com")
+    client_a, csrf_a = _login_pg_client(app, "pg-iso-a@example.com")
+    client_b, csrf_b = _login_pg_client(app, "pg-iso-b@example.com")
+    cookies_a = dict(client_a.cookies)
+    cookies_b = dict(client_b.cookies)
+    _seed_pg_strava_oauth(sf, settings, user_a.id, athlete_id="700003")
+    _seed_pg_strava_oauth(sf, settings, user_b.id, athlete_id="700004")
+
+    now = datetime.now(UTC)
+    with sf() as db:
+        for uid in (user_a.id, user_b.id):
+            db.add(
+                VaultSyncState(
+                    user_id=uid,
+                    provider="strava",
+                    status="completed",
+                    phase="completed",
+                    mode="full_backfill",
+                    backfill_completed_at=now - timedelta(days=1),
+                    last_completed_at=now - timedelta(days=1),
+                    last_synced_at=now - timedelta(days=1),
+                )
+            )
+        for sec in (180, 120, 60):
+            db.add(
+                VaultManualSyncCharge(user_id=user_a.id, created_at=now - timedelta(seconds=sec))
+            )
+        db.commit()
+
+    barrier = Barrier(8)
+
+    def _hit(target: str) -> tuple[str, int, int | None]:
+        cookies, csrf = (cookies_a, csrf_a) if target == "a" else (cookies_b, csrf_b)
+        c = TestClient(app, cookies=cookies)
+        barrier.wait(timeout=10.0)
+        resp = c.post(
+            "/api/v1/vault/sync/strava",
+            json={"mode": "incremental"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        retry_after = int(resp.headers["Retry-After"]) if "Retry-After" in resp.headers else None
+        return target, int(resp.status_code), retry_after
+
+    targets = ["a", "a", "a", "a", "b", "b", "b", "b"]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(_hit, targets))
+
+    a_outcomes = [(code, ra) for who, code, ra in outcomes if who == "a"]
+    b_outcomes = [(code, ra) for who, code, ra in outcomes if who == "b"]
+    assert all(code == 429 and ra is not None and ra >= 1 for code, ra in a_outcomes), a_outcomes
+    assert all(code == 202 for code, _ in b_outcomes), b_outcomes
+
+    with sf() as db:
+        charges_a = db.scalar(
+            select(func.count())
+            .select_from(VaultManualSyncCharge)
+            .where(VaultManualSyncCharge.user_id == user_a.id)
+        )
+        charges_b = db.scalar(
+            select(func.count())
+            .select_from(VaultManualSyncCharge)
+            .where(VaultManualSyncCharge.user_id == user_b.id)
+        )
+        state_b = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user_b.id))
+        assert charges_a == 3
+        assert charges_b == 1
+        assert state_b is not None and state_b.status == "queued"
+
+
+def test_postgres_login_sync_vs_manual_sync_race_on_uninitialized_state(
+    pg_app_factory: Any,
+) -> None:
+    app, settings, _engine, sf, _store = pg_app_factory()
+    email = "pg-login-vs-manual@example.com"
+    user = _create_pg_user(sf, email)
+    client, csrf = _login_pg_client(app, email)
+    cookies = dict(client.cookies)
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="700005")
+
+    barrier = Barrier(2)
+
+    def _run_login() -> int:
+        c = TestClient(app)
+        barrier.wait(timeout=10.0)
+        resp = c.post("/api/v1/auth/login", json={"email": email, "password": _DEFAULT_PW})
+        return int(resp.status_code)
+
+    def _run_manual() -> int:
+        c = TestClient(app, cookies=cookies)
+        barrier.wait(timeout=10.0)
+        resp = c.post(
+            "/api/v1/vault/sync/strava",
+            json={"mode": "incremental"},
+            headers={"X-CSRF-Token": csrf},
+        )
+        return int(resp.status_code)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_login = pool.submit(_run_login)
+        fut_manual = pool.submit(_run_manual)
+        login_status = fut_login.result(timeout=15.0)
+        manual_status = fut_manual.result(timeout=15.0)
+
+    assert login_status == 200
+    assert manual_status == 202
+
+    with sf() as db:
+        states = list(
+            db.scalars(select(VaultSyncState).where(VaultSyncState.user_id == user.id)).all()
+        )
+        charge_count = db.scalar(
+            select(func.count())
+            .select_from(VaultManualSyncCharge)
+            .where(VaultManualSyncCharge.user_id == user.id)
+        )
+        assert len(states) == 1
+        assert states[0].mode == "full_backfill"
+        assert states[0].status == "queued"
+        assert charge_count in {0, 1}
+
+
+def test_postgres_concurrent_dev_login_with_strava_connected_enqueues_single_backfill(
+    pg_app_factory: Any,
+) -> None:
+    app, settings, _engine, sf, _store = pg_app_factory(
+        app_env="development",
+        dev_auth_enabled=True,
+    )
+
+    with TestClient(app) as bootstrap_client:
+        bootstrap_resp = bootstrap_client.post("/api/v1/auth/dev-login")
+        assert bootstrap_resp.status_code == 200
+        dev_user_id = uuid.UUID(bootstrap_resp.json()["user"]["id"])
+
+    _seed_pg_strava_oauth(sf, settings, dev_user_id, athlete_id="700006")
+
+    workers = 5
+    barrier = Barrier(workers)
+
+    def _hit_dev_login(_idx: int) -> int:
+        c = TestClient(app)
+        barrier.wait(timeout=10.0)
+        resp = c.post("/api/v1/auth/dev-login")
+        return int(resp.status_code)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        statuses = list(pool.map(_hit_dev_login, range(workers)))
+
+    assert statuses == [200] * workers
+
+    with sf() as db:
+        states = list(
+            db.scalars(select(VaultSyncState).where(VaultSyncState.user_id == dev_user_id)).all()
+        )
+        charge_count = db.scalar(
+            select(func.count())
+            .select_from(VaultManualSyncCharge)
+            .where(VaultManualSyncCharge.user_id == dev_user_id)
+        )
+        assert len(states) == 1
+        assert states[0].mode == "full_backfill"
+        assert states[0].status == "queued"
+        assert charge_count == 0
+
+
+def test_postgres_lazy_athlete_gear_fetch_holds_no_row_lock_during_http(
+    pg_app_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_public_getaddrinfo)
+    _app, settings, _engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-lazy-gear-lockfree@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="700007")
+
+    now = datetime.now(UTC)
+    with sf() as db:
+        state = VaultSyncState(
+            user_id=user.id,
+            provider="strava",
+            status="queued",
+            phase="importing_activities",
+            mode="incremental",
+            backfill_completed_at=now - timedelta(days=1),
+            last_completed_at=now - timedelta(days=1),
+            last_synced_at=now - timedelta(days=1),
+            incremental_after_epoch=int((now - timedelta(hours=2)).timestamp()),
+        )
+        db.add(state)
+        db.commit()
+        state_id = state.id
+
+    athlete_http_entered = Event()
+    athlete_http_release = Event()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v3/athlete/activities":
+            return httpx.Response(
+                200,
+                json=[
+                    {
+                        "id": 987654321,
+                        "name": "Lazy Gear PG Ride",
+                        "sport_type": "Ride",
+                        "type": "Ride",
+                        "start_date": (now - timedelta(minutes=30))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "start_date_local": (now - timedelta(minutes=30))
+                        .replace(tzinfo=None)
+                        .isoformat()
+                        + "Z",
+                        "utc_offset": 0,
+                        "distance": 12000.0,
+                        "moving_time": 1800,
+                        "elapsed_time": 1850,
+                        "total_elevation_gain": 150.0,
+                        "gear_id": "b-lazy-pg",
+                        "map": {"summary_polyline": "_p~iF~ps|U_ulLnnqC_mqNvxq`@"},
+                        "start_latlng": [38.5, -120.2],
+                        "end_latlng": [43.252, -126.453],
+                    }
+                ],
+            )
+        if request.url.path == "/api/v3/athlete":
+            athlete_http_entered.set()
+            assert athlete_http_release.wait(timeout=10.0)
+            return httpx.Response(
+                200,
+                json={
+                    "id": 700007,
+                    "bikes": [{"id": "b-lazy-pg", "name": "PG Lazy Bike", "distance": 500.0}],
+                    "shoes": [],
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+
+    def _run_sync() -> dict[str, int]:
+        with sf() as worker_db:
+            return process_pending_vault_syncs(
+                worker_db,
+                settings,
+                http_client_factory=lambda: httpx.Client(
+                    transport=transport, follow_redirects=False
+                ),
+                now=now,
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        sync_future = pool.submit(_run_sync)
+        assert athlete_http_entered.wait(timeout=10.0)
+
+        with sf() as probe_db:
+            locked_id = probe_db.execute(
+                text(
+                    "SELECT id FROM vault_sync_states "
+                    "WHERE user_id = :uid AND provider = 'strava' FOR UPDATE NOWAIT"
+                ),
+                {"uid": user.id},
+            ).scalar_one()
+            assert locked_id == state_id
+            probe_db.rollback()
+
+        athlete_http_release.set()
+        sync_result = sync_future.result(timeout=15.0)
+
+    assert sync_result["completed"] == 1
+    with sf() as db:
+        gear = db.scalar(
+            select(VaultGear).where(
+                VaultGear.user_id == user.id,
+                VaultGear.gear_id == "b-lazy-pg",
+            )
+        )
+        activity = db.scalar(
+            select(VaultActivity).where(
+                VaultActivity.user_id == user.id,
+                VaultActivity.external_activity_id == "987654321",
+            )
+        )
+        assert gear is not None and gear.name == "PG Lazy Bike"
+        assert activity is not None and activity.gear_name == "PG Lazy Bike"
+
+
+def _seed_completed_vault_state(sf: Any, user_id: uuid.UUID) -> None:
+    now = datetime.now(UTC)
+    with sf() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user_id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="incremental",
+                backfill_completed_at=now - timedelta(days=3),
+                last_completed_at=now - timedelta(days=2),
+                last_synced_at=now - timedelta(days=2),
+            )
+        )
+        db.commit()
+
+
+def test_postgres_locked_recheck_sees_state_changed_after_an_unlocked_read(
+    pg_app_factory: Any,
+) -> None:
+    _app, settings, _engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-stale-identity@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900001")
+    _seed_completed_vault_state(sf, user.id)
+
+    with sf() as scheduler_db:
+        seen = scheduler_db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert seen is not None and seen.status == "completed"
+        scheduler_db.commit()
+
+        with sf() as other:
+            row = other.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+            assert row is not None
+            row.status = "running"
+            row.phase = "importing_activities"
+            row.current_page = 5
+            row.total_upserted = 100
+            row.lease_expires_at = datetime.now(UTC) + timedelta(minutes=10)
+            other.commit()
+
+        _state, enqueued = start_or_resume_strava_vault_sync_with_result(
+            scheduler_db, settings, user_id=user.id, mode="incremental"
+        )
+
+    with sf() as db:
+        final = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert final is not None
+        assert enqueued is False
+        assert final.status == "running"
+        assert final.current_page == 5
+        assert final.total_upserted == 100
+        assert final.lease_expires_at is not None
+
+
+def test_postgres_manual_sync_charge_and_account_delete_lock_in_the_same_order(
+    pg_app_factory: Any,
+) -> None:
+    _app, settings, _engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-sync-vs-delete@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900003")
+    _seed_completed_vault_state(sf, user.id)
+
+    errors: dict[str, str] = {}
+    manual_locked = Event()
+    delete_started = Event()
+
+    def _manual() -> None:
+        with sf() as db:
+            try:
+                _lock_user_vault_sync_state(db, user.id)
+                manual_locked.set()
+                assert delete_started.wait(10)
+                time.sleep(0.5)
+                db.add(VaultManualSyncCharge(user_id=user.id, created_at=datetime.now(UTC)))
+                db.flush()
+                db.commit()
+                errors["manual"] = "ok"
+            except Exception as exc:
+                errors["manual"] = type(exc).__name__ + ": " + str(exc).splitlines()[0]
+                db.rollback()
+
+    def _delete() -> None:
+        assert manual_locked.wait(10)
+        with sf() as db:
+            try:
+                delete_started.set()
+                db.execute(text("SELECT id FROM users WHERE id = :u FOR UPDATE"), {"u": user.id})
+                db.execute(text("DELETE FROM vault_sync_states WHERE user_id = :u"), {"u": user.id})
+                db.commit()
+                errors["delete"] = "ok"
+            except Exception as exc:
+                errors["delete"] = type(exc).__name__ + ": " + str(exc).splitlines()[0]
+                db.rollback()
+
+    manual = Thread(target=_manual)
+    delete = Thread(target=_delete)
+    manual.start()
+    delete.start()
+    manual.join(30)
+    delete.join(30)
+    assert errors == {"manual": "ok", "delete": "ok"}
+
+
+def test_postgres_login_sync_skips_instead_of_waiting_on_a_locked_vault_sync_row(
+    pg_app_factory: Any,
+) -> None:
+    app, settings, engine, sf, _store = pg_app_factory()
+    email = "pg-login-lock@example.com"
+    user = _create_pg_user(sf, email)
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900002")
+    _seed_completed_vault_state(sf, user.id)
+    with sf() as db:
+        row = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert row is not None
+        row.last_completed_at = datetime.now(UTC) - timedelta(days=2)
+        db.commit()
+
+    holder = engine.connect()
+    tx = holder.begin()
+    holder.execute(
+        text("UPDATE vault_sync_states SET vault_version = vault_version + 1 WHERE user_id = :u"),
+        {"u": user.id},
+    )
+    result: dict[str, int] = {}
+
+    def _login() -> None:
+        resp = TestClient(app).post(
+            "/api/v1/auth/login", json={"email": email, "password": _DEFAULT_PW}
+        )
+        result["status"] = resp.status_code
+
+    login = Thread(target=_login)
+    login.start()
+    try:
+        waited = _wait_for_lock_waiter(engine, timeout_s=3.0)
+        login.join(10)
+        finished_while_locked = not login.is_alive()
+    finally:
+        tx.rollback()
+        holder.close()
+        login.join(15)
+    assert not waited
+    assert finished_while_locked
+    assert result["status"] == 200
+    with sf() as db:
+        final = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert final is not None
+        assert final.status == "completed"
+
+
+def test_postgres_plain_user_update_is_not_blocked_while_manual_sync_waits_on_state_row(
+    pg_app_factory: Any,
+) -> None:
+    _app, settings, engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-sync-vs-password@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900004")
+    _seed_completed_vault_state(sf, user.id)
+
+    worker = engine.connect()
+    worker_tx = worker.begin()
+    worker.execute(
+        text("UPDATE vault_sync_states SET total_scanned = total_scanned + 1 WHERE user_id = :u"),
+        {"u": user.id},
+    )
+
+    def _manual() -> None:
+        with sf() as db:
+            start_or_resume_strava_vault_sync_with_result(
+                db, settings, user_id=user.id, mode="incremental", charge_manual_budget=True
+            )
+
+    manual = Thread(target=_manual)
+    manual.start()
+    update_error: str | None = None
+    try:
+        assert _wait_for_lock_waiter(engine, timeout_s=5.0)
+        with engine.connect() as conn:
+            tx = conn.begin()
+            conn.execute(text("SET LOCAL lock_timeout = '1s'"))
+            try:
+                conn.execute(
+                    text("UPDATE users SET password_hash = password_hash WHERE id = :u"),
+                    {"u": user.id},
+                )
+            except Exception as exc:
+                update_error = type(exc).__name__
+            tx.rollback()
+    finally:
+        worker_tx.rollback()
+        worker.close()
+        manual.join(20)
+    assert update_error is None
+
+
+def test_postgres_login_sync_does_not_wait_on_an_uncommitted_state_row_insert(
+    pg_app_factory: Any,
+) -> None:
+    _app, settings, engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-login-insert@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900005")
+
+    holder = engine.connect()
+    tx = holder.begin()
+    holder.execute(
+        text(
+            "INSERT INTO vault_sync_states (id, user_id, provider, status, phase, mode,"
+            " vault_version, current_page, total_scanned, total_upserted,"
+            " total_skipped_existing, total_skipped_no_gps, total_failed,"
+            " tiles_computed_count, retry_count)"
+            " VALUES (gen_random_uuid(), :u, 'strava', 'idle', 'idle', 'incremental', 2,"
+            " 0, 0, 0, 0, 0, 0, 0, 0)"
+        ),
+        {"u": user.id},
+    )
+    result: dict[str, Any] = {}
+
+    def _login() -> None:
+        with sf() as db:
+            started = time.monotonic()
+            result["enqueued"] = enqueue_login_strava_vault_sync(db, settings, user_id=user.id)
+            result["elapsed"] = time.monotonic() - started
+            result["lock_timeout"] = db.execute(text("SHOW lock_timeout")).scalar()
+
+    login = Thread(target=_login)
+    login.start()
+    try:
+        login.join(5)
+        finished_while_locked = not login.is_alive()
+    finally:
+        tx.rollback()
+        holder.close()
+        login.join(15)
+    assert finished_while_locked
+    assert result["enqueued"] is False
+    assert result["elapsed"] < 1.0
+    assert result["lock_timeout"] == "0"

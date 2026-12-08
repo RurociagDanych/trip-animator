@@ -26,6 +26,8 @@ from trip_api.db import (
     User,
     UserIdentity,
     VaultActivity,
+    VaultManualSyncCharge,
+    VaultSyncState,
 )
 from trip_api.library_view import LibraryView
 from trip_api.security import encrypt_secret
@@ -846,6 +848,7 @@ def test_delete_account_cleans_chunked_manifest_remote_backend_and_library_views
 ) -> None:
     harness = make_harness()
     user = harness.create_user("remote-del@example.com", "correct-horse-battery-staple")
+    other_user = harness.create_user("other-keep@example.com", "correct-horse-battery-staple")
 
     cancelled_refs: list[str] = []
     cleaned_job_ids: list[uuid.UUID] = []
@@ -901,6 +904,8 @@ def test_delete_account_cleans_chunked_manifest_remote_backend_and_library_views
                 rules={"sport": ["cycling"]},
             )
         )
+        db.add(VaultManualSyncCharge(user_id=user.id, created_at=datetime.now(UTC)))
+        db.add(VaultManualSyncCharge(user_id=other_user.id, created_at=datetime.now(UTC)))
         db.commit()
 
     harness.store.put_bytes(manifest_key, b"{}")
@@ -926,6 +931,22 @@ def test_delete_account_cleans_chunked_manifest_remote_backend_and_library_views
         harness.store.get_bytes(chunk_key)
     with harness.session_factory() as db:
         assert db.scalars(select(LibraryView).where(LibraryView.user_id == user.id)).all() == []
+        assert (
+            db.scalars(
+                select(VaultManualSyncCharge).where(VaultManualSyncCharge.user_id == user.id)
+            ).all()
+            == []
+        )
+        assert (
+            len(
+                db.scalars(
+                    select(VaultManualSyncCharge).where(
+                        VaultManualSyncCharge.user_id == other_user.id
+                    )
+                ).all()
+            )
+            == 1
+        )
 
 
 def test_delete_account_rejected_when_password_changes_after_verification(
@@ -997,3 +1018,69 @@ def test_delete_account_rejected_when_sessions_revoked_after_verification(
     assert resp.status_code == 401
     with harness.session_factory() as db:
         assert db.get(User, user.id) is not None
+
+
+def test_google_callback_triggers_login_sync_for_connected_strava_user(
+    make_harness: HarnessFactory,
+) -> None:
+    harness = make_harness(**_google_settings_overrides())
+    user = harness.create_user("google-strava@example.com", "correct-horse-battery-staple")
+    enc_material = harness.settings.decoded_encryption_key
+    aad = f"oauth:{user.id}:strava".encode()
+    with harness.session_factory() as db:
+        db.add(
+            OAuthConnection(
+                user_id=user.id,
+                provider="strava",
+                external_athlete_id="610001",
+                access_token_enc=encrypt_secret("demo-access", enc_material, aad=aad),
+                refresh_token_enc=encrypt_secret("demo-refresh", enc_material, aad=aad),
+                expires_at=datetime.now(UTC) + timedelta(hours=4),
+                scope="read,activity:read_all",
+            )
+        )
+        db.commit()
+
+    private_key, jwks = _make_rsa_keypair()
+    nonce_box: list[str] = []
+
+    def _make_token(_form: dict[str, str]) -> str:
+        now = int(datetime.now(UTC).timestamp())
+        return _sign_id_token(
+            private_key,
+            {
+                "iss": "https://accounts.google.com",
+                "aud": _TEST_GOOGLE_CLIENT_ID,
+                "sub": "google-sub-strava-sync",
+                "email": "google-strava@example.com",
+                "email_verified": True,
+                "name": "Google Strava Rider",
+                "nonce": nonce_box[-1],
+                "iat": now,
+                "exp": now + 300,
+            },
+        )
+
+    _install_google_mock(harness.app, jwks=jwks, id_token_factory=_make_token)
+
+    with TestClient(harness.app) as client:
+        start_resp = client.get("/api/v1/auth/google/start")
+        qs = parse_qs(urlparse(start_resp.json()["authorize_url"]).query)
+        nonce_box.append(qs["nonce"][0])
+        cb_resp = client.post(
+            "/api/v1/auth/google/callback",
+            json={"code": "strava-code", "state": qs["state"][0]},
+        )
+        assert cb_resp.status_code == 200, cb_resp.text
+
+    with harness.session_factory() as db:
+        state = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert state is not None
+        assert state.status == "queued"
+        assert state.mode == "full_backfill"
+        assert (
+            db.scalars(
+                select(VaultManualSyncCharge).where(VaultManualSyncCharge.user_id == user.id)
+            ).all()
+            == []
+        )

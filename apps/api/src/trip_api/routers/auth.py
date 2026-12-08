@@ -37,6 +37,7 @@ from trip_api.db import (
     VaultActivity,
     VaultActivityTile,
     VaultGear,
+    VaultManualSyncCharge,
     VaultSyncState,
 )
 from trip_api.deps import (
@@ -114,6 +115,7 @@ from trip_api.services import (
     user_to_out,
 )
 from trip_api.turnstile import verify_turnstile_token
+from trip_api.vault_sync import enqueue_login_strava_vault_sync
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 logger = logging.getLogger(__name__)
@@ -289,7 +291,9 @@ def login(
         )
 
     db.add(AuditEvent(user_id=user.id, event_type="auth.login", metadata_json={}))
-    return _issue_session(db=db, response=response, settings=settings, user=user)
+    session_info = _issue_session(db=db, response=response, settings=settings, user=user)
+    enqueue_login_strava_vault_sync(db, settings, user_id=user.id)
+    return session_info
 
 
 def _check_register_rate_limits(
@@ -607,7 +611,9 @@ def dev_login(
         user.email_verified_at = now
 
     db.add(AuditEvent(user_id=user.id, event_type="auth.dev_login", metadata_json={}))
-    return _issue_session(db=db, response=response, settings=settings, user=user)
+    session_info = _issue_session(db=db, response=response, settings=settings, user=user)
+    enqueue_login_strava_vault_sync(db, settings, user_id=user.id)
+    return session_info
 
 
 @router.post("/logout")
@@ -943,6 +949,7 @@ def _complete_google_auth_callback(
     clear_headers: dict[str, str],
 ) -> tuple[SessionInfoOut, str]:
     with session_factory() as db:
+        result: tuple[SessionInfoOut, str]
         identity = db.scalar(
             select(UserIdentity).where(
                 UserIdentity.provider == "google",
@@ -958,30 +965,81 @@ def _complete_google_auth_callback(
             if identity.email != claims.email:
                 identity.email = claims.email
             db.add(AuditEvent(user_id=user.id, event_type="auth.google_login", metadata_json={}))
-            return _create_session_record(db=db, settings=settings, user=user)
-
-        existing_user = db.scalar(select(User).where(User.email == claims.email))
-        if existing_user is None:
-            if not settings.registration_enabled:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Account registration is disabled",
-                    headers=clear_headers,
+            result = _create_session_record(db=db, settings=settings, user=user)
+        else:
+            existing_user = db.scalar(select(User).where(User.email == claims.email))
+            if existing_user is None:
+                if not settings.registration_enabled:
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Account registration is disabled",
+                        headers=clear_headers,
+                    )
+                now = datetime.now(UTC)
+                new_user = User(
+                    email=claims.email,
+                    display_name=claims.display_name,
+                    password_hash=None,
+                    is_active=True,
+                    email_verified_at=now,
                 )
-            now = datetime.now(UTC)
-            new_user = User(
-                email=claims.email,
-                display_name=claims.display_name,
-                password_hash=None,
-                is_active=True,
-                email_verified_at=now,
-            )
-            db.add(new_user)
-            try:
-                db.flush()
+                db.add(new_user)
+                try:
+                    db.flush()
+                    db.add(
+                        UserIdentity(
+                            user_id=new_user.id,
+                            provider="google",
+                            provider_subject=claims.subject,
+                            email=claims.email,
+                        )
+                    )
+                    db.add(
+                        AuditEvent(
+                            user_id=new_user.id,
+                            event_type="auth.google_register",
+                            metadata_json={},
+                        )
+                    )
+                    result = _create_session_record(db=db, settings=settings, user=new_user)
+                except IntegrityError as exc:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "Account creation conflicted with an existing sign-in. "
+                            "Please try again."
+                        ),
+                        headers=clear_headers,
+                    ) from exc
+            else:
+                if not existing_user.is_active:
+                    raise HTTPException(
+                        status_code=401, detail="Account inactive", headers=clear_headers
+                    )
+
+                if existing_user.email_verified_at is None:
+                    db.add(
+                        AuditEvent(
+                            user_id=existing_user.id,
+                            event_type="auth.google_link_blocked_unverified",
+                            metadata_json={},
+                        )
+                    )
+                    db.commit()
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(
+                            "An unverified account with this email already exists. "
+                            "Please verify your email or reset your password before signing in "
+                            "with Google."
+                        ),
+                        headers=clear_headers,
+                    )
+
                 db.add(
                     UserIdentity(
-                        user_id=new_user.id,
+                        user_id=existing_user.id,
                         provider="google",
                         provider_subject=claims.subject,
                         email=claims.email,
@@ -989,61 +1047,24 @@ def _complete_google_auth_callback(
                 )
                 db.add(
                     AuditEvent(
-                        user_id=new_user.id, event_type="auth.google_register", metadata_json={}
+                        user_id=existing_user.id,
+                        event_type="auth.google_linked",
+                        metadata_json={},
                     )
                 )
-                return _create_session_record(db=db, settings=settings, user=new_user)
-            except IntegrityError as exc:
-                db.rollback()
-                raise HTTPException(
-                    status_code=409,
-                    detail=(
-                        "Account creation conflicted with an existing sign-in. Please try again."
-                    ),
-                    headers=clear_headers,
-                ) from exc
+                try:
+                    result = _create_session_record(db=db, settings=settings, user=existing_user)
+                except IntegrityError as exc:
+                    db.rollback()
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Google account linking conflicted with another request. "
+                        "Please try again.",
+                        headers=clear_headers,
+                    ) from exc
 
-        if not existing_user.is_active:
-            raise HTTPException(status_code=401, detail="Account inactive", headers=clear_headers)
-
-        if existing_user.email_verified_at is None:
-            db.add(
-                AuditEvent(
-                    user_id=existing_user.id,
-                    event_type="auth.google_link_blocked_unverified",
-                    metadata_json={},
-                )
-            )
-            db.commit()
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "An unverified account with this email already exists. "
-                    "Please verify your email or reset your password before signing in with Google."
-                ),
-                headers=clear_headers,
-            )
-
-        db.add(
-            UserIdentity(
-                user_id=existing_user.id,
-                provider="google",
-                provider_subject=claims.subject,
-                email=claims.email,
-            )
-        )
-        db.add(
-            AuditEvent(user_id=existing_user.id, event_type="auth.google_linked", metadata_json={})
-        )
-        try:
-            return _create_session_record(db=db, settings=settings, user=existing_user)
-        except IntegrityError as exc:
-            db.rollback()
-            raise HTTPException(
-                status_code=409,
-                detail="Google account linking conflicted with another request. Please try again.",
-                headers=clear_headers,
-            ) from exc
+        enqueue_login_strava_vault_sync(db, settings, user_id=result[0].user.id)
+        return result
 
 
 @router.post("/google/callback", response_model=SessionInfoOut)
@@ -1365,6 +1386,7 @@ def _delete_account_records(
         db.execute(delete(VaultActivityTile).where(VaultActivityTile.user_id == user_id))
         db.execute(delete(VaultActivity).where(VaultActivity.user_id == user_id))
         db.execute(delete(VaultSyncState).where(VaultSyncState.user_id == user_id))
+        db.execute(delete(VaultManualSyncCharge).where(VaultManualSyncCharge.user_id == user_id))
         db.execute(delete(VaultGear).where(VaultGear.user_id == user_id))
         if render_job_ids:
             db.execute(

@@ -5,7 +5,7 @@ import { ActivityLibraryMap } from "../components/dashboard/ActivityLibraryMap";
 import { ActivityLibraryView } from "../components/dashboard/ActivityLibraryView";
 import { vaultApi, type VaultActivityFilters } from "../lib/api/endpoints";
 import { libraryViewsApi, type LibrarySavedView } from "../lib/api/library-views";
-import { apiClient } from "../lib/api/client";
+import { ApiError, apiClient } from "../lib/api/client";
 import type { VaultActivityDetailOut, VaultActivityListOut, VaultSyncStatusOut } from "../lib/api/types";
 
 type MapHarnessEvent = { features?: Array<{ properties?: { id?: unknown } }> };
@@ -106,7 +106,11 @@ const listResult = (items: VaultActivityListOut["items"], offset: number, total 
   },
   by_sport: [],
 });
-const syncStatus = (vault_version: number, status = "idle"): VaultSyncStatusOut => ({
+const syncStatus = (
+  vault_version: number,
+  status = "idle",
+  overrides: Partial<VaultSyncStatusOut> = {},
+): VaultSyncStatusOut => ({
   connected: true,
   status,
   phase: status,
@@ -119,6 +123,10 @@ const syncStatus = (vault_version: number, status = "idle"): VaultSyncStatusOut 
   vault_version,
   last_synced_at: null,
   last_error: null,
+  manual_sync_limit: 3,
+  manual_sync_remaining: 3,
+  manual_sync_reset_at: null,
+  ...overrides,
 });
 const mapResult = {
   type: "FeatureCollection" as const,
@@ -522,5 +530,201 @@ describe("ActivityLibraryView", () => {
     view.rerender(<ActivityLibraryMap {...props} refreshKey={2} />);
     await waitFor(() => expect(map).toHaveBeenCalledTimes(2));
     expect(mapHarness.instances).toHaveLength(1);
+  });
+
+  it("displays remaining manual sync budget when connected", async () => {
+    vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+    vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Budget Ride")], 0));
+    vi.spyOn(vaultApi, "status").mockResolvedValue(
+      syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 2, manual_sync_reset_at: null }),
+    );
+    renderLibrary();
+
+    const budgetLine = await screen.findByText("Manual syncs remaining: 2 of 3");
+    const statusPanel = budgetLine.closest('[role="status"]');
+    expect(statusPanel).not.toBeNull();
+    expect(statusPanel).not.toHaveTextContent("Next available");
+    expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeEnabled();
+  });
+
+  it("disables the sync button while Strava sync is rate_limited", async () => {
+    vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+    vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Rate Limited Ride")], 0));
+    vi.spyOn(vaultApi, "status").mockResolvedValue(
+      syncStatus(1, "rate_limited", { manual_sync_limit: 3, manual_sync_remaining: 2, manual_sync_reset_at: null }),
+    );
+    renderLibrary();
+
+    await screen.findByText("Manual syncs remaining: 2 of 3");
+    expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+  });
+
+  it("disables the sync button and shows next-available time when manual sync budget is exhausted", async () => {
+    const resetAt = "2026-12-08T15:30:00.000Z";
+    vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+    vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Exhausted Ride")], 0));
+    vi.spyOn(vaultApi, "status").mockResolvedValue(
+      syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 0, manual_sync_reset_at: resetAt }),
+    );
+    renderLibrary();
+
+    const budgetLine = await screen.findByText(/Manual syncs remaining: 0 of 3/);
+    const statusPanel = budgetLine.closest('[role="status"]');
+    expect(statusPanel).not.toBeNull();
+    expect(statusPanel).toHaveTextContent(`Next available ${new Date(resetAt).toLocaleString()}`);
+    expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+  });
+
+  it("shows 429 error detail in alert and invalidates sync status on sync failure", async () => {
+    const resetAt = "2026-12-08T16:00:00.000Z";
+    const detail = "Manual Strava sync limit reached (3 per hour). Try again after 2026-12-08T16:00:00Z.";
+    vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+    vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Quota Ride")], 0));
+    const statusSpy = vi
+      .spyOn(vaultApi, "status")
+      .mockResolvedValueOnce(
+        syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 1, manual_sync_reset_at: null }),
+      )
+      .mockResolvedValue(
+        syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 0, manual_sync_reset_at: resetAt }),
+      );
+    vi.spyOn(vaultApi, "sync").mockRejectedValueOnce(new ApiError(429, "HTTP_429", detail, { detail }));
+    renderLibrary();
+
+    const syncButton = await screen.findByRole("button", { name: "Sync Strava catalog" });
+    await waitFor(() => expect(syncButton).toBeEnabled());
+    fireEvent.click(syncButton);
+
+    const alert = await screen.findByText(detail);
+    expect(alert).toHaveAttribute("role", "alert");
+    await waitFor(() => expect(statusSpy).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled());
+    expect(screen.getByText(/Manual syncs remaining: 0 of 3/)).toBeInTheDocument();
+  });
+
+  it("re-enables the sync button after the reset timer invalidates sync status", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      vi.setSystemTime(new Date("2026-12-08T15:00:00.000Z"));
+      const resetAt = "2026-12-08T15:00:10.000Z";
+      vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+      vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Reset Ride")], 0));
+      const statusSpy = vi
+        .spyOn(vaultApi, "status")
+        .mockResolvedValueOnce(
+          syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 0, manual_sync_reset_at: resetAt }),
+        )
+        .mockResolvedValue(
+          syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 1, manual_sync_reset_at: null }),
+        );
+      renderLibrary();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(screen.getByText(/Manual syncs remaining: 0 of 3/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeEnabled();
+      expect(screen.getByText("Manual syncs remaining: 1 of 3")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("re-arms the reset timer when a post-timer refetch still reports zero remaining due to clock skew", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      vi.setSystemTime(new Date("2026-12-08T15:00:00.000Z"));
+      const resetAt = "2026-12-08T15:00:10.000Z";
+      vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+      vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Skew Ride")], 0));
+      const statusSpy = vi
+        .spyOn(vaultApi, "status")
+        .mockResolvedValueOnce(
+          syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 0, manual_sync_reset_at: resetAt }),
+        )
+        .mockResolvedValueOnce(
+          syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 0, manual_sync_reset_at: resetAt }),
+        )
+        .mockResolvedValue(
+          syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 1, manual_sync_reset_at: null }),
+        );
+      renderLibrary();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(11_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(2);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(3);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeEnabled();
+      expect(screen.getByText("Manual syncs remaining: 1 of 3")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not schedule a reset timer when Strava is disconnected", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    try {
+      vi.setSystemTime(new Date("2026-12-08T15:00:00.000Z"));
+      const resetAt = "2026-12-08T15:00:10.000Z";
+      vi.spyOn(vaultApi, "map").mockResolvedValue(mapResult);
+      vi.spyOn(vaultApi, "list").mockResolvedValue(listResult([item("1", "Disconnected Ride")], 0));
+      const statusSpy = vi.spyOn(vaultApi, "status").mockResolvedValue(
+        syncStatus(1, "idle", {
+          connected: false,
+          manual_sync_limit: 3,
+          manual_sync_remaining: 0,
+          manual_sync_reset_at: resetAt,
+        }),
+      );
+      renderLibrary();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole("button", { name: "Sync Strava catalog" })).toBeDisabled();
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20_000);
+      });
+
+      expect(statusSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

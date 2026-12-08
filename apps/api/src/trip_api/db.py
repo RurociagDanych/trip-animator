@@ -848,8 +848,13 @@ class VaultSyncState(Base):
         DateTime(timezone=True), nullable=True
     )
     backfill_cursor_before_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    backfill_upper_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     incremental_after_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_failed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     retry_count: Mapped[int] = mapped_column(
         Integer, default=0, server_default=text("0"), nullable=False
@@ -912,6 +917,21 @@ class VaultGear(Base):
     )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class VaultManualSyncCharge(Base):
+    """Rolling-window charge record for user-initiated Strava Vault syncs."""
+
+    __tablename__ = "vault_manual_sync_charges"
+    __table_args__ = (Index("ix_vault_manual_sync_charges_user_created", "user_id", "created_at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
     )
 
 

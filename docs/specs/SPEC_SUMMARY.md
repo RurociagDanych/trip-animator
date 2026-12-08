@@ -38,6 +38,23 @@ Status: partly shipped. The catalog, saved views, hide and disconnect lifecycle 
 - Hiding is reversible. Permanent deletion needs an impact preview and must prevent silent re-import. Neither touches the provider's activity.
 - Accepted risk: the Strava API policy limits persistent storage of API-derived data. The owner deferred this until a broader release; check it before any release beyond personal use.
 
+### Strava sync budget
+
+Status: shipped. Conserves Strava API quota; the 30-minute polling cost an idle user at least 96 calls a day, now about 1.
+
+- The minute DAG `trip_strava_incremental_sync` stays as the queue worker (manual, login and daily syncs, backfill, rate-limit resumes, webhooks, track enrichment). Only automatic discovery changed.
+- Daily Sync: an incremental sync is queued once the last completed sync (`last_completed_at`) is 24 hours old (rolling, `STRAVA_DAILY_SYNC_INTERVAL_S`); any completed sync resets the clock, which staggers users. Rejected: one fixed UTC cron for everyone (burst against the 15-minute Strava limit).
+- A failed incremental sync is retried by Daily Sync 24 hours after the failure (`last_failed_at`); a failed incomplete Historical Import still needs a manual retry.
+- Login Sync: password, Google and dev sign-in queue a best-effort sync that never fails or blocks sign-in (it skips instead of waiting on a busy sync row, at most a short lock timeout, or when the row is active). It waits 15 minutes after the last completion or failure (`STRAVA_LOGIN_SYNC_COOLDOWN_S`), and starts a Historical Import for users without history. Not on `/auth/me`: 7-day sessions would turn page loads into polling. Free of the manual budget.
+- Manual Sync Budget: `POST /api/v1/vault/sync/strava` allows 3 enqueues per rolling 60 minutes per user (`STRAVA_MANUAL_SYNC_LIMIT`, `STRAVA_MANUAL_SYNC_WINDOW_S`), charged only when a sync is actually queued, stored in `vault_manual_sync_charges` under a per-user lock. Exhausted requests get `429` with `Retry-After`; the status response carries `manual_sync_limit`, `manual_sync_remaining`, `manual_sync_reset_at`, and the library disables the button. Rejected: the fixed-window `rate_limits` table (boundary bursts) and counting `AuditEvent` rows.
+- A completed row without `backfill_completed_at` (old incremental-only runs) is promoted once to a Historical Import by Daily and Login Sync; a completed row with a missing `last_completed_at` uses `last_synced_at`, then `updated_at`, as its clock.
+- Once history is complete, a manual `full` or `full_backfill` request gets `409` and is not charged: incremental sync and webhooks keep it current, and a full re-scan would spend many calls for one budget slot. The web UI only sends `incremental`. A manual retry of a failed Historical Import is charged and resumes from `backfill_cursor_before_epoch`.
+- A backfill hands over to incremental at its own upper bound (`backfill_upper_epoch`), so a newer webhook activity does not leave a gap.
+- The sync endpoint keeps a separate abuse guard of 10 requests per minute per user; it does not change budget semantics.
+- Incremental runs keep the `start_date` cursor with a 1-hour overlap (Strava filters `after` by start time, so `last_synced_at` would miss late uploads); a sync triggered before any history exists becomes a Historical Import.
+- Incremental runs skip `GET /api/v3/athlete` unless an activity has an unknown `gear_id`, so gear renames refresh only on full backfill.
+- Webhook ingestion and one-time track enrichment are outside the budget. Legacy editor picker endpoints are unchanged.
+
 ## Activity Weather
 
 Status: shipped.

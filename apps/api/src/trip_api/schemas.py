@@ -772,6 +772,9 @@ class VaultSyncStatusOut(BaseModel):
     strava_daily_usage: str | None = None
     webhook_active: bool = False
     last_error: str | None = None
+    manual_sync_limit: int = 3
+    manual_sync_remaining: int = 3
+    manual_sync_reset_at: datetime | None = None
 
 
 class VaultBackfillStagesOut(BaseModel):

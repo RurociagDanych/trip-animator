@@ -88,6 +88,10 @@ class Settings(BaseSettings):
     strava_verify_token: str = ""
     strava_webhook_subscription_id: int | None = Field(default=None, ge=1)
     strava_api_base_url: str = "https://www.strava.com"
+    strava_daily_sync_interval_s: int = Field(default=86_400, ge=60, le=604_800)
+    strava_login_sync_cooldown_s: int = Field(default=900, ge=0, le=86_400)
+    strava_manual_sync_limit: int = Field(default=3, ge=1, le=100)
+    strava_manual_sync_window_s: int = Field(default=3_600, ge=60, le=86_400)
 
     visual_crossing_api_key: str = ""
     weather_sync_budget_s: float = Field(default=20.0, ge=0.0)

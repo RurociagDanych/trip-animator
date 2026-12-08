@@ -14,6 +14,9 @@ import { loadActivityLibrarySelection, saveActivityLibrarySelection } from "./ac
 const PAGE_SIZE = 50;
 const REUSE_BATCH_SIZE = 200;
 const POLL_INTERVAL = 3000;
+const MAX_MANUAL_SYNC_RESET_TIMER_MS = 86_400_000;
+const MANUAL_SYNC_RESET_BUFFER_MS = 1_000;
+const MANUAL_SYNC_RESET_RETRY_MS = 5_000;
 const reuseLabel = (eligibility?: ProjectReuseEligibility) => eligibility === "ready" ? "Ready" : eligibility === "no_gps" ? "No GPS track" : eligibility === "unavailable" ? "Unavailable" : "Waiting for reusable track";
 const baseInput = "rounded border border-border bg-surface px-2 py-1.5 text-sm text-ink";
 const metric = (value: number | null, unit: string) => value == null ? "Unknown" : unit === "h" ? duration(value) : `${(value / unitFactor(unit)).toFixed(1)} ${unit}`;
@@ -59,7 +62,24 @@ function ActivityLibraryOwnerView({ ownerId }: { ownerId: string | null }) {
   const awaitingTrack = reusePreviews.some((query) => !query.data || Object.values(query.data.statuses).includes("waiting"));
   const status = useQuery({ queryKey: ["vault", ownerId, "sync-status"], queryFn: ({ signal }) => vaultApi.status(signal), refetchInterval: (query) => awaitingTrack || ["queued", "running", "rate_limited"].includes(query.state.data?.status ?? "") ? POLL_INTERVAL : false, retry: false });
   const activity = useQuery({ queryKey: ["vault", ownerId, "activity", selectedId], queryFn: ({ signal }) => vaultApi.get(selectedId!, signal), enabled: Boolean(selectedId), retry: false });
-  const sync = useMutation({ mutationFn: vaultApi.sync, onSuccess: () => { void client.invalidateQueries({ queryKey: ["vault", ownerId] }); } });
+  const sync = useMutation({
+    mutationFn: vaultApi.sync,
+    onSuccess: () => { void client.invalidateQueries({ queryKey: ["vault", ownerId] }); },
+    onError: () => { void client.invalidateQueries({ queryKey: ["vault", ownerId, "sync-status"] }); },
+  });
+  useEffect(() => {
+    if (!status.data?.connected || status.data.manual_sync_remaining !== 0 || !status.data.manual_sync_reset_at) return;
+    const resetAtMs = Date.parse(status.data.manual_sync_reset_at);
+    if (!Number.isFinite(resetAtMs)) return;
+    const remainingMs = resetAtMs - Date.now();
+    const delayMs = remainingMs <= 0
+      ? MANUAL_SYNC_RESET_RETRY_MS
+      : Math.min(MAX_MANUAL_SYNC_RESET_TIMER_MS, remainingMs + MANUAL_SYNC_RESET_BUFFER_MS);
+    const timerId = window.setTimeout(() => {
+      void client.invalidateQueries({ queryKey: ["vault", ownerId, "sync-status"] });
+    }, delayMs);
+    return () => window.clearTimeout(timerId);
+  }, [client, ownerId, status.data?.connected, status.data?.manual_sync_remaining, status.data?.manual_sync_reset_at, status.dataUpdatedAt]);
   useEffect(() => {
     const version = status.data?.vault_version;
     if (version !== undefined && previousVaultVersion.current !== undefined && version !== previousVaultVersion.current) {
@@ -91,9 +111,9 @@ function ActivityLibraryOwnerView({ ownerId }: { ownerId: string | null }) {
   return <section className="space-y-5" aria-label="Activity library">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div><h2 className="text-xl font-semibold text-ink">Activity Library</h2><p className="text-sm text-ink-muted">Search and inspect your vaulted activity catalog. Unknown measurements remain unknown.</p></div>
-      <button className="rounded bg-sky-accent px-3 py-2 text-sm font-medium text-canvas disabled:opacity-50" disabled={sync.isPending || status.data?.status === "running" || status.data?.status === "queued" || !status.data?.connected} onClick={() => sync.mutate()}>{sync.isPending ? "Starting sync…" : "Sync Strava catalog"}</button>
+      <button className="rounded bg-sky-accent px-3 py-2 text-sm font-medium text-canvas disabled:opacity-50" disabled={sync.isPending || !status.data?.connected || ["queued", "running", "rate_limited"].includes(status.data.status) || status.data.manual_sync_remaining === 0} onClick={() => sync.mutate()}>{sync.isPending ? "Starting sync…" : "Sync Strava catalog"}</button>
     </div>
-    {status.data && <div className="rounded border border-border bg-surface p-3 text-sm" role="status">{status.data.connected ? `${status.data.phase_label} · ${status.data.processed_activities} processed${status.data.progress_pct == null ? "" : ` · ${Math.round(status.data.progress_pct)}%`}` : "Connect Strava before syncing the activity catalog."}{status.data.last_error && <p className="text-red-600">{status.data.last_error}</p>}{status.data.last_synced_at && <p className="text-ink-muted">Last synced {new Date(status.data.last_synced_at).toLocaleString()}</p>}</div>}
+    {status.data && <div className="rounded border border-border bg-surface p-3 text-sm" role="status">{status.data.connected ? `${status.data.phase_label} · ${status.data.processed_activities} processed${status.data.progress_pct == null ? "" : ` · ${Math.round(status.data.progress_pct)}%`}` : "Connect Strava before syncing the activity catalog."}{status.data.connected && <p className="text-ink-muted">Manual syncs remaining: {status.data.manual_sync_remaining} of {status.data.manual_sync_limit}{status.data.manual_sync_remaining === 0 && status.data.manual_sync_reset_at ? ` · Next available ${new Date(status.data.manual_sync_reset_at).toLocaleString()}` : ""}</p>}{status.data.last_error && <p className="text-red-600">{status.data.last_error}</p>}{status.data.last_synced_at && <p className="text-ink-muted">Last synced {new Date(status.data.last_synced_at).toLocaleString()}</p>}</div>}
     {sync.isError && <p role="alert" className="text-sm text-red-600">{sync.error instanceof ApiError ? sync.error.message : "Could not start catalog sync."}</p>}
     <ActivityLibraryMap ownerId={ownerId} filters={filters} area={filters.area} onAreaChange={(area) => setFilters((current) => ({ ...current, area, offset: 0 }))} selectedId={selectedId} onSelect={setSelectedId} refreshKey={status.data?.vault_version} />
     <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
