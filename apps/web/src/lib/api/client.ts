@@ -16,13 +16,21 @@ export class ApiError extends Error {
   public readonly status: number;
   public readonly code: string;
   public readonly details: unknown;
+  public readonly retryAfterSeconds: number | null;
 
-  public constructor(status: number, code: string, message: string, details?: unknown) {
+  public constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: unknown,
+    retryAfterSeconds: number | null = null,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
     this.details = details;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
@@ -115,6 +123,18 @@ function extractErrorFields(payload: unknown, fallbackStatus: number): { code: s
   };
 }
 
+function parseRetryAfterSeconds(headerValue: string | null): number | null {
+  if (!headerValue) {
+    return null;
+  }
+  const trimmed = headerValue.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    return null;
+  }
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
 export async function apiRequest<TResponse>(
   path: string,
   options: ApiRequestOptions = {},
@@ -176,7 +196,8 @@ export async function apiRequest<TResponse>(
 
   if (!response.ok) {
     const { code, message } = extractErrorFields(parsedPayload, response.status);
-    throw new ApiError(response.status, code, message, parsedPayload);
+    const retryAfterSeconds = parseRetryAfterSeconds(response.headers.get("Retry-After"));
+    throw new ApiError(response.status, code, message, parsedPayload, retryAfterSeconds);
   }
 
   return parsedPayload as TResponse;

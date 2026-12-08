@@ -113,7 +113,42 @@ describe("API client & CSRF/Idempotency contract", () => {
       name: "ApiError",
       status: 409,
       message: "Revision conflict: expected 3, got 2",
+      retryAfterSeconds: null,
     } satisfies Partial<ApiError>);
+  });
+
+  it("parses Retry-After seconds on 429 responses and ignores missing or non-integer values", async () => {
+    const detail = "Manual Strava sync limit reached (3 per hour). Try again after 2026-12-08T15:00:00Z.";
+    vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(jsonResponse({ detail }, 429, { "Retry-After": "42" }))
+      .mockResolvedValueOnce(jsonResponse({ detail }, 429, { "Retry-After": "0" }))
+      .mockResolvedValueOnce(jsonResponse({ detail }, 429))
+      .mockResolvedValueOnce(jsonResponse({ detail }, 429, { "Retry-After": "Mon, 08 Dec 2026 15:00:00 GMT" }))
+      .mockResolvedValueOnce(jsonResponse({ detail }, 429, { "Retry-After": "-5" }))
+      .mockResolvedValueOnce(jsonResponse({ detail }, 429, { "Retry-After": "4.5" }));
+
+    await expect(apiClient.post("/api/v1/vault/sync/strava", {})).rejects.toMatchObject({
+      name: "ApiError",
+      status: 429,
+      message: detail,
+      retryAfterSeconds: 42,
+    } satisfies Partial<ApiError>);
+
+    await expect(apiClient.post("/api/v1/vault/sync/strava", {})).rejects.toMatchObject({
+      name: "ApiError",
+      status: 429,
+      message: detail,
+      retryAfterSeconds: 0,
+    } satisfies Partial<ApiError>);
+
+    for (let i = 0; i < 4; i += 1) {
+      await expect(apiClient.post("/api/v1/vault/sync/strava", {})).rejects.toMatchObject({
+        name: "ApiError",
+        status: 429,
+        message: detail,
+        retryAfterSeconds: null,
+      } satisfies Partial<ApiError>);
+    }
   });
 
   it("normalizes RenderSpecV2 v2.1 extensions and clamps invalid values", () => {

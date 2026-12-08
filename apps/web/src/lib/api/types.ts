@@ -42,6 +42,8 @@ export interface VaultSyncStatusOut {
   connected: boolean; status: string; phase: string; phase_label: string; mode: string; progress_pct: number | null;
   processed_activities: number; estimated_total_activities: number | null; imported_count: number; vault_version: number;
   last_synced_at: string | null; last_error: string | null;
+  manual_sync_limit: number; manual_sync_remaining: number; manual_sync_reset_at: string | null;
+  next_retry_at?: string | null; rate_limit_retry_in_seconds?: number | null;
 }
 
 export const RESOLUTION_PRESETS = [
