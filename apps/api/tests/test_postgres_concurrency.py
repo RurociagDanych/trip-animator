@@ -2771,3 +2771,50 @@ def test_postgres_manual_sync_charge_and_account_delete_lock_in_the_same_order(
     manual.join(30)
     delete.join(30)
     assert errors == {"manual": "ok", "delete": "ok"}
+
+
+def test_postgres_login_sync_skips_instead_of_waiting_on_a_locked_vault_sync_row(
+    pg_app_factory: Any,
+) -> None:
+    app, settings, engine, sf, _store = pg_app_factory()
+    email = "pg-login-lock@example.com"
+    user = _create_pg_user(sf, email)
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900002")
+    _seed_completed_vault_state(sf, user.id)
+    with sf() as db:
+        row = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert row is not None
+        row.last_completed_at = datetime.now(UTC) - timedelta(days=2)
+        db.commit()
+
+    holder = engine.connect()
+    tx = holder.begin()
+    holder.execute(
+        text("UPDATE vault_sync_states SET vault_version = vault_version + 1 WHERE user_id = :u"),
+        {"u": user.id},
+    )
+    result: dict[str, int] = {}
+
+    def _login() -> None:
+        resp = TestClient(app).post(
+            "/api/v1/auth/login", json={"email": email, "password": _DEFAULT_PW}
+        )
+        result["status"] = resp.status_code
+
+    login = Thread(target=_login)
+    login.start()
+    try:
+        waited = _wait_for_lock_waiter(engine, timeout_s=3.0)
+        login.join(10)
+        finished_while_locked = not login.is_alive()
+    finally:
+        tx.rollback()
+        holder.close()
+        login.join(15)
+    assert not waited
+    assert finished_while_locked
+    assert result["status"] == 200
+    with sf() as db:
+        final = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert final is not None
+        assert final.status == "completed"

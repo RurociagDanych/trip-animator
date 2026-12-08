@@ -14,6 +14,7 @@ from typing import Any, cast
 import httpx
 import polars as pl
 from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 from trip_object_store import ObjectStore
 from trip_telemetry import (
@@ -143,27 +144,42 @@ def _vault_sync_advisory_lock_key(user_id: uuid.UUID, provider: str = "strava") 
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
+class _VaultSyncLockUnavailableError(Exception):
+    """Raised when a non-blocking vault sync lock is held by another transaction."""
+
+
 def _lock_user_vault_sync_state(
     db: Session,
     user_id: uuid.UUID,
     *,
     provider: str = "strava",
+    wait: bool = True,
 ) -> VaultSyncState | None:
     stmt = select(VaultSyncState).where(
         VaultSyncState.user_id == user_id,
         VaultSyncState.provider == provider,
     )
-    if db.get_bind().dialect.name == "postgresql":
-        # Account deletion locks users before vault_sync_states; match that order to avoid deadlocks.
-        db.execute(select(User.id).where(User.id == user_id).with_for_update(read=True))
-        # Serialize per-user sync state creation and manual budget accounting on Postgres.
+    if db.get_bind().dialect.name != "postgresql":
+        return db.scalar(stmt)
+    try:
+        # Account deletion locks users before vault_sync_states; keep the same order.
         db.execute(
-            text("SELECT pg_advisory_xact_lock(:lock_key)"),
+            select(User.id).where(User.id == user_id).with_for_update(read=True, nowait=not wait)
+        )
+        lock_fn = "pg_advisory_xact_lock" if wait else "pg_try_advisory_xact_lock"
+        acquired = db.scalar(
+            text(f"SELECT {lock_fn}(:lock_key)"),
             {"lock_key": _vault_sync_advisory_lock_key(user_id, provider)},
         )
-        # A row loaded earlier in this session must be refreshed, or the re-check reads stale data.
-        stmt = stmt.with_for_update().execution_options(populate_existing=True)
-    return db.scalar(stmt)
+        if not wait and not acquired:
+            raise _VaultSyncLockUnavailableError
+        # populate_existing: a row loaded earlier in this session must not be re-checked stale.
+        stmt = stmt.with_for_update(nowait=not wait).execution_options(populate_existing=True)
+        return db.scalar(stmt)
+    except OperationalError as exc:
+        if not wait and getattr(exc.orig, "sqlstate", None) == "55P03":
+            raise _VaultSyncLockUnavailableError from exc
+        raise
 
 
 def compute_manual_sync_budget(
@@ -1552,7 +1568,7 @@ def enqueue_login_strava_vault_sync(
             db.rollback()
             return False
 
-        state = _lock_user_vault_sync_state(db, user_id, provider="strava")
+        state = _lock_user_vault_sync_state(db, user_id, provider="strava", wait=False)
         if state is None or (state.status == "idle" and state.backfill_completed_at is None):
             _enqueue_strava_vault_sync_locked(
                 db,
@@ -1595,6 +1611,10 @@ def enqueue_login_strava_vault_sync(
         )
         db.commit()
         return True
+    except _VaultSyncLockUnavailableError:
+        db.rollback()
+        logger.info("Login Strava sync skipped: vault sync state is locked by another writer")
+        return False
     except Exception as exc:
         db.rollback()
         logger.warning("Best-effort login Strava sync enqueue failed (%s)", type(exc).__name__)
