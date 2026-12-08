@@ -848,6 +848,7 @@ class VaultSyncState(Base):
         DateTime(timezone=True), nullable=True
     )
     backfill_cursor_before_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    backfill_upper_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     incremental_after_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     last_synced_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_completed_at: Mapped[datetime | None] = mapped_column(

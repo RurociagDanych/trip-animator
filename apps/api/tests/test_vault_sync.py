@@ -1813,7 +1813,7 @@ def test_initial_backfill_promotion_and_empty_library_cursor_no_drift(
         assert st1 is not None
         assert st1.backfill_completed_at is not None
         assert st1.last_completed_at is not None
-        assert st1.incremental_after_epoch is None
+        assert st1.incremental_after_epoch == int(t0.timestamp())
 
     seen_after_params.clear()
     expected_afters: list[int] = []
@@ -2456,6 +2456,73 @@ def test_manual_retry_of_a_failed_backfill_resumes_from_the_stored_cursor(
             )
             == 1
         )
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_incremental_after_a_backfill_covers_the_window_despite_a_newer_webhook_activity(
+    make_harness: HarnessFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    resumed: bool,
+) -> None:
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_public_getaddrinfo)
+    h = make_harness()
+    user = h.create_user(f"backfill-handover-{resumed}@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="590010")
+    upper = datetime(2026, 8, 2, 10, 0, 0, tzinfo=UTC)
+    retry_at = upper + timedelta(days=3)
+
+    with h.session_factory() as db:
+        start_or_resume_strava_vault_sync(
+            db, h.settings, user_id=user.id, mode="full_backfill", now=upper
+        )
+    if resumed:
+        _overwrite_sync_state(
+            h,
+            user.id,
+            status="failed",
+            phase="failed",
+            backfill_cursor_before_epoch=int(upper.timestamp()) - 5 * 86400,
+            last_failed_at=upper + timedelta(hours=1),
+        )
+        with h.session_factory() as db:
+            start_or_resume_strava_vault_sync(
+                db, h.settings, user_id=user.id, mode="full_backfill", now=retry_at
+            )
+
+    with h.session_factory() as db:
+        upsert_strava_activity_to_vault(
+            db,
+            user_id=user.id,
+            item=_make_strava_summary(
+                70001, started_at_utc=upper + timedelta(days=2), gear_id=None
+            ),
+            now=retry_at,
+        )
+        db.commit()
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/api/v3/athlete":
+            return httpx.Response(200, json={"id": 590010, "bikes": [], "shoes": []})
+        if req.url.path.endswith("/stats"):
+            return httpx.Response(200, json={"all_ride_totals": {"count": 1}})
+        if req.url.path == "/api/v3/athlete/activities":
+            older = _make_strava_summary(
+                70000, started_at_utc=upper - timedelta(days=30), gear_id=None
+            )
+            return httpx.Response(200, json=[older])
+        return httpx.Response(404)
+
+    def factory() -> httpx.Client:
+        return httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+    with h.session_factory() as db:
+        res = process_pending_vault_syncs(db, h.settings, http_client_factory=factory, now=retry_at)
+        assert res["completed"] == 1
+        queued = start_or_resume_strava_vault_sync(
+            db, h.settings, user_id=user.id, mode="incremental", now=retry_at + timedelta(days=1)
+        )
+        assert queued.incremental_after_epoch is not None
+        assert queued.incremental_after_epoch <= int(upper.timestamp()) - 3600
 
 
 def test_sync_endpoint_abuse_guard_returns_429_on_the_eleventh_call_in_a_minute(

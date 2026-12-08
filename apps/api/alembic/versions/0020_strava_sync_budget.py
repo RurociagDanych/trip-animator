@@ -39,6 +39,10 @@ def upgrade() -> None:
         "vault_sync_states",
         sa.Column("last_failed_at", sa.DateTime(timezone=True), nullable=True),
     )
+    op.add_column(
+        "vault_sync_states",
+        sa.Column("backfill_upper_epoch", sa.BigInteger(), nullable=True),
+    )
     op.execute(
         sa.text(
             "UPDATE vault_sync_states "
@@ -56,6 +60,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.drop_column("vault_sync_states", "backfill_upper_epoch")
     op.drop_column("vault_sync_states", "last_failed_at")
     op.drop_column("vault_sync_states", "last_completed_at")
     op.drop_index(

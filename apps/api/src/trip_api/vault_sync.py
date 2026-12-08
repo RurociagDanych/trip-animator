@@ -1332,11 +1332,12 @@ def run_vault_sync_steps(
                         VaultActivity.source_provider == "strava",
                     )
                 )
-                state.incremental_after_epoch = (
-                    int(ensure_utc(latest_started).timestamp())
-                    if latest_started is not None
-                    else None
-                )
+                bounds = [
+                    int(ensure_utc(latest_started).timestamp()) if latest_started else None,
+                    state.backfill_upper_epoch if state.mode == "full_backfill" else None,
+                ]
+                present = [b for b in bounds if b is not None]
+                state.incremental_after_epoch = min(present) if present else None
 
                 state.status = "completed"
                 state.phase = "completed"
@@ -1417,6 +1418,11 @@ def _enqueue_strava_vault_sync_locked(
         and state.backfill_completed_at is None
         else None
     )
+    backfill_handover = (
+        state.mode == "full_backfill"
+        and state.status == "completed"
+        and state.incremental_after_epoch is not None
+    )
     state.mode = resolved_mode
     state.status = "queued"
     state.phase = "discovering_pages"
@@ -1442,10 +1448,13 @@ def _enqueue_strava_vault_sync_locked(
             state.backfill_cursor_before_epoch = (
                 before_epoch if before_epoch is not None else int(current_time.timestamp())
             )
+            state.backfill_upper_epoch = state.backfill_cursor_before_epoch
         state.incremental_after_epoch = after_epoch
     else:
         resolved_after = after_epoch
-        if resolved_after is None:
+        if resolved_after is None and backfill_handover:
+            resolved_after = max(0, int(state.incremental_after_epoch or 0) - 3600)
+        elif resolved_after is None:
             latest_started = db.scalar(
                 select(func.max(VaultActivity.started_at)).where(
                     VaultActivity.user_id == user_id,
