@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -224,3 +225,11 @@ def test_silver_replay_task_is_bounded_by_the_replay_execution_timeout(
     task = dagbag.dags["trip_silver_backfill"].get_task("replay_silver_stages")
 
     assert task.execution_timeout == SILVER_REPLAY_EXECUTION_TIMEOUT
+
+
+def test_minute_sync_task_cannot_outlive_the_next_runs(tmp_path: Path, monkeypatch: Any) -> None:
+    dagbag = _load_dagbag(tmp_path, monkeypatch)
+
+    task = dagbag.dags["trip_strava_incremental_sync"].get_task("schedule_and_process_vault_syncs")
+
+    assert task.execution_timeout == timedelta(minutes=5)

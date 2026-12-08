@@ -10,6 +10,7 @@ from collections.abc import Iterable
 from copy import deepcopy
 from datetime import UTC, datetime
 from io import BytesIO
+from time import monotonic
 from typing import Any, Literal
 
 import polars as pl
@@ -27,7 +28,14 @@ from trip_telemetry import (
 
 from trip_api.db import IngestJob, Project, Stage, User, VaultActivity
 from trip_api.deps import AppSettings, CsrfAuth, DbSession, StoreDep
-from trip_api.reuse_preview import ReusePreviewCache
+from trip_api.reuse_preview import (
+    CheckedSource,
+    checked_source,
+    has_valid_verification,
+    store_verification_results,
+    user_verification_lock,
+    verification_order,
+)
 from trip_api.schemas import ProjectReuseEligibility
 
 router = APIRouter(prefix="/api/v1/library/projects", tags=["library-projects"])
@@ -82,7 +90,7 @@ def _owned_activities(
     result: list[tuple[VaultActivity, Stage]] = []
     for activity_id in activity_ids:
         activity = by_id[activity_id]
-        source = _standalone_original(store, activity)
+        source = standalone_original(store, activity)
         if source is None and activity.source_stage_id is None:
             source = _find_unlinked_original(db, store, user_id, activity)
         elif source is None:
@@ -106,6 +114,8 @@ def project_reuse_eligibility(
 ) -> Literal["ready", "waiting", "no_gps", "unavailable"]:
     if not activity.has_gps:
         return "no_gps"
+    if has_valid_verification(activity):
+        return "ready"
     try:
         sources = _owned_activities(db, store, activity.user_id, [activity.id])
         _validate_artifacts(store, sources)
@@ -138,29 +148,30 @@ def project_reuse_eligibility(
 def batch_reuse_preview(
     db: Session,
     store: StoreDep,
-    cache: ReusePreviewCache,
     user_id: uuid.UUID,
     activities: list[VaultActivity],
+    *,
+    budget_s: float,
 ) -> dict[uuid.UUID, ProjectReuseEligibility]:
+    """Report reuse readiness, verifying serially within budget_s and persisting successes."""
     statuses: dict[uuid.UUID, ProjectReuseEligibility] = {}
-    unresolved = []
+    pending: list[VaultActivity] = []
     for activity in activities:
         if not activity.has_gps:
             statuses[activity.id] = "no_gps"
-        elif cache.is_ready(activity):
-            statuses[activity.id] = "ready"
-        elif _standalone_original(store, activity) is not None:
-            cache.mark_ready(activity)
+        elif has_valid_verification(activity):
             statuses[activity.id] = "ready"
         else:
-            unresolved.append(activity)
-    if not unresolved:
+            pending.append(activity)
+    if not pending:
+        db.commit()
         return statuses
 
-    linked_ids = {a.source_stage_id for a in unresolved if a.source_stage_id is not None}
+    pending.sort(key=verification_order)
+    linked_ids = {a.source_stage_id for a in pending if a.source_stage_id is not None}
     provider_ids = {
         a.strava_activity_id
-        for a in unresolved
+        for a in pending
         if a.source_stage_id is None
         and a.source_provider == "strava"
         and a.strava_activity_id is not None
@@ -182,37 +193,9 @@ def batch_reuse_preview(
             if stage.strava_activity_id is not None:
                 by_provider[stage.strava_activity_id].append(stage)
 
-    waiting = []
-    for activity in unresolved:
-        if activity.source_stage_id is not None:
-            source = linked.get(activity.source_stage_id)
-            if source is not None and source.vault_activity_id != activity.id:
-                source = None
-        elif (
-            activity.strava_activity_id in provider_ids
-            and activity.source_provider == "strava"
-            and activity.external_activity_id == str(activity.strava_activity_id)
-        ):
-            source = _verified_unlinked_original(
-                store, activity, by_provider.get(activity.strava_activity_id, [])
-            )
-        else:
-            source = None
-        if source is not None and source.bronze_object_key and source.silver_object_key:
-            try:
-                _validate_artifacts(store, [(activity, source)])
-            except HTTPException as exc:
-                if exc.status_code != 409:
-                    raise
-            else:
-                statuses[activity.id] = "ready"
-                continue
-        if activity.silver_object_key or activity.source_stage_id is not None:
-            statuses[activity.id] = "unavailable"
-        else:
-            waiting.append(activity)
-
-    if waiting:
+    unlinked = [a for a in pending if not (a.silver_object_key or a.source_stage_id is not None)]
+    failed: set[str] = set()
+    if unlinked:
         catalog_id = IngestJob.payload_json["catalog_activity_id"].as_string()
         failed = set(
             db.scalars(
@@ -221,18 +204,66 @@ def batch_reuse_preview(
                     IngestJob.provider == "strava",
                     IngestJob.payload_json["kind"].as_string() == "library_enrichment",
                     IngestJob.payload_json["owner_user_id"].as_string() == str(user_id),
-                    catalog_id.in_([str(a.id) for a in waiting]),
+                    catalog_id.in_([str(a.id) for a in unlinked]),
                     IngestJob.status.in_(["failed", "ignored"]),
                 )
                 .distinct()
             )
         )
-        for activity in waiting:
-            statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
+    db.commit()
+
+    with user_verification_lock(db, user_id) as acquired:
+        if not acquired:
+            # Another request of this user is already reading objects; do not multiply the I/O.
+            for activity in pending:
+                statuses[activity.id] = "waiting"
+            return statuses
+        deadline = monotonic() + budget_s
+        verified: dict[uuid.UUID, CheckedSource] = {}
+        failed_sources: dict[uuid.UUID, CheckedSource] = {}
+        for activity in pending:
+            if monotonic() >= deadline:
+                statuses[activity.id] = "waiting"
+                continue
+            checked = checked_source(activity)
+            if standalone_original(store, activity) is not None:
+                verified[activity.id] = checked
+                statuses[activity.id] = "ready"
+                continue
+            if activity.source_stage_id is not None:
+                source = linked.get(activity.source_stage_id)
+                if source is not None and source.vault_activity_id != activity.id:
+                    source = None
+            elif (
+                activity.strava_activity_id in provider_ids
+                and activity.source_provider == "strava"
+                and activity.external_activity_id == str(activity.strava_activity_id)
+            ):
+                source = _verified_unlinked_original(
+                    store, activity, by_provider.get(activity.strava_activity_id, [])
+                )
+            else:
+                source = None
+            if source is not None and source.bronze_object_key and source.silver_object_key:
+                try:
+                    _validate_artifacts(store, [(activity, source)])
+                except HTTPException as exc:
+                    if exc.status_code != 409:
+                        raise
+                else:
+                    statuses[activity.id] = "ready"
+                    continue
+            if activity.silver_object_key or activity.source_stage_id is not None:
+                failed_sources[activity.id] = checked
+                statuses[activity.id] = "unavailable"
+            else:
+                statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
+        store_verification_results(db, verified, failed_sources, user_id=user_id)
     return statuses
 
 
-def _standalone_original(store: StoreDep, activity: VaultActivity) -> Stage | None:
+def standalone_original(store: StoreDep, activity: VaultActivity) -> Stage | None:
+    """Return a stage-shaped view of the activity's own verified original artifacts, or None."""
     if (
         activity.source_provider != "strava"
         or activity.strava_activity_id is None

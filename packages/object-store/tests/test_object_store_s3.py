@@ -113,6 +113,7 @@ def test_constructor_normalizes_empty_values_to_none(monkeypatch: pytest.MonkeyP
 
     def fake_boto_client(*args: Any, **kwargs: Any) -> object:
         calls.append((args, kwargs))
+        kwargs.pop("config")
         return object()
 
     monkeypatch.setattr(boto3, "client", fake_boto_client)
@@ -170,6 +171,22 @@ def test_session_token_is_passed_to_the_client_only_when_set(
     S3ObjectStore(bucket="b", access_key_id="k", secret_access_key="s", session_token=" ")
     assert calls[0]["aws_session_token"] == "t"
     assert "aws_session_token" not in calls[1]
+
+
+def test_client_gets_bounded_timeouts_and_retries_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def fake_boto_client(*_args: Any, **kwargs: Any) -> object:
+        calls.append(kwargs)
+        return object()
+
+    monkeypatch.setattr(boto3, "client", fake_boto_client)
+    S3ObjectStore(bucket="b")
+    config = calls[-1]["config"]
+    assert (config.connect_timeout, config.read_timeout) == (5, 30)
+    assert config.retries == {"max_attempts": 3}
 
 
 def test_botocore_config_is_passed_to_the_client(monkeypatch: pytest.MonkeyPatch) -> None:

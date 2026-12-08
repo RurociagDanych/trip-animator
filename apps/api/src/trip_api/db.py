@@ -753,6 +753,13 @@ class VaultActivity(Base):
     bronze_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     silver_object_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     source_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    reuse_verified_fingerprint: Mapped[str | None] = mapped_column(Text, nullable=True)
+    reuse_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    reuse_verify_failed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     hidden_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     disconnected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     raw_metadata_json: Mapped[dict[str, object]] = mapped_column(

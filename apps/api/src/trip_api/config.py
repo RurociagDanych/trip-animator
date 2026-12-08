@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     strava_login_sync_cooldown_s: int = Field(default=900, ge=0, le=86_400)
     strava_manual_sync_limit: int = Field(default=3, ge=1, le=100)
     strava_manual_sync_window_s: int = Field(default=3_600, ge=60, le=86_400)
+    reuse_status_budget_s: float = Field(default=5.0, ge=0, le=60)
+    reuse_backfill_batch_size: int = Field(default=100, ge=1, le=10_000)
+    reuse_backfill_budget_s: float = Field(default=20.0, ge=0, le=600)
 
     visual_crossing_api_key: str = ""
     weather_sync_budget_s: float = Field(default=20.0, ge=0.0)

@@ -7,7 +7,7 @@ from datetime import date
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from pydantic import StringConstraints
 from sqlalchemy import Select, case, func, select
 from sqlalchemy.orm import Session
@@ -26,7 +26,7 @@ from trip_api.library_geometry import (
     parse_area,
 )
 from trip_api.rate_limit import check_rate_limit
-from trip_api.reuse_preview import ReusePreviewCache
+from trip_api.reuse_preview import has_valid_verification
 from trip_api.routers.library_projects import batch_reuse_preview, project_reuse_eligibility
 from trip_api.schemas import (
     ProjectReuseEligibility,
@@ -84,13 +84,6 @@ def _stored_metric(activity: VaultActivity, field: str) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value)
     return None
-
-
-def _reuse_preview(request: Request) -> ReusePreviewCache:
-    return cast(ReusePreviewCache, request.app.state.reuse_preview)
-
-
-ReusePreview = Annotated[ReusePreviewCache, Depends(_reuse_preview)]
 
 
 def _activity_item(
@@ -351,7 +344,7 @@ Selection = Annotated[LibrarySelection, Depends(library_selection)]
 @router.get("/activities", response_model=VaultActivityListOut)
 def list_vault_activities(
     db: DbSession,
-    preview: ReusePreview,
+    settings: AppSettings,
     selection: Selection,
     sort: str = Query(
         default="started_at",
@@ -379,7 +372,11 @@ def list_vault_activities(
             _activity_item(
                 item,
                 sport,
-                "no_gps" if not item.has_gps else "ready" if preview.is_ready(item) else "waiting",
+                "no_gps"
+                if not item.has_gps
+                else "ready"
+                if has_valid_verification(item)
+                else "waiting",
             )
             for item, sport in activities
         ],
@@ -405,7 +402,7 @@ def get_vault_reuse_status(
     auth: CsrfAuth,
     db: DbSession,
     store: StoreDep,
-    preview: ReusePreview,
+    settings: AppSettings,
 ) -> VaultReuseStatusOut:
     """Check reuse eligibility independently of catalog loading."""
     user_id = auth.user.id
@@ -417,7 +414,13 @@ def get_vault_reuse_status(
             )
         )
     )
-    statuses = batch_reuse_preview(db, store, preview, user_id, activities)
+    statuses = batch_reuse_preview(
+        db,
+        store,
+        user_id,
+        activities,
+        budget_s=settings.reuse_status_budget_s,
+    )
     return VaultReuseStatusOut(statuses=statuses)
 
 
@@ -526,6 +529,7 @@ def get_vault_activity(
     auth: CurrentAuth,
     db: DbSession,
     store: StoreDep,
+    settings: AppSettings,
 ) -> VaultActivityDetailOut:
     detail_query = select(VaultActivity, _catalog_sport).where(
         VaultActivity.id == activity_id,

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from airflow.sdk import dag, task
 from trip_airflow.runtime import open_runtime
@@ -21,7 +21,8 @@ from trip_airflow.vault_sync_scheduler import discover_queue_and_process_vault_s
     default_args={"owner": "trip-animator", "retries": 1},
 )
 def trip_strava_incremental_sync() -> None:
-    @task
+    # A hung run would block the next minute runs (max_active_runs=1), so cap it.
+    @task(execution_timeout=timedelta(minutes=5))
     def schedule_and_process_vault_syncs() -> dict[str, int]:
         with open_runtime() as runtime:
             return discover_queue_and_process_vault_syncs(

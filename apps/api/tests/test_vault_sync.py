@@ -168,6 +168,11 @@ def test_alembic_vault_sqlite_upgrade_downgrade_roundtrip(
             c["name"] for c in insp.get_columns("render_jobs")
         }
         assert {
+            "reuse_verified_fingerprint",
+            "reuse_verified_at",
+            "reuse_verify_failed_at",
+        } <= {c["name"] for c in insp.get_columns("vault_activities")}
+        assert {
             "user_identities",
             "credit_vouchers",
             "credit_voucher_redemptions",
@@ -175,7 +180,7 @@ def test_alembic_vault_sqlite_upgrade_downgrade_roundtrip(
         } <= set(insp.get_table_names())
         with engine.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0020_strava_sync_budget"
+            assert ver == "0021_reuse_verification"
     finally:
         engine.dispose()
 
@@ -260,7 +265,7 @@ def test_alembic_0020_backfills_completion_and_failure_timestamps(
     finally:
         engine_pre.dispose()
 
-    alembic_command.upgrade(cfg, "0020_strava_sync_budget")
+    alembic_command.upgrade(cfg, "head")
     alembic_command.check(cfg)
 
     engine_post = create_db_engine(db_url)

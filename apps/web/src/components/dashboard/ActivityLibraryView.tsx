@@ -1,5 +1,5 @@
 /** Display the searchable activity catalog and its shared selection. */
-import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { ApiError } from "../../lib/api/client";
 import { vaultApi, type VaultActivityFilters } from "../../lib/api/endpoints";
@@ -13,7 +13,7 @@ import { loadActivityLibrarySelection, saveActivityLibrarySelection } from "./ac
 
 const PAGE_SIZE = 50;
 const REUSE_BATCH_SIZE = 200;
-const POLL_INTERVAL = 3000;
+const POLL_INTERVAL = 10_000;
 const MAX_MANUAL_SYNC_RESET_TIMER_MS = 86_400_000;
 const MANUAL_SYNC_RESET_BUFFER_MS = 1_000;
 const MANUAL_SYNC_RESET_RETRY_MS = 5_000;
@@ -45,21 +45,41 @@ function ActivityLibraryOwnerView({ ownerId }: { ownerId: string | null }) {
   const list = useQuery({ queryKey: ["vault", ownerId, "activities", filters], queryFn: ({ signal }) => vaultApi.list(filters, signal), retry: false });
   const visibleItems = list.data?.items ?? [];
   const visibleIds = new Set(visibleItems.map((item) => item.id));
+  type ReuseStatuses = { source: unknown; byId: Record<string, ProjectReuseEligibility> };
+  const [reuseState, setReuseState] = useState<ReuseStatuses>({ source: undefined, byId: {} });
+  const reuseStateRef = useRef(reuseState);
+  // Statuses belong to the list response they were requested for; a refetched list starts clean.
+  const reuseStatuses = reuseState.source === list.data ? reuseState.byId : {};
+  const isUnresolved = (id: string) => {
+    const known = reuseStateRef.current.source === list.data ? reuseStateRef.current.byId[id] : undefined;
+    return known === undefined || known === "waiting";
+  };
   const idsToCheck = [
-    ...visibleItems.filter((item) => item.project_reuse_eligibility === "waiting").map((item) => item.id),
-    ...selectedIds.filter((id) => !visibleIds.has(id)),
-  ].sort();
+    ...visibleItems.filter((item) => item.project_reuse_eligibility === "waiting").map((item) => item.id).sort(),
+    ...selectedIds.filter((id) => !visibleIds.has(id)).sort(),
+  ];
   const batches: string[][] = [];
   for (let index = 0; index < idsToCheck.length; index += REUSE_BATCH_SIZE) {
     batches.push(idsToCheck.slice(index, index + REUSE_BATCH_SIZE));
   }
-  const reusePreviews = useQueries({ queries: batches.map((ids) => ({
-    queryKey: ["vault", ownerId, "reuse-status", ids],
-    queryFn: ({ signal }: { signal: AbortSignal }) => vaultApi.reuseStatus(ids, signal),
-    refetchInterval: (query: { state: { data?: Awaited<ReturnType<typeof vaultApi.reuseStatus>> } }) => !query.state.data || Object.values(query.state.data.statuses).includes("waiting") ? POLL_INTERVAL : false,
+  // One batch at a time keeps the server work per user bounded; resolved ids drop out of the next send.
+  const activeBatch = batches.find((ids) => ids.some((id) => reuseStatuses[id] === undefined || reuseStatuses[id] === "waiting"));
+  const reuseQuery = useQuery({
+    queryKey: ["vault", ownerId, "reuse-status", activeBatch],
+    enabled: Boolean(activeBatch),
+    queryFn: async ({ signal }) => {
+      const ids = activeBatch!.filter(isUnresolved);
+      if (ids.length === 0) return { statuses: {} as Record<string, ProjectReuseEligibility> };
+      const result = await vaultApi.reuseStatus(ids, signal);
+      const base = reuseStateRef.current.source === list.data ? reuseStateRef.current.byId : {};
+      reuseStateRef.current = { source: list.data, byId: { ...base, ...Object.fromEntries(ids.map((id) => [id, result.statuses[id] ?? "unavailable"])) } };
+      setReuseState(reuseStateRef.current);
+      return result;
+    },
+    refetchInterval: (query) => !query.state.data || activeBatch?.some(isUnresolved) ? POLL_INTERVAL : false,
     retry: false,
-  })) });
-  const awaitingTrack = reusePreviews.some((query) => !query.data || Object.values(query.data.statuses).includes("waiting"));
+  });
+  const awaitingTrack = Boolean(activeBatch);
   const status = useQuery({ queryKey: ["vault", ownerId, "sync-status"], queryFn: ({ signal }) => vaultApi.status(signal), refetchInterval: (query) => awaitingTrack || ["queued", "running", "rate_limited"].includes(query.state.data?.status ?? "") ? POLL_INTERVAL : false, retry: false });
   const activity = useQuery({ queryKey: ["vault", ownerId, "activity", selectedId], queryFn: ({ signal }) => vaultApi.get(selectedId!, signal), enabled: Boolean(selectedId), retry: false });
   const sync = useMutation({
@@ -96,10 +116,7 @@ function ActivityLibraryOwnerView({ ownerId }: { ownerId: string | null }) {
   }, [client, ownerId, status.data?.status]);
   const eligibilityById: Record<string, ProjectReuseEligibility | undefined> = {};
   for (const item of visibleItems) eligibilityById[item.id] = item.project_reuse_eligibility;
-  for (const [index, preview] of reusePreviews.entries()) {
-    if (!preview.data || preview.isError) continue;
-    for (const id of batches[index] ?? []) eligibilityById[id] = preview.data.statuses[id] ?? "unavailable";
-  }
+  Object.assign(eligibilityById, reuseStatuses);
   useEffect(() => {
     saveActivityLibrarySelection(ownerId, filters);
   }, [ownerId, filters]);
@@ -131,7 +148,7 @@ function ActivityLibraryOwnerView({ ownerId }: { ownerId: string | null }) {
     {data && <div className="rounded border border-border bg-surface p-3 text-sm">Filtered summary ({data.summary.activity_count} activities): {metric(data.summary.distance_m, "km")} total distance · {metric(data.summary.elevation_gain_m, "m")} elevation · {metric(data.summary.moving_seconds, "h")} moving · {metric(data.summary.elapsed_seconds, "h")} elapsed · {data.summary.gps_activity_count} with GPS · {data.summary.no_gps_activity_count} without GPS{data.by_sport?.length > 0 && <ul aria-label="Summary by sport" className="mt-2 list-inside list-disc">{data.by_sport.map((sport) => <li key={sport.activity_type}>{sport.activity_type}: {sport.activity_count} activities · {metric(sport.distance_m, "km")} · {sport.gps_activity_count} with GPS</li>)}</ul>}</div>}
     {list.isLoading && <p role="status">Loading activities…</p>}
     {list.isError && <p role="alert" className="text-red-600">{list.error instanceof ApiError ? list.error.message : "Could not load activities."}</p>}
-    {reusePreviews.some((query) => query.isError) && <p role="alert">Could not refresh activity readiness.</p>}
+    {reuseQuery.isError && <p role="alert">Could not refresh activity readiness.</p>}
     {(data || selectedIds.length > 0 || activity.data) && <LibraryActivityActions ownerId={ownerId} selectedIds={selectedIds} eligibilityById={eligibilityById} activity={activity.data} onClearSelection={() => setSelectedIds([])} onDisconnected={() => setSelectedId(null)} />}
     {data?.items.length === 0 && <p className="rounded border border-border p-6 text-center text-sm text-ink-muted">No activities match these filters.</p>}
     {data && data.items.length > 0 && <>
