@@ -241,6 +241,7 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
         "vault_activity_tiles",
         "vault_sync_states",
         "vault_gears",
+        "vault_manual_sync_charges",
         "library_views",
     }
 
@@ -307,9 +308,12 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
             "credit_voucher_redemptions",
             "credit_ledger_entries",
         } <= set(insp_reup.get_table_names())
+        assert {"last_completed_at", "last_failed_at"} <= {
+            c["name"] for c in insp_reup.get_columns("vault_sync_states")
+        }
         with engine_reup.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0019_silver_replay_dead_letter"
+            assert ver == "0020_strava_sync_budget"
     finally:
         engine_reup.dispose()
 

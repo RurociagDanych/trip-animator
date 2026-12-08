@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import uuid
@@ -12,7 +13,7 @@ from typing import Any, cast
 
 import httpx
 import polars as pl
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.orm import Session
 from trip_object_store import ObjectStore
 from trip_telemetry import (
@@ -40,6 +41,7 @@ from trip_api.db import (
     VaultActivity,
     VaultActivityTile,
     VaultGear,
+    VaultManualSyncCharge,
     VaultSyncState,
 )
 from trip_api.deps import ensure_utc
@@ -97,6 +99,111 @@ class VaultSyncUpstreamError(RuntimeError):
 
 class VaultSyncTransientError(VaultSyncUpstreamError):
     """A provider or transport failure eligible for bounded durable retries."""
+
+
+@dataclass(frozen=True, slots=True)
+class ManualSyncBudgetSnapshot:
+    """Current rolling-window manual Strava sync budget for a user."""
+
+    limit: int
+    remaining: int
+    reset_at: datetime | None
+    retry_after_seconds: int | None
+
+
+class ManualSyncBudgetExceededError(RuntimeError):
+    """Raised when a user exhausts the rolling manual Strava sync budget."""
+
+    def __init__(
+        self,
+        *,
+        limit: int,
+        window_seconds: int,
+        reset_at: datetime,
+        retry_after_seconds: int,
+    ) -> None:
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self.reset_at = ensure_utc(reset_at)
+        self.retry_after_seconds = retry_after_seconds
+        if window_seconds == 3600:
+            window_label = "hour"
+        elif window_seconds % 60 == 0:
+            window_label = f"{window_seconds // 60} minutes"
+        else:
+            window_label = f"{window_seconds} seconds"
+        super().__init__(
+            f"Manual Strava sync limit reached ({limit} per {window_label}). "
+            f"Try again after {self.reset_at.strftime('%Y-%m-%dT%H:%M:%SZ')}."
+        )
+
+
+def _vault_sync_advisory_lock_key(user_id: uuid.UUID, provider: str = "strava") -> int:
+    digest = hashlib.sha256(f"vault_sync:{provider}:{user_id}".encode()).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
+def _lock_user_vault_sync_state(
+    db: Session,
+    user_id: uuid.UUID,
+    *,
+    provider: str = "strava",
+) -> VaultSyncState | None:
+    stmt = select(VaultSyncState).where(
+        VaultSyncState.user_id == user_id,
+        VaultSyncState.provider == provider,
+    )
+    if db.get_bind().dialect.name == "postgresql":
+        # Serialize per-user sync state creation and manual budget accounting on Postgres.
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(:lock_key)"),
+            {"lock_key": _vault_sync_advisory_lock_key(user_id, provider)},
+        )
+        stmt = stmt.with_for_update()
+    return db.scalar(stmt)
+
+
+def compute_manual_sync_budget(
+    db: Session,
+    settings: Settings,
+    *,
+    user_id: uuid.UUID,
+    now: datetime | None = None,
+) -> ManualSyncBudgetSnapshot:
+    """Compute remaining rolling-window manual Strava sync slots for a user."""
+    current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
+    limit = settings.strava_manual_sync_limit
+    window = timedelta(seconds=settings.strava_manual_sync_window_s)
+    window_start = current_time - window
+
+    active = list(
+        db.scalars(
+            select(VaultManualSyncCharge.created_at)
+            .where(
+                VaultManualSyncCharge.user_id == user_id,
+                VaultManualSyncCharge.created_at > window_start,
+            )
+            .order_by(VaultManualSyncCharge.created_at.asc())
+        ).all()
+    )
+    remaining = max(0, limit - len(active))
+    if remaining > 0:
+        return ManualSyncBudgetSnapshot(
+            limit=limit,
+            remaining=remaining,
+            reset_at=None,
+            retry_after_seconds=None,
+        )
+
+    next_free = ensure_utc(active[len(active) - limit])
+    reset_at = next_free + window
+    retry_after_seconds = max(1, math.ceil((reset_at - current_time).total_seconds()))
+    return ManualSyncBudgetSnapshot(
+        limit=limit,
+        remaining=0,
+        reset_at=reset_at,
+        retry_after_seconds=retry_after_seconds,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -958,11 +1065,16 @@ def run_vault_sync_steps(
             now=current_time,
         )
 
-        if state.current_page == 0 and state.phase in {
-            "idle",
-            "discovering_pages",
-            "rate_limit_paused",
-        }:
+        if (
+            state.mode == "full_backfill"
+            and state.current_page == 0
+            and state.phase
+            in {
+                "idle",
+                "discovering_pages",
+                "rate_limit_paused",
+            }
+        ):
             proceed = _run_strava_discovery(
                 db=db,
                 settings=settings,
@@ -977,6 +1089,7 @@ def run_vault_sync_steps(
 
         auth_headers = {"Authorization": f"Bearer {access_token}"}
         pages_fetched = 0
+        fetched_athlete_gears = False
 
         while max_pages is None or pages_fetched < max_pages:
             state.status = "running"
@@ -1002,9 +1115,9 @@ def run_vault_sync_steps(
             should_pause, next_retry, rl = compute_rate_limit_pause(
                 resp.headers, resp.status_code, current_time
             )
-            _apply_rate_limit_info(state, rl)
 
             if resp.status_code == 429:
+                _apply_rate_limit_info(state, rl)
                 state.status = "rate_limited"
                 state.phase = "rate_limit_paused"
                 state.next_retry_at = next_retry
@@ -1014,8 +1127,10 @@ def run_vault_sync_steps(
                 return state
 
             if resp.status_code != 200:
+                _apply_rate_limit_info(state, rl)
                 state.status = "failed"
                 state.phase = "failed"
+                state.last_failed_at = current_time
                 state.lease_expires_at = None
                 state.last_error = f"Strava activities fetch failed (status={resp.status_code})"
                 db.commit()
@@ -1023,8 +1138,10 @@ def run_vault_sync_steps(
 
             items = resp.json()
             if not isinstance(items, list):
+                _apply_rate_limit_info(state, rl)
                 state.status = "failed"
                 state.phase = "failed"
+                state.last_failed_at = current_time
                 state.lease_expires_at = None
                 state.last_error = "Malformed Strava activities response payload"
                 db.commit()
@@ -1039,6 +1156,54 @@ def run_vault_sync_steps(
                 ).all()
             )
             gear_names = {g.gear_id: g.name for g in gear_rows}
+
+            if state.mode == "incremental" and not fetched_athlete_gears and not should_pause:
+                unknown_gear_ids = {
+                    gear_id
+                    for raw_item in items
+                    if isinstance(raw_item, dict)
+                    and (gear_id := _opt_str(raw_item.get("gear_id"), 64)) is not None
+                    and gear_id not in gear_names
+                    and not (
+                        isinstance(raw_item.get("gear"), Mapping)
+                        and _opt_str(raw_item["gear"].get("name"), 160) is not None
+                    )
+                }
+                if unknown_gear_ids:
+                    # End the read-only implicit transaction before HTTP I/O.
+                    db.rollback()
+                    athlete_resp = _strava_vault_request(
+                        client_factory,
+                        settings,
+                        "GET",
+                        "/api/v3/athlete",
+                        headers=auth_headers,
+                    )
+                    fetched_athlete_gears = True
+                    gear_pause, gear_next_retry, gear_rl = compute_rate_limit_pause(
+                        athlete_resp.headers, athlete_resp.status_code, current_time
+                    )
+                    _apply_rate_limit_info(state, rl)
+                    _apply_rate_limit_info(state, gear_rl)
+                    if athlete_resp.status_code == 200:
+                        athlete_json = athlete_resp.json()
+                        if isinstance(athlete_json, dict):
+                            gear_names = upsert_strava_gears(
+                                db,
+                                user_id=state.user_id,
+                                athlete_payload=athlete_json,
+                                now=current_time,
+                            )
+                    if athlete_resp.status_code == 429 or gear_pause:
+                        should_pause = True
+                        if gear_next_retry is not None and (
+                            next_retry is None or gear_next_retry > next_retry
+                        ):
+                            next_retry = gear_next_retry
+                else:
+                    _apply_rate_limit_info(state, rl)
+            else:
+                _apply_rate_limit_info(state, rl)
 
             page_ext_ids: list[str] = []
             for raw_item in items:
@@ -1132,12 +1297,17 @@ def run_vault_sync_steps(
                         VaultActivity.source_provider == "strava",
                     )
                 )
-                if latest_started is not None:
-                    state.incremental_after_epoch = int(ensure_utc(latest_started).timestamp())
+                state.incremental_after_epoch = (
+                    int(ensure_utc(latest_started).timestamp())
+                    if latest_started is not None
+                    else None
+                )
 
                 state.status = "completed"
                 state.phase = "completed"
                 state.last_synced_at = current_time
+                state.last_completed_at = current_time
+                state.last_failed_at = None
                 state.last_error = None
                 state.next_retry_at = None
                 state.lease_expires_at = None
@@ -1178,6 +1348,7 @@ def run_vault_sync_steps(
             else:
                 refreshed.status = "failed"
                 refreshed.phase = "failed"
+                refreshed.last_failed_at = current_time
                 refreshed.next_retry_at = None
             refreshed.lease_expires_at = None
             refreshed.last_error = f"{type(exc).__name__}: {exc}"[:500]
@@ -1188,45 +1359,20 @@ def run_vault_sync_steps(
         raise
 
 
-def start_or_resume_strava_vault_sync(
+def _enqueue_strava_vault_sync_locked(
     db: Session,
-    settings: Settings,
     *,
     user_id: uuid.UUID,
-    mode: str = "incremental",
-    after: str | None = None,
-    before: str | None = None,
-    inline_first_page: bool = True,
-    http_client_factory: Callable[[], httpx.Client] | None = None,
-    now: datetime | None = None,
+    state: VaultSyncState | None,
+    resolved_mode: VaultSyncMode,
+    current_time: datetime,
+    after_epoch: int | None = None,
+    before_epoch: int | None = None,
 ) -> VaultSyncState:
-    """Durably enqueue a Strava sync; provider requests belong to the worker only."""
-    current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
-    resolved_mode: VaultSyncMode = (
-        "full_backfill" if mode in {"full", "full_backfill"} else "incremental"
-    )
+    if state is None:
+        state = VaultSyncState(user_id=user_id, provider="strava")
+        db.add(state)
 
-    after_epoch = parse_filter_epoch(after, end_of_day=False) if after is not None else None
-    before_epoch = parse_filter_epoch(before, end_of_day=True) if before is not None else None
-    if after_epoch is not None and before_epoch is not None and after_epoch > before_epoch:
-        raise ValueError("'after' filter must be <= 'before' filter")
-
-    conn = db.scalar(
-        select(OAuthConnection).where(
-            OAuthConnection.user_id == user_id,
-            OAuthConnection.provider == "strava",
-        )
-    )
-    if conn is None:
-        raise LookupError("Strava account is not connected")
-
-    state = get_or_create_vault_sync_state(db, user_id, provider="strava")
-    # Active/waiting work is authoritative: repeated requests must not erase its
-    # cursor, progress, retry deadline, or lease.
-    if state.status in {"queued", "running", "rate_limited"}:
-        return state
-
-    # Start a fresh run only after the previous run reached a terminal state.
     state.mode = resolved_mode
     state.status = "queued"
     state.phase = "discovering_pages"
@@ -1253,24 +1399,167 @@ def start_or_resume_strava_vault_sync(
     else:
         resolved_after = after_epoch
         if resolved_after is None:
-            if state.incremental_after_epoch is not None:
-                resolved_after = max(0, int(state.incremental_after_epoch) - 3600)
-            else:
-                latest_started = db.scalar(
-                    select(func.max(VaultActivity.started_at)).where(
-                        VaultActivity.user_id == user_id,
-                        VaultActivity.source_provider == "strava",
-                    )
+            latest_started = db.scalar(
+                select(func.max(VaultActivity.started_at)).where(
+                    VaultActivity.user_id == user_id,
+                    VaultActivity.source_provider == "strava",
                 )
-                if latest_started is not None:
-                    resolved_after = max(0, int(ensure_utc(latest_started).timestamp()) - 3600)
+            )
+            if latest_started is not None:
+                resolved_after = max(0, int(ensure_utc(latest_started).timestamp()) - 3600)
+            elif state.backfill_completed_at is not None and (
+                state.last_completed_at is not None or state.incremental_after_epoch is None
+            ):
+                fallback_ts = state.last_completed_at or state.backfill_completed_at
+                resolved_after = max(0, int(ensure_utc(fallback_ts).timestamp()) - 3600)
+            elif state.incremental_after_epoch is not None:
+                resolved_after = max(0, int(state.incremental_after_epoch) - 3600)
         state.incremental_after_epoch = resolved_after
         state.backfill_cursor_before_epoch = (
             before_epoch if before_epoch is not None else int(current_time.timestamp())
         )
+    return state
 
+
+def start_or_resume_strava_vault_sync(
+    db: Session,
+    settings: Settings,
+    *,
+    user_id: uuid.UUID,
+    mode: str = "incremental",
+    after: str | None = None,
+    before: str | None = None,
+    inline_first_page: bool = True,
+    http_client_factory: Callable[[], httpx.Client] | None = None,
+    now: datetime | None = None,
+    charge_manual_budget: bool = False,
+) -> VaultSyncState:
+    """Durably enqueue a Strava sync; provider requests belong to the worker only."""
+    current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
+    resolved_mode: VaultSyncMode = (
+        "full_backfill" if mode in {"full", "full_backfill"} else "incremental"
+    )
+
+    after_epoch = parse_filter_epoch(after, end_of_day=False) if after is not None else None
+    before_epoch = parse_filter_epoch(before, end_of_day=True) if before is not None else None
+    if after_epoch is not None and before_epoch is not None and after_epoch > before_epoch:
+        raise ValueError("'after' filter must be <= 'before' filter")
+
+    conn = db.scalar(
+        select(OAuthConnection).where(
+            OAuthConnection.user_id == user_id,
+            OAuthConnection.provider == "strava",
+        )
+    )
+    if conn is None:
+        raise LookupError("Strava account is not connected")
+
+    state = _lock_user_vault_sync_state(db, user_id, provider="strava")
+    # Active/waiting work is authoritative: repeated requests must not erase its
+    # cursor, progress, retry deadline, or lease, nor charge manual sync budget.
+    if state is not None and state.status in {"queued", "running", "rate_limited"}:
+        return state
+
+    if charge_manual_budget:
+        budget = compute_manual_sync_budget(db, settings, user_id=user_id, now=current_time)
+        if budget.remaining == 0:
+            db.rollback()
+            assert budget.reset_at is not None and budget.retry_after_seconds is not None
+            raise ManualSyncBudgetExceededError(
+                limit=budget.limit,
+                window_seconds=settings.strava_manual_sync_window_s,
+                reset_at=budget.reset_at,
+                retry_after_seconds=budget.retry_after_seconds,
+            )
+        window_start = current_time - timedelta(seconds=settings.strava_manual_sync_window_s)
+        db.execute(
+            delete(VaultManualSyncCharge).where(
+                VaultManualSyncCharge.user_id == user_id,
+                VaultManualSyncCharge.created_at <= window_start,
+            )
+        )
+        db.add(VaultManualSyncCharge(user_id=user_id, created_at=current_time))
+
+    if resolved_mode == "incremental" and (state is None or state.backfill_completed_at is None):
+        resolved_mode = "full_backfill"
+
+    state = _enqueue_strava_vault_sync_locked(
+        db,
+        user_id=user_id,
+        state=state,
+        resolved_mode=resolved_mode,
+        current_time=current_time,
+        after_epoch=after_epoch,
+        before_epoch=before_epoch,
+    )
     db.commit()
     return state
+
+
+def enqueue_login_strava_vault_sync(
+    db: Session,
+    settings: Settings,
+    *,
+    user_id: uuid.UUID,
+    now: datetime | None = None,
+) -> bool:
+    """Best-effort enqueue of a Strava Vault sync on explicit login (no manual charge)."""
+    current_time = ensure_utc(now) if now is not None else datetime.now(UTC)
+    try:
+        conn = db.scalar(
+            select(OAuthConnection).where(
+                OAuthConnection.user_id == user_id,
+                OAuthConnection.provider == "strava",
+            )
+        )
+        if conn is None:
+            return False
+
+        state = _lock_user_vault_sync_state(db, user_id, provider="strava")
+        if state is None or (state.status == "idle" and state.backfill_completed_at is None):
+            _enqueue_strava_vault_sync_locked(
+                db,
+                user_id=user_id,
+                state=state,
+                resolved_mode="full_backfill",
+                current_time=current_time,
+            )
+            db.commit()
+            return True
+
+        if state.status in {"queued", "running", "rate_limited"}:
+            return False
+
+        if state.backfill_completed_at is None:
+            return False
+
+        cooldown = timedelta(seconds=settings.strava_login_sync_cooldown_s)
+        if cooldown > timedelta(0):
+            if (
+                state.last_completed_at is not None
+                and ensure_utc(state.last_completed_at) + cooldown > current_time
+            ):
+                return False
+            if (
+                state.status == "failed"
+                and state.last_failed_at is not None
+                and ensure_utc(state.last_failed_at) + cooldown > current_time
+            ):
+                return False
+
+        _enqueue_strava_vault_sync_locked(
+            db,
+            user_id=user_id,
+            state=state,
+            resolved_mode="incremental",
+            current_time=current_time,
+        )
+        db.commit()
+        return True
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Best-effort login Strava sync enqueue failed (%s)", type(exc).__name__)
+        return False
 
 
 def _eligible_vault_sync_condition(now: datetime) -> Any:
@@ -1365,6 +1654,7 @@ def process_pending_vault_syncs(
         if conn is None:
             state.status = "failed"
             state.phase = "failed"
+            state.last_failed_at = current_time
             state.lease_expires_at = None
             state.last_error = "No active Strava OAuth connection for user"
             db.commit()
@@ -1534,6 +1824,7 @@ def build_vault_sync_status(
         conn is not None
         and (settings.strava_verify_token or settings.strava_webhook_subscription_id)
     )
+    budget = compute_manual_sync_budget(db, settings, user_id=user_id, now=now_utc)
 
     return VaultSyncStatusOut(
         connected=conn is not None,
@@ -1575,6 +1866,9 @@ def build_vault_sync_status(
         strava_daily_usage=daily_usage_str,
         webhook_active=webhook_active,
         last_error=state.last_error if state is not None else None,
+        manual_sync_limit=budget.limit,
+        manual_sync_remaining=budget.remaining,
+        manual_sync_reset_at=budget.reset_at,
     )
 
 

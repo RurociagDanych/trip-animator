@@ -45,6 +45,7 @@ from trip_api.schemas import (
 )
 from trip_api.services import write_audit_event
 from trip_api.vault_sync import (
+    ManualSyncBudgetExceededError,
     backfill_user_stages_to_vault,
     build_vault_sync_status,
     start_or_resume_strava_vault_sync,
@@ -610,12 +611,6 @@ def sync_strava_vault(
     body: VaultSyncStravaRequest | None = None,
 ) -> VaultSyncStatusOut:
     req = body or VaultSyncStravaRequest()
-    check_rate_limit(
-        db,
-        bucket_key=f"vault_sync:{auth.user.id}",
-        limit=10,
-        window_seconds=60,
-    )
 
     try:
         start_or_resume_strava_vault_sync(
@@ -626,11 +621,18 @@ def sync_strava_vault(
             after=req.after,
             before=req.before,
             inline_first_page=req.inline_first_page,
+            charge_manual_budget=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except LookupError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ManualSyncBudgetExceededError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=str(exc),
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
 
     status_out = build_vault_sync_status(db, settings, user_id=auth.user.id)
     write_audit_event(
