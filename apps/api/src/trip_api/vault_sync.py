@@ -154,6 +154,8 @@ def _lock_user_vault_sync_state(
         VaultSyncState.provider == provider,
     )
     if db.get_bind().dialect.name == "postgresql":
+        # Account deletion locks users before vault_sync_states; match that order to avoid deadlocks.
+        db.execute(select(User.id).where(User.id == user_id).with_for_update(read=True))
         # Serialize per-user sync state creation and manual budget accounting on Postgres.
         db.execute(
             text("SELECT pg_advisory_xact_lock(:lock_key)"),

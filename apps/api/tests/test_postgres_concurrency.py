@@ -52,6 +52,7 @@ from trip_api.main import create_app
 from trip_api.rate_limit import check_rate_limit
 from trip_api.security import encrypt_secret, hash_password
 from trip_api.vault_sync import (
+    _lock_user_vault_sync_state,
     process_pending_vault_syncs,
     start_or_resume_strava_vault_sync_with_result,
     upsert_strava_activity_to_vault,
@@ -2721,3 +2722,52 @@ def test_postgres_locked_recheck_sees_state_changed_after_an_unlocked_read(
         assert final.current_page == 5
         assert final.total_upserted == 100
         assert final.lease_expires_at is not None
+
+
+def test_postgres_manual_sync_charge_and_account_delete_lock_in_the_same_order(
+    pg_app_factory: Any,
+) -> None:
+    _app, settings, _engine, sf, _store = pg_app_factory()
+    user = _create_pg_user(sf, "pg-sync-vs-delete@example.com")
+    _seed_pg_strava_oauth(sf, settings, user.id, athlete_id="900003")
+    _seed_completed_vault_state(sf, user.id)
+
+    errors: dict[str, str] = {}
+    manual_locked = Event()
+    delete_started = Event()
+
+    def _manual() -> None:
+        with sf() as db:
+            try:
+                _lock_user_vault_sync_state(db, user.id)
+                manual_locked.set()
+                assert delete_started.wait(10)
+                time.sleep(0.5)
+                db.add(VaultManualSyncCharge(user_id=user.id, created_at=datetime.now(UTC)))
+                db.flush()
+                db.commit()
+                errors["manual"] = "ok"
+            except Exception as exc:
+                errors["manual"] = type(exc).__name__ + ": " + str(exc).splitlines()[0]
+                db.rollback()
+
+    def _delete() -> None:
+        assert manual_locked.wait(10)
+        with sf() as db:
+            try:
+                delete_started.set()
+                db.execute(text("SELECT id FROM users WHERE id = :u FOR UPDATE"), {"u": user.id})
+                db.execute(text("DELETE FROM vault_sync_states WHERE user_id = :u"), {"u": user.id})
+                db.commit()
+                errors["delete"] = "ok"
+            except Exception as exc:
+                errors["delete"] = type(exc).__name__ + ": " + str(exc).splitlines()[0]
+                db.rollback()
+
+    manual = Thread(target=_manual)
+    delete = Thread(target=_delete)
+    manual.start()
+    delete.start()
+    manual.join(30)
+    delete.join(30)
+    assert errors == {"manual": "ok", "delete": "ok"}
