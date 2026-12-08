@@ -612,6 +612,7 @@ def sync_strava_vault(
     body: VaultSyncStravaRequest | None = None,
 ) -> VaultSyncStatusOut:
     req = body or VaultSyncStravaRequest()
+    check_rate_limit(db, bucket_key=f"vault_sync:{auth.user.id}", limit=10, window_seconds=60)
 
     try:
         _state, enqueued = start_or_resume_strava_vault_sync_with_result(

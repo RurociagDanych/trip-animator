@@ -2458,6 +2458,25 @@ def test_manual_retry_of_a_failed_backfill_resumes_from_the_stored_cursor(
         )
 
 
+def test_sync_endpoint_abuse_guard_returns_429_on_the_eleventh_call_in_a_minute(
+    make_harness: HarnessFactory,
+) -> None:
+    h = make_harness()
+    user = h.create_user("abuse-guard@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="590003")
+    client, csrf = h.login_client("abuse-guard@example.com")
+    headers = {"X-CSRF-Token": csrf}
+
+    statuses = [
+        client.post("/api/v1/vault/sync/strava", json={"mode": "incremental"}, headers=headers)
+        for _ in range(11)
+    ]
+
+    assert [r.status_code for r in statuses[:10]] == [202] * 10
+    assert statuses[10].status_code == 429
+    assert "Manual Strava sync limit" not in statuses[10].json()["detail"]
+
+
 def test_lazy_athlete_gear_fetch_malformed_json_does_not_fail_sync(
     make_harness: HarnessFactory,
     monkeypatch: pytest.MonkeyPatch,
