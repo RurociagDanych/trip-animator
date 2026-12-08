@@ -248,3 +248,19 @@ def test_botocore_errors_end_the_batch_without_recording_failures(
 
     assert _run(harness) == {"verified": 0, "failed": 0}
     assert all(_row(harness, i).reuse_verify_failed_at is None for i in ids)
+
+
+def test_a_stale_fingerprint_is_reverified_after_the_null_ones(harness: AppHarness) -> None:
+    user = harness.create_user("backfill-stale@example.test")
+    ids = sorted(_seed_standalone_original(harness, user.id)[0] for _ in range(3))
+    with harness.session_factory() as db:
+        stale = db.get(VaultActivity, ids[0])
+        assert stale is not None
+        stale.reuse_verified_fingerprint = "0" * 64
+        stale.reuse_verified_at = NOW
+        db.commit()
+
+    assert _run(harness, batch_size=2) == {"verified": 2, "failed": 0}
+    assert _row(harness, ids[0]).reuse_verified_fingerprint == "0" * 64
+    assert _run(harness, batch_size=2) == {"verified": 1, "failed": 0}
+    assert all(has_valid_verification(_row(harness, i)) for i in ids)

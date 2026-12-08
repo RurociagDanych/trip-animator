@@ -9,13 +9,14 @@ from time import monotonic
 
 from botocore.exceptions import BotoCoreError, ClientError
 from sqlalchemy import or_, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, load_only, sessionmaker
 from trip_object_store import ObjectStore
 
 from trip_api.db import VaultActivity
 from trip_api.reuse_preview import (
     CheckedSource,
     checked_source,
+    reuse_fingerprint,
     store_verification_results,
 )
 from trip_api.routers.library_projects import standalone_original
@@ -37,26 +38,52 @@ def backfill_reuse_verifications(
     """Verify up to batch_size unverified tracks within budget_s and store the outcomes."""
     current = now.astimezone(UTC) if now is not None else datetime.now(UTC)
     with session_factory() as db:
-        candidates = list(
-            db.scalars(
-                select(VaultActivity)
-                .where(
-                    VaultActivity.has_gps.is_(True),
-                    VaultActivity.disconnected_at.is_(None),
-                    VaultActivity.source_provider == "strava",
-                    VaultActivity.bronze_object_key.is_not(None),
-                    VaultActivity.silver_object_key.is_not(None),
-                    VaultActivity.source_sha256.is_not(None),
-                    VaultActivity.reuse_verified_fingerprint.is_(None),
-                    or_(
-                        VaultActivity.reuse_verify_failed_at.is_(None),
-                        VaultActivity.reuse_verify_failed_at < current - RETRY_AFTER,
-                    ),
+        # Rows with a stored fingerprint cannot be filtered in SQL (it is computed in Python), so
+        # read only the columns it and standalone_original need; NULL ones sort first.
+        rows = db.scalars(
+            select(VaultActivity)
+            .options(
+                load_only(
+                    VaultActivity.id,
+                    VaultActivity.user_id,
+                    VaultActivity.name,
+                    VaultActivity.activity_type,
+                    VaultActivity.started_at,
+                    VaultActivity.source_provider,
+                    VaultActivity.strava_activity_id,
+                    VaultActivity.external_activity_id,
+                    VaultActivity.bronze_object_key,
+                    VaultActivity.silver_object_key,
+                    VaultActivity.source_sha256,
+                    VaultActivity.reuse_verified_fingerprint,
+                    VaultActivity.reuse_verify_failed_at,
                 )
-                .order_by(VaultActivity.reuse_verify_failed_at.is_not(None), VaultActivity.id)
-                .limit(batch_size)
             )
+            .where(
+                VaultActivity.has_gps.is_(True),
+                VaultActivity.disconnected_at.is_(None),
+                VaultActivity.source_provider == "strava",
+                VaultActivity.bronze_object_key.is_not(None),
+                VaultActivity.silver_object_key.is_not(None),
+                VaultActivity.source_sha256.is_not(None),
+                or_(
+                    VaultActivity.reuse_verify_failed_at.is_(None),
+                    VaultActivity.reuse_verify_failed_at < current - RETRY_AFTER,
+                ),
+            )
+            .order_by(
+                VaultActivity.reuse_verified_fingerprint.is_not(None),
+                VaultActivity.reuse_verify_failed_at.is_not(None),
+                VaultActivity.id,
+            )
+            .execution_options(yield_per=500)
         )
+        candidates: list[VaultActivity] = []
+        for row in rows:
+            if row.reuse_verified_fingerprint != reuse_fingerprint(row):
+                candidates.append(row)
+                if len(candidates) >= batch_size:
+                    break
         db.expunge_all()
     # No transaction is open from here until the results are stored.
     verified: dict[uuid.UUID, CheckedSource] = {}
