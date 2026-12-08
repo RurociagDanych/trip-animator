@@ -743,6 +743,49 @@ def test_scheduler_promotes_completed_state_without_backfill_to_full_backfill_on
     assert second["incrementals_queued"] == 0
 
 
+def test_scheduler_does_not_count_a_sync_that_became_active_before_the_lock(
+    airflow_harness: AirflowTaskHarness,
+    monkeypatch: Any,
+) -> None:
+    import trip_api.vault_sync as vault_sync_mod
+
+    user = airflow_harness.create_user("raced-enqueue@example.com")
+    _seed_strava_connection(airflow_harness, user.id, athlete_id="9108")
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    with airflow_harness.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="incremental",
+                backfill_completed_at=now - timedelta(days=3),
+                last_completed_at=now - timedelta(days=2),
+            )
+        )
+        db.commit()
+
+    real_lock = vault_sync_mod._lock_user_vault_sync_state
+
+    def racing_lock(*args: Any, **kwargs: Any) -> Any:
+        with airflow_harness.session_factory() as other:
+            row = other.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+            assert row is not None
+            row.status = "queued"
+            row.current_page = 3
+            other.commit()
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(vault_sync_mod, "_lock_user_vault_sync_state", racing_lock)
+    result = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory, airflow_harness.settings, now=now
+    )
+
+    assert result["incrementals_queued"] == 0
+    assert result["backfills_queued"] == 0
+
+
 def test_scheduler_drains_webhooks_and_enrichment_regardless_of_sync_budget(
     airflow_harness: AirflowTaskHarness,
     monkeypatch: Any,

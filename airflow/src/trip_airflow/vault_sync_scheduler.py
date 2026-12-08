@@ -15,7 +15,7 @@ from trip_api.library_enrichment import enqueue_library_enrichment
 from trip_api.vault_sync import (
     completed_sync_reference_at,
     process_pending_vault_syncs,
-    start_or_resume_strava_vault_sync,
+    start_or_resume_strava_vault_sync_with_result,
 )
 from trip_object_store import build_object_store
 
@@ -96,7 +96,7 @@ def discover_queue_and_process_vault_syncs(
             else:
                 continue
 
-            start_or_resume_strava_vault_sync(
+            _state, enqueued = start_or_resume_strava_vault_sync_with_result(
                 db,
                 settings,
                 user_id=user_id,
@@ -104,7 +104,10 @@ def discover_queue_and_process_vault_syncs(
                 now=current_time,
                 charge_manual_budget=False,
             )
-            counters["backfills_queued" if mode == "full_backfill" else "incrementals_queued"] += 1
+            if enqueued:
+                counters[
+                    "backfills_queued" if mode == "full_backfill" else "incrementals_queued"
+                ] += 1
 
     with session_factory() as db:
         stats = process_pending_vault_syncs(
