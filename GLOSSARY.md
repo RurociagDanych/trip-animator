@@ -24,6 +24,18 @@ _Avoid_: Activity Library, training history
 A division of an activity's material into segments for one trip or animation project. It does not divide the library activity or change its use in other projects.
 _Avoid_: Splitting the library activity
 
+**Daily Sync**:
+The automatic background Strava synchronization that refreshes a user's Activity Library once per rolling 24-hour interval after the last completed sync.
+_Avoid_: 30-minute poll, hourly sync, scheduled backfill
+
+**Login Sync**:
+An automatic incremental Strava synchronization started when a user signs in, bounded by a short cooldown and independent of the Manual Sync Budget.
+_Avoid_: Session sync, page-load sync
+
+**Manual Sync Budget**:
+The per-user rolling hourly allowance limiting how many times a user may manually start a Strava Activity Library synchronization.
+_Avoid_: Strava rate limit (the upstream provider quota), API throttle
+
 ## Trip Playback
 
 **Cinematic Photo Stop**:

@@ -2,7 +2,7 @@
 
 > Purpose: Specify the Activity Library product scope, contracts and acceptance criteria.
 > Audience: contributors, reviewers
-> Last reviewed: 2026-11-20
+> Last reviewed: 2026-12-08
 
 Sections:
 
@@ -63,7 +63,7 @@ The product owner explicitly chose to continue planning the persistent Strava AP
 - Private named saved views are included in the first release. They save filter rules and sorting, not a frozen result list. Relative date ranges remain relative; explicit dates remain fixed.
 - Calendar grouping uses the activity's local start date/time. An activity spanning midnight belongs to its start day without splitting basic summaries. Missing source timezone information requires a documented fallback.
 - Rollout includes existing imported Strava activities without duplicating their library identities or changing existing trips, stage edits, or animations. Multiple project usages remain intact. Automatic matching between manual GPX uploads and Strava activities is excluded initially.
-- After historical import, synchronize new and changed activities automatically using provider events plus periodic reconciliation, with a manual sync action. Jobs survive browser closure; retries are idempotent; live updates must not be starved by historical backfill. Show last successful synchronization, progress, failures, and rate-limit waits.
+- After historical import, synchronize new and changed activities automatically using provider events plus a rolling Daily Sync (once per 24 hours after the last completed sync) and a Login Sync on explicit sign-in (with a short cooldown), alongside a user-triggered manual sync bounded by a rolling Manual Sync Budget (default 3 per hour per user). Jobs survive browser closure; retries are idempotent; live updates must not be starved by historical backfill. Show last successful synchronization, progress, failures, rate-limit waits, and remaining Manual Sync Budget. See [ADR 0005](../decisions/0005-strava-sync-budget.md).
 - Provider changes update the library, not existing project edits automatically. Used stages may expose an explicit source-update action. Splitting an activity while preparing an animation is strictly project-local: it creates or changes project segments, not additional library activities or provider activities. The original library activity remains intact; other projects using it are unaffected. Any source-update operation must account for project-local splits and must not silently replace or discard them.
 - Distinguish reversible hiding from confirmed data deletion. Hidden activities are excluded from default results, maps, and statistics. Deletion must disclose project usages and prevent automatic resurrection during sync. Neither operation deletes the provider's activity. Source deletion and account disconnection need separate lifecycle rules.
 - Design and validate against a reference history of 20,000 activities per user, without making this an account cap. Support desktop and mobile with persistent common filters across views; avoid loading the whole catalog or all detailed track points into the browser.
@@ -119,7 +119,12 @@ This sequence contains usable vertical slices. A passed slice is not acceptance 
 - Metadata ingestion and track enrichment expose distinct readiness states. Metadata-first results are useful before all tracks finish.
 - Catalog list requests never read track artifacts. `waiting` in the list includes tracks that have not yet been verified for reuse. The authenticated `POST /api/v1/vault/activities/reuse-status` checks up to 200 IDs and omits missing, disconnected, or foreign activities. A recent successful standalone verification is an advisory preview, not authorization to copy: project creation and append still verify the original artifacts.
 - Durable server-side state records history progress, cursors, pending enrichment, retry/rate-limit timing, and recoverable failures. Browser polling observes work rather than owning its lifetime.
-- Idempotent retries, historical scans, live updates, and reconciliation use the same canonical source identity. Provider rate limits are respected; a bounded page or temporary rate limit is not reported as complete history.
+- Idempotent retries, historical scans, live updates, Daily Sync, Login Sync, and manual sync use the same canonical source identity. Provider rate limits are respected; a bounded page or temporary rate limit is not reported as complete history.
+- Sync triggers conserve provider quota ([ADR 0005](../decisions/0005-strava-sync-budget.md)):
+  - **Daily Sync** queues an incremental sync once a user's last completed sync is at least 24 hours old (rolling, configurable); any completed sync resets the clock. A failed incremental sync (after Historical Import has completed) becomes eligible for Daily Sync again 24 hours after the failed attempt; a failed incomplete Historical Import requires explicit manual retry.
+  - **Login Sync** queues a best-effort incremental sync on explicit sign-in flows (never on session-check requests), skips if a sync is already active or rate-limited or if a sync completed within the 15-minute cooldown, never blocks or fails authentication, and does not spend Manual Sync Budget.
+  - **Manual Sync Budget** caps user-initiated `POST /api/v1/vault/sync/strava` enqueues at 3 per rolling 60-minute window per user (configurable), charging a slot only when a new sync is actually enqueued (not on validation errors, disconnected accounts, or active/rate-limited no-ops). `GET /api/v1/vault/sync/status` exposes the remaining budget and next reset time, and exhausted requests return HTTP `429` with `Retry-After`.
+  - Incremental runs use an overlap-safe activity `start_date` cursor (`incremental_after_epoch - 3600`, falling back to `last_completed_at - 3600` for empty backfilled libraries), promote pre-backfill triggers to Historical Import (`full_backfill`), and skip unconditional athlete-profile fetches unless an unknown gear identifier appears. Webhook ingestion and one-time track enrichment remain outside the daily/login/manual budget.
 - Disconnect stops future provider work; existing project records are not automatically destroyed. An explicit permanent-delete flow must preview project impact and prevent silent reimport.
 - Provider deletion/revocation processing must be distinguished from manual disconnect. Broader-release handling and permission remain subject to the recorded provider-policy risk; this specification does not declare preservation of API-derived copies to be authorized.
 - Public sharing of library data is disabled. Existing trip-sharing behavior must not expose private library endpoints, source credentials, or unrelated activities.
@@ -133,7 +138,7 @@ Approved test boundaries are authenticated HTTP catalog/sync/project-stage endpo
 - Repeating imports does not create duplicate canonical identities or automatic projects. Closing the browser and resuming work does not lose the server-side job.
 - A matching activity outside the first page is found by server search. Filtered list totals and basic summary values agree, including missing-measurement and no-GPS cases.
 - A different user's list, details, geometry, and source usages remain inaccessible.
-- Import entry points are absent from Atlas and available in the library. Failures, rate-limit waits, incomplete history, and pending tracks have truthful UI states.
+- Import entry points are absent from Atlas and available in the library. Failures, rate-limit waits, incomplete history, pending tracks, and remaining or exhausted Manual Sync Budget have truthful UI states (including disabling manual sync while rate-limited or out of budget).
 - Desktop and mobile library navigation preserve the selection between list, map, statistics, and details. Verify actual browser interactions and screenshots, not only component mocks.
 - Benchmark the reference history of 20,000 activities before claiming scale acceptance. Check bounded API results and bounded geometry rendering; record measured timings rather than promising unmeasured targets.
 - Run focused regression checks while implementing, independent review for persistence/identity changes, and an integrated final candidate check. Existing concurrency, ownership, and project-edit protections remain covered. Any unavailable gate is reported as blocked, not passed.
@@ -171,4 +176,4 @@ Public references: https://www.statshunters.com/faq ; https://developers.strava.
 
 ## Glossary
 
-The Activity Library domain language (Activity Library, Historical Import, Library Activity, Atlas, Project-local Split) is defined in [GLOSSARY.md](../../GLOSSARY.md).
+The Activity Library domain language (Activity Library, Historical Import, Library Activity, Atlas, Project-local Split, Daily Sync, Login Sync, Manual Sync Budget) is defined in [GLOSSARY.md](../../GLOSSARY.md).
