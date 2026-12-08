@@ -15,8 +15,6 @@ from trip_api.library_enrichment import enqueue_library_enrichment
 from trip_api.vault_sync import process_pending_vault_syncs, start_or_resume_strava_vault_sync
 from trip_object_store import build_object_store
 
-INCREMENTAL_INTERVAL = timedelta(minutes=30)
-
 
 def discover_queue_and_process_vault_syncs(
     session_factory: sessionmaker[Session],
@@ -27,12 +25,9 @@ def discover_queue_and_process_vault_syncs(
     max_pages_per_sync: int = 2,
     http_client_factory: Callable[[], httpx.Client] | None = None,
 ) -> dict[str, int]:
-    """Queue due work and advance a bounded number of eligible syncs.
-
-    Only safe aggregate counters leave the task; connection and ORM data stay local.
-    Existing queued, running, rate-limited, and failed work is never reset here.
-    """
+    """Queue due Daily Sync work and advance bounded Vault sync and ingest queues."""
     current_time = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    daily_interval = timedelta(seconds=settings.strava_daily_sync_interval_s)
     counters = {
         "connections_discovered": 0,
         "backfills_queued": 0,
@@ -70,22 +65,38 @@ def discover_queue_and_process_vault_syncs(
             )
             if state is None:
                 mode = "full_backfill"
-            elif state.status in {"queued", "running", "rate_limited", "failed"}:
+            elif state.status in {"queued", "running", "rate_limited"}:
                 continue
+            elif state.status == "idle" and state.backfill_completed_at is None:
+                # GPX-first users can get an idle row from vault_version bumps before connect.
+                mode = "full_backfill"
             elif state.backfill_completed_at is None:
-                # History that is in progress or failed is not restarted by discovery.
+                # Failed incomplete backfills require manual retry, never automatic re-queueing.
                 continue
-            elif (
-                state.status == "completed"
-                and state.last_synced_at is not None
-                and _as_utc(state.last_synced_at) + INCREMENTAL_INTERVAL <= current_time
-            ):
-                mode = "incremental"
+            elif state.status == "failed":
+                failure_ref = state.last_failed_at or state.started_at
+                if failure_ref is None or _as_utc(failure_ref) + daily_interval <= current_time:
+                    mode = "incremental"
+                else:
+                    continue
+            elif state.status == "completed":
+                if (
+                    state.last_completed_at is not None
+                    and _as_utc(state.last_completed_at) + daily_interval <= current_time
+                ):
+                    mode = "incremental"
+                else:
+                    continue
             else:
                 continue
 
             start_or_resume_strava_vault_sync(
-                db, settings, user_id=user_id, mode=mode, now=current_time
+                db,
+                settings,
+                user_id=user_id,
+                mode=mode,
+                now=current_time,
+                charge_manual_budget=False,
             )
             counters["backfills_queued" if mode == "full_backfill" else "incrementals_queued"] += 1
 

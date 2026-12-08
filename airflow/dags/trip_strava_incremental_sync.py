@@ -1,4 +1,4 @@
-"""Minute scheduler for canonical Strava Vault backfill and reconciliation."""
+"""Minute worker for Strava Vault queues and rolling daily sync discovery."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from trip_airflow.vault_sync_scheduler import discover_queue_and_process_vault_s
 
 @dag(
     dag_id="trip_strava_incremental_sync",
-    description="Queue due Strava history/reconciliation work and advance the Vault worker.",
+    description="Queue due daily Strava syncs and drain Vault sync and ingest queues.",
     schedule="* * * * *",
     start_date=datetime(2026, 1, 1, tzinfo=UTC),
     catchup=False,

@@ -2,14 +2,23 @@ from __future__ import annotations
 
 import json
 import socket
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import httpx
 from sqlalchemy import select
 from trip_airflow.vault_sync_scheduler import discover_queue_and_process_vault_syncs
-from trip_api.db import IngestJob, OAuthConnection, Project, Stage, VaultActivity, VaultSyncState
+from trip_api.db import (
+    IngestJob,
+    OAuthConnection,
+    Project,
+    Stage,
+    VaultActivity,
+    VaultManualSyncCharge,
+    VaultSyncState,
+)
 from trip_api.security import encrypt_secret
+from trip_api.vault_sync import bump_user_vault_version, start_or_resume_strava_vault_sync
 
 if TYPE_CHECKING:
     from conftest import AirflowTaskHarness
@@ -312,3 +321,415 @@ def test_scheduler_does_not_reset_active_or_rate_limited_progress(
             assert state.total_upserted == 300
             assert state.total_skipped_no_gps == 11
             assert state.backfill_cursor_before_epoch == 1_700_000_000
+
+
+def _seed_strava_connection(
+    airflow_harness: AirflowTaskHarness,
+    user_id: Any,
+    *,
+    athlete_id: str,
+) -> None:
+    key = airflow_harness.settings.decoded_encryption_key
+    with airflow_harness.session_factory() as db:
+        db.add(
+            OAuthConnection(
+                user_id=user_id,
+                provider="strava",
+                external_athlete_id=athlete_id,
+                access_token_enc=encrypt_secret(
+                    "access-token-secret", key, aad=f"oauth:{user_id}:strava".encode()
+                ),
+                refresh_token_enc=encrypt_secret(
+                    "refresh-token-secret", key, aad=f"oauth:{user_id}:strava".encode()
+                ),
+                expires_at=datetime(2030, 1, 1, tzinfo=UTC),
+                scope="read,activity:read_all",
+            )
+        )
+        db.commit()
+
+
+def test_scheduler_enforces_rolling_daily_cadence_and_single_call_incremental(
+    airflow_harness: AirflowTaskHarness,
+    monkeypatch: Any,
+) -> None:
+    user = airflow_harness.create_user("daily-cadence@example.com")
+    _seed_strava_connection(airflow_harness, user.id, athlete_id="9101")
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    with airflow_harness.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="incremental",
+                backfill_completed_at=t0 - timedelta(days=3),
+                last_completed_at=t0,
+                last_synced_at=t0 - timedelta(hours=30),
+                updated_at=t0 - timedelta(hours=30),
+            )
+        )
+        db.commit()
+
+    requests: list[str] = []
+
+    def strava_handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        if request.url.path == "/api/v3/athlete/activities":
+            return httpx.Response(200, json=[])
+        return httpx.Response(500, json={"message": f"unexpected {request.url.path}"})
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_public_getaddrinfo)
+    transport = httpx.MockTransport(strava_handler)
+
+    def client_factory() -> httpx.Client:
+        return httpx.Client(transport=transport, follow_redirects=False)
+
+    early = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=t0 + timedelta(hours=23, minutes=59),
+        http_client_factory=client_factory,
+    )
+    assert early["incrementals_queued"] == 0
+    assert early["syncs_claimed"] == 0
+    assert requests == []
+
+    due = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=t0 + timedelta(hours=24),
+        http_client_factory=client_factory,
+    )
+    assert due["incrementals_queued"] == 1
+    assert due["syncs_claimed"] == 1
+    assert due["syncs_completed"] == 1
+    assert requests == ["/api/v3/athlete/activities"]
+
+    manual_time = t0 + timedelta(hours=30)
+    with airflow_harness.session_factory() as db:
+        start_or_resume_strava_vault_sync(
+            db,
+            airflow_harness.settings,
+            user_id=user.id,
+            mode="incremental",
+            now=manual_time,
+            charge_manual_budget=True,
+        )
+    manual_run = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=manual_time,
+        http_client_factory=client_factory,
+    )
+    assert manual_run["incrementals_queued"] == 0
+    assert manual_run["syncs_completed"] == 1
+
+    after_manual_early = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=t0 + timedelta(hours=48),
+        http_client_factory=client_factory,
+    )
+    assert after_manual_early["incrementals_queued"] == 0
+    assert after_manual_early["syncs_claimed"] == 0
+
+    after_manual_due = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=manual_time + timedelta(hours=24),
+        http_client_factory=client_factory,
+    )
+    assert after_manual_due["incrementals_queued"] == 1
+    assert after_manual_due["syncs_completed"] == 1
+
+
+def test_scheduler_respects_configurable_daily_sync_interval(
+    airflow_harness: AirflowTaskHarness,
+    monkeypatch: Any,
+) -> None:
+    user = airflow_harness.create_user("custom-interval@example.com")
+    _seed_strava_connection(airflow_harness, user.id, athlete_id="9102")
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    with airflow_harness.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="incremental",
+                backfill_completed_at=t0 - timedelta(days=1),
+                last_completed_at=t0,
+                last_synced_at=t0,
+            )
+        )
+        db.commit()
+
+    custom_settings = airflow_harness.settings.model_copy(
+        update={"strava_daily_sync_interval_s": 7200}
+    )
+    monkeypatch.setattr(socket, "getaddrinfo", fake_public_getaddrinfo)
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=[]))
+
+    def client_factory() -> httpx.Client:
+        return httpx.Client(transport=transport, follow_redirects=False)
+
+    early = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        custom_settings,
+        now=t0 + timedelta(hours=1, minutes=59),
+        http_client_factory=client_factory,
+    )
+    assert early["incrementals_queued"] == 0
+
+    due = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        custom_settings,
+        now=t0 + timedelta(hours=2),
+        http_client_factory=client_factory,
+    )
+    assert due["incrementals_queued"] == 1
+    assert due["syncs_completed"] == 1
+
+
+def test_scheduler_retries_failed_incremental_from_last_failed_at_or_started_at(
+    airflow_harness: AirflowTaskHarness,
+    monkeypatch: Any,
+) -> None:
+    user_with_failed_ts = airflow_harness.create_user("failed-inc@example.com")
+    user_fallback_started = airflow_harness.create_user("failed-inc-legacy@example.com")
+    _seed_strava_connection(airflow_harness, user_with_failed_ts.id, athlete_id="9103")
+    _seed_strava_connection(airflow_harness, user_fallback_started.id, athlete_id="9104")
+
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    with airflow_harness.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user_with_failed_ts.id,
+                provider="strava",
+                status="failed",
+                phase="failed",
+                mode="incremental",
+                backfill_completed_at=t0 - timedelta(days=2),
+                started_at=t0 - timedelta(minutes=10),
+                last_failed_at=t0,
+            )
+        )
+        db.add(
+            VaultSyncState(
+                user_id=user_fallback_started.id,
+                provider="strava",
+                status="failed",
+                phase="failed",
+                mode="incremental",
+                backfill_completed_at=t0 - timedelta(days=2),
+                started_at=t0,
+                last_failed_at=None,
+            )
+        )
+        db.commit()
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_public_getaddrinfo)
+    transport = httpx.MockTransport(lambda _req: httpx.Response(200, json=[]))
+
+    def client_factory() -> httpx.Client:
+        return httpx.Client(transport=transport, follow_redirects=False)
+
+    early = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=t0 + timedelta(hours=23, minutes=59),
+        http_client_factory=client_factory,
+    )
+    assert early["incrementals_queued"] == 0
+    assert early["syncs_claimed"] == 0
+
+    with airflow_harness.session_factory() as db:
+        bump_user_vault_version(db, user_with_failed_ts.id)
+        db.commit()
+
+    due = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=t0 + timedelta(hours=24),
+        http_client_factory=client_factory,
+    )
+    assert due["incrementals_queued"] == 2
+    assert due["syncs_completed"] == 2
+
+
+def test_scheduler_skips_failed_incomplete_backfill_even_after_daily_interval(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("failed-backfill@example.com")
+    _seed_strava_connection(airflow_harness, user.id, athlete_id="9105")
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    with airflow_harness.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="failed",
+                phase="failed",
+                mode="full_backfill",
+                backfill_completed_at=None,
+                started_at=t0,
+                last_failed_at=t0,
+            )
+        )
+        db.commit()
+
+    result = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=t0 + timedelta(hours=48),
+    )
+    assert result["backfills_queued"] == 0
+    assert result["incrementals_queued"] == 0
+    assert result["syncs_claimed"] == 0
+
+
+def test_scheduler_promotes_idle_gpx_first_state_to_full_backfill(
+    airflow_harness: AirflowTaskHarness,
+    monkeypatch: Any,
+) -> None:
+    user = airflow_harness.create_user("gpx-first@example.com")
+    with airflow_harness.session_factory() as db:
+        bump_user_vault_version(db, user.id)
+        db.commit()
+    _seed_strava_connection(airflow_harness, user.id, athlete_id="9106")
+
+    def strava_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v3/athlete":
+            return httpx.Response(200, json={"id": 9106, "bikes": [], "shoes": []})
+        if request.url.path == "/api/v3/athletes/9106/stats":
+            return httpx.Response(200, json={"all_ride_totals": {"count": 0}})
+        if request.url.path == "/api/v3/athlete/activities":
+            return httpx.Response(200, json=[])
+        return httpx.Response(404)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_public_getaddrinfo)
+    transport = httpx.MockTransport(strava_handler)
+    now = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    result = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=now,
+        http_client_factory=lambda: httpx.Client(transport=transport, follow_redirects=False),
+    )
+
+    assert result["backfills_queued"] == 1
+    assert result["incrementals_queued"] == 0
+    assert result["syncs_completed"] == 1
+    with airflow_harness.session_factory() as db:
+        state = db.scalar(select(VaultSyncState).where(VaultSyncState.user_id == user.id))
+        assert state is not None
+        assert state.mode == "full_backfill"
+        assert state.status == "completed"
+        assert state.backfill_completed_at is not None
+
+
+def test_scheduler_drains_webhooks_and_enrichment_regardless_of_sync_budget(
+    airflow_harness: AirflowTaskHarness,
+    monkeypatch: Any,
+) -> None:
+    user = airflow_harness.create_user("budget-exempt@example.com")
+    _seed_strava_connection(airflow_harness, user.id, athlete_id="9107")
+    t0 = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+
+    with airflow_harness.session_factory() as db:
+        db.add(
+            VaultSyncState(
+                user_id=user.id,
+                provider="strava",
+                status="completed",
+                phase="completed",
+                mode="incremental",
+                backfill_completed_at=t0 - timedelta(days=1),
+                last_completed_at=t0,
+                last_synced_at=t0,
+            )
+        )
+        for idx in range(airflow_harness.settings.strava_manual_sync_limit):
+            db.add(
+                VaultManualSyncCharge(
+                    user_id=user.id,
+                    created_at=t0 - timedelta(minutes=idx + 1),
+                )
+            )
+        db.add(
+            IngestJob(
+                provider="strava",
+                event_type="create",
+                external_owner_id="9107",
+                external_object_id=8801,
+                payload_json={"aspect_type": "create", "object_type": "activity"},
+                status="queued",
+            )
+        )
+        db.add(
+            VaultActivity(
+                user_id=user.id,
+                source_provider="strava",
+                external_activity_id="8802",
+                strava_activity_id=8802,
+                name="Pending enrichment ride",
+                raw_sport_type="Ride",
+                activity_type="cycling",
+                started_at=t0 - timedelta(hours=2),
+                local_date=date(2026, 6, 1),
+                has_gps=True,
+                silver_object_key=None,
+            )
+        )
+        db.commit()
+
+    def make_activity(activity_id: int, name: str) -> dict[str, Any]:
+        return {
+            "id": activity_id,
+            "name": name,
+            "type": "Ride",
+            "sport_type": "Ride",
+            "start_date": "2026-06-01T10:00:00Z",
+            "start_latlng": [46.5, 11.8],
+            "end_latlng": [46.52, 11.82],
+            "map": {"summary_polyline": "_p~iF~ps|U_ulLnnqC_mqNvxq`@"},
+            "distance": 3200,
+            "moving_time": 600,
+        }
+
+    streams_payload = {
+        "latlng": {"data": [[46.5, 11.8], [46.51, 11.81], [46.52, 11.82]]},
+        "time": {"data": [0, 60, 120]},
+        "altitude": {"data": [1000, 1010, 1020]},
+    }
+
+    def strava_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v3/activities/8801":
+            return httpx.Response(200, json=make_activity(8801, "Webhook ride"))
+        if request.url.path == "/api/v3/activities/8801/streams":
+            return httpx.Response(200, json=streams_payload)
+        if request.url.path == "/api/v3/activities/8802":
+            return httpx.Response(200, json=make_activity(8802, "Pending enrichment ride"))
+        if request.url.path == "/api/v3/activities/8802/streams":
+            return httpx.Response(200, json=streams_payload)
+        return httpx.Response(404)
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_public_getaddrinfo)
+    transport = httpx.MockTransport(strava_handler)
+    result = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory,
+        airflow_harness.settings,
+        now=t0 + timedelta(minutes=1),
+        http_client_factory=lambda: httpx.Client(transport=transport, follow_redirects=False),
+    )
+
+    assert result["backfills_queued"] == 0
+    assert result["incrementals_queued"] == 0
+    assert result["syncs_claimed"] == 0
+    assert result["enrichment_jobs_queued"] == 1
+    assert result["ingest_jobs_claimed"] == 2
+    assert result["ingest_jobs_succeeded"] == 2
+    assert result["ingest_jobs_failed"] == 0
