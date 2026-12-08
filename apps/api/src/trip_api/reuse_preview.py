@@ -6,10 +6,18 @@ import hashlib
 import threading
 import uuid
 from collections import OrderedDict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 
+from sqlalchemy import text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session
+
 from trip_api.db import VaultActivity
+
+_LOCK_NAMESPACE = 0x52455553  # "REUS"
 
 
 def reuse_fingerprint(activity: VaultActivity) -> str:
@@ -81,3 +89,29 @@ def verification_order(activity: VaultActivity) -> tuple[bool, bool, str]:
         activity.reuse_verified_at is not None,
         str(activity.id),
     )
+
+
+@contextmanager
+def user_verification_lock(db: Session, user_id: uuid.UUID) -> Iterator[bool]:
+    """Yield whether this request may read objects for the user; PostgreSQL only guards."""
+    bind = db.get_bind()
+    engine = bind if isinstance(bind, Engine) else bind.engine
+    if engine.dialect.name != "postgresql":
+        yield True
+        return
+    key = int.from_bytes(user_id.bytes[:4], "big", signed=True)
+    params = {"ns": _LOCK_NAMESPACE, "key": key}
+    # Autocommit keeps this connection out of a transaction for the whole I/O loop.
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        acquired = bool(
+            conn.execute(text("SELECT pg_try_advisory_lock(:ns, :key)"), params).scalar_one()
+        )
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    conn.execute(text("SELECT pg_advisory_unlock(:ns, :key)"), params)
+                except Exception:
+                    conn.invalidate()
+                    raise

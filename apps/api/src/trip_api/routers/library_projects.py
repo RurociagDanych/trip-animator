@@ -32,6 +32,7 @@ from trip_api.reuse_preview import (
     has_valid_verification,
     record_verification_failure,
     reuse_fingerprint,
+    user_verification_lock,
     verification_order,
 )
 from trip_api.schemas import ProjectReuseEligibility
@@ -211,45 +212,51 @@ def batch_reuse_preview(
         )
     db.commit()
 
-    deadline = monotonic() + budget_s
-    verified: dict[uuid.UUID, str] = {}
-    for activity in pending:
-        if monotonic() >= deadline:
-            statuses[activity.id] = "waiting"
-            continue
-        if _standalone_original(store, activity) is not None:
-            verified[activity.id] = reuse_fingerprint(activity)
-            statuses[activity.id] = "ready"
-            continue
-        if activity.source_stage_id is not None:
-            source = linked.get(activity.source_stage_id)
-            if source is not None and source.vault_activity_id != activity.id:
-                source = None
-        elif (
-            activity.strava_activity_id in provider_ids
-            and activity.source_provider == "strava"
-            and activity.external_activity_id == str(activity.strava_activity_id)
-        ):
-            source = _verified_unlinked_original(
-                store, activity, by_provider.get(activity.strava_activity_id, [])
-            )
-        else:
-            source = None
-        if source is not None and source.bronze_object_key and source.silver_object_key:
-            try:
-                _validate_artifacts(store, [(activity, source)])
-            except HTTPException as exc:
-                if exc.status_code != 409:
-                    raise
-            else:
+    with user_verification_lock(db, user_id) as acquired:
+        if not acquired:
+            # Another request of this user is already reading objects; do not multiply the I/O.
+            for activity in pending:
+                statuses[activity.id] = "waiting"
+            return statuses
+        deadline = monotonic() + budget_s
+        verified: dict[uuid.UUID, str] = {}
+        for activity in pending:
+            if monotonic() >= deadline:
+                statuses[activity.id] = "waiting"
+                continue
+            if _standalone_original(store, activity) is not None:
+                verified[activity.id] = reuse_fingerprint(activity)
                 statuses[activity.id] = "ready"
                 continue
-        if activity.silver_object_key or activity.source_stage_id is not None:
-            record_verification_failure(activity)
-            statuses[activity.id] = "unavailable"
-        else:
-            statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
-    _store_verifications(db, user_id, verified)
+            if activity.source_stage_id is not None:
+                source = linked.get(activity.source_stage_id)
+                if source is not None and source.vault_activity_id != activity.id:
+                    source = None
+            elif (
+                activity.strava_activity_id in provider_ids
+                and activity.source_provider == "strava"
+                and activity.external_activity_id == str(activity.strava_activity_id)
+            ):
+                source = _verified_unlinked_original(
+                    store, activity, by_provider.get(activity.strava_activity_id, [])
+                )
+            else:
+                source = None
+            if source is not None and source.bronze_object_key and source.silver_object_key:
+                try:
+                    _validate_artifacts(store, [(activity, source)])
+                except HTTPException as exc:
+                    if exc.status_code != 409:
+                        raise
+                else:
+                    statuses[activity.id] = "ready"
+                    continue
+            if activity.silver_object_key or activity.source_stage_id is not None:
+                record_verification_failure(activity)
+                statuses[activity.id] = "unavailable"
+            else:
+                statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
+        _store_verifications(db, user_id, verified)
     return statuses
 
 
