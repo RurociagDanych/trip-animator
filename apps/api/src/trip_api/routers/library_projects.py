@@ -17,7 +17,7 @@ import polars as pl
 import pyarrow as pa  # type: ignore[import-untyped]
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field, field_validator
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 from trip_telemetry import (
     build_silver_dataframe,
@@ -30,8 +30,8 @@ from trip_api.db import IngestJob, Project, Stage, User, VaultActivity
 from trip_api.deps import AppSettings, CsrfAuth, DbSession, StoreDep
 from trip_api.reuse_preview import (
     has_valid_verification,
-    record_verification_failure,
     reuse_fingerprint,
+    store_verification_results,
     user_verification_lock,
     verification_order,
 )
@@ -219,6 +219,7 @@ def batch_reuse_preview(
             return statuses
         deadline = monotonic() + budget_s
         verified: dict[uuid.UUID, str] = {}
+        failed_sources: dict[uuid.UUID, str] = {}
         for activity in pending:
             if monotonic() >= deadline:
                 statuses[activity.id] = "waiting"
@@ -251,38 +252,12 @@ def batch_reuse_preview(
                     statuses[activity.id] = "ready"
                     continue
             if activity.silver_object_key or activity.source_stage_id is not None:
-                record_verification_failure(activity)
+                failed_sources[activity.id] = reuse_fingerprint(activity)
                 statuses[activity.id] = "unavailable"
             else:
                 statuses[activity.id] = "unavailable" if str(activity.id) in failed else "waiting"
-        _store_verifications(db, user_id, verified)
+        store_verification_results(db, verified, failed_sources, user_id=user_id)
     return statuses
-
-
-def _store_verifications(db: Session, user_id: uuid.UUID, verified: dict[uuid.UUID, str]) -> None:
-    if not verified:
-        return
-    now = datetime.now(UTC)
-    current = db.scalars(
-        select(VaultActivity)
-        .where(VaultActivity.user_id == user_id, VaultActivity.id.in_(list(verified)))
-        .execution_options(populate_existing=True)
-    )
-    for activity in current:
-        # A source changed while the objects were being read must not be marked verified.
-        if reuse_fingerprint(activity) != verified[activity.id]:
-            continue
-        db.execute(
-            update(VaultActivity)
-            .where(VaultActivity.id == activity.id)
-            .values(
-                reuse_verified_fingerprint=verified[activity.id],
-                reuse_verified_at=now,
-                # Self-assign so the column's onupdate does not bump updated_at on a verification.
-                updated_at=VaultActivity.updated_at,
-            )
-        )
-    db.commit()
 
 
 def _standalone_original(store: StoreDep, activity: VaultActivity) -> Stage | None:

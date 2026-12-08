@@ -167,9 +167,11 @@ def test_alembic_vault_sqlite_upgrade_downgrade_roundtrip(
         assert {"render_backend", "external_execution_id", "remote_dispatched_at"} <= {
             c["name"] for c in insp.get_columns("render_jobs")
         }
-        assert {"reuse_verified_fingerprint", "reuse_verified_at"} <= {
-            c["name"] for c in insp.get_columns("vault_activities")
-        }
+        assert {
+            "reuse_verified_fingerprint",
+            "reuse_verified_at",
+            "reuse_verify_failed_at",
+        } <= {c["name"] for c in insp.get_columns("vault_activities")}
         assert {
             "user_identities",
             "credit_vouchers",

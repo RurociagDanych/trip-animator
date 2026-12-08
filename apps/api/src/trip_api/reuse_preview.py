@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import threading
 import uuid
-from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
-from time import monotonic
+from datetime import UTC, datetime
 
-from sqlalchemy import text
+from sqlalchemy import select, text, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
@@ -45,42 +43,47 @@ def has_valid_verification(activity: VaultActivity) -> bool:
     )
 
 
-_FAILURE_TTL_S = 600.0
-_FAILURE_CAP = 4096
-_failures: OrderedDict[tuple[uuid.UUID, str], float] = OrderedDict()
-_failures_lock = threading.Lock()
-
-
-def record_verification_failure(activity: VaultActivity) -> None:
-    """Remember that verifying this source just failed, so retries queue behind fresh items."""
-    with _failures_lock:
-        _failures[(activity.id, reuse_fingerprint(activity))] = monotonic()
-        _failures.move_to_end((activity.id, reuse_fingerprint(activity)))
-        while len(_failures) > _FAILURE_CAP:
-            _failures.popitem(last=False)
-
-
-def recently_failed(activity: VaultActivity) -> bool:
-    """Return True when verifying this exact source failed within the last few minutes."""
-    key = (activity.id, reuse_fingerprint(activity))
-    with _failures_lock:
-        failed_at = _failures.get(key)
-        if failed_at is None:
-            return False
-        if monotonic() - failed_at >= _FAILURE_TTL_S:
-            del _failures[key]
-            return False
-    return True
-
-
-def verification_order(activity: VaultActivity) -> tuple[bool, bool, str]:
-    """Sort key: untried sources first, then never-verified ones, then by id."""
+def verification_order(activity: VaultActivity) -> tuple[bool, str]:
+    """Sort key: sources never found unavailable first, then by id."""
     # A few permanently failing items must not use the whole time budget on every request.
-    return (
-        recently_failed(activity),
-        activity.reuse_verified_at is not None,
-        str(activity.id),
-    )
+    return (activity.reuse_verify_failed_at is not None, str(activity.id))
+
+
+def store_verification_results(
+    db: Session,
+    verified: dict[uuid.UUID, str],
+    failed: dict[uuid.UUID, str],
+    *,
+    user_id: uuid.UUID | None = None,
+) -> None:
+    """Persist verification outcomes of the fingerprints that were checked; commits."""
+    ids = [*verified, *failed]
+    if not ids:
+        return
+    now = datetime.now(UTC)
+    query = select(VaultActivity).where(VaultActivity.id.in_(ids))
+    if user_id is not None:
+        query = query.where(VaultActivity.user_id == user_id)
+    for activity in db.scalars(query.execution_options(populate_existing=True)):
+        current = reuse_fingerprint(activity)
+        # A source changed while the objects were being read must not be marked.
+        if verified.get(activity.id) == current:
+            values: dict[str, object] = {
+                "reuse_verified_fingerprint": current,
+                "reuse_verified_at": now,
+                "reuse_verify_failed_at": None,
+            }
+        elif failed.get(activity.id) == current:
+            values = {"reuse_verify_failed_at": now}
+        else:
+            continue
+        # Self-assign so the column's onupdate does not bump updated_at on a verification.
+        db.execute(
+            update(VaultActivity)
+            .where(VaultActivity.id == activity.id)
+            .values(**values, updated_at=VaultActivity.updated_at)
+        )
+    db.commit()
 
 
 @contextmanager

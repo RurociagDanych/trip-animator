@@ -20,8 +20,13 @@ def upgrade() -> None:
         "vault_activities",
         sa.Column("reuse_verified_at", sa.DateTime(timezone=True), nullable=True),
     )
+    op.add_column(
+        "vault_activities",
+        sa.Column("reuse_verify_failed_at", sa.DateTime(timezone=True), nullable=True),
+    )
 
 
 def downgrade() -> None:
+    op.drop_column("vault_activities", "reuse_verify_failed_at")
     op.drop_column("vault_activities", "reuse_verified_at")
     op.drop_column("vault_activities", "reuse_verified_fingerprint")

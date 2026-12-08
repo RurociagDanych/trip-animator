@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import pytest
-from test_library_projects import _seed_standalone_original
+from test_library_projects import _seed_standalone_original, _strava_artifacts
 from test_reuse_status import _row, _verify
 from trip_api.db import VaultActivity
 from trip_api.routers import library_projects
@@ -113,3 +114,50 @@ def test_permanently_failing_items_do_not_starve_the_rest(
 
     assert [statuses[str(i)] for i in ids[3:]] == ["ready"] * 3
     assert {statuses[str(i)] for i in ids[:3]} <= {"unavailable", "waiting"}
+
+
+def test_failed_verification_is_recorded_and_cleared_by_a_later_success(
+    harness: AppHarness,
+) -> None:
+    user = harness.create_user("failed-at@example.test")
+    activity_id, _, _ = _seed_standalone_original(harness, user.id, variant="corrupt_silver")
+    assert _verify(harness, user.email, [activity_id]) == {str(activity_id): "unavailable"}
+    failed = _row(harness, activity_id)
+    assert failed.reuse_verify_failed_at is not None
+    assert failed.reuse_verified_fingerprint is None
+    key = failed.silver_object_key
+    assert key is not None
+    assert failed.strava_activity_id is not None
+    harness.store.put_bytes(key, _strava_artifacts(failed.strava_activity_id, "Standalone ride")[1])
+
+    assert _verify(harness, user.email, [activity_id]) == {str(activity_id): "ready"}
+    fixed = _row(harness, activity_id)
+    assert fixed.reuse_verify_failed_at is None
+    assert fixed.reuse_verified_fingerprint is not None
+
+
+def test_previously_failed_items_are_tried_after_untried_ones(
+    harness: AppHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = harness.create_user("failed-order@example.test")
+    ids = sorted(_seed_standalone_original(harness, user.id)[0] for _ in range(4))
+    with harness.session_factory() as db:
+        for failed_id in ids[:3]:
+            row = db.get(VaultActivity, failed_id)
+            assert row is not None
+            row.reuse_verify_failed_at = datetime.now(UTC)
+        db.commit()
+    now = [0.0]
+    original = library_projects._standalone_original
+
+    def slow(store: Any, activity: VaultActivity) -> Any:
+        now[0] += 6.0
+        return original(store, activity)
+
+    monkeypatch.setattr(library_projects, "_standalone_original", slow)
+    monkeypatch.setattr(library_projects, "monotonic", lambda: now[0])
+
+    statuses = _verify(harness, user.email, ids)
+
+    assert statuses[str(ids[3])] == "ready"
+    assert [statuses[str(i)] for i in ids[:3]] == ["waiting"] * 3
