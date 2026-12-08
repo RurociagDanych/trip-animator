@@ -20,13 +20,13 @@ def test_time_budget_returns_unchecked_activities_as_waiting(
     user = harness.create_user("budget@example.test")
     ids = [_seed_standalone_original(harness, user.id)[0] for _ in range(4)]
     now = [0.0]
-    original = library_projects._standalone_original
+    original = library_projects.standalone_original
 
     def slow(store: Any, activity: VaultActivity) -> Any:
         now[0] += 2.0
         return original(store, activity)
 
-    monkeypatch.setattr(library_projects, "_standalone_original", slow)
+    monkeypatch.setattr(library_projects, "standalone_original", slow)
     monkeypatch.setattr(library_projects, "monotonic", lambda: now[0])
 
     statuses = _verify(harness, user.email, ids)
@@ -71,7 +71,7 @@ def test_source_changed_during_verification_is_not_marked_verified(
 ) -> None:
     user = harness.create_user("race@example.test")
     activity_id, _, _ = _seed_standalone_original(harness, user.id)
-    original = library_projects._standalone_original
+    original = library_projects.standalone_original
 
     def verify_then_change(store: Any, activity: VaultActivity) -> Any:
         result = original(store, activity)
@@ -82,7 +82,7 @@ def test_source_changed_during_verification_is_not_marked_verified(
             db.commit()
         return result
 
-    monkeypatch.setattr(library_projects, "_standalone_original", verify_then_change)
+    monkeypatch.setattr(library_projects, "standalone_original", verify_then_change)
 
     _verify(harness, user.email, [activity_id])
 
@@ -99,13 +99,13 @@ def test_permanently_failing_items_do_not_starve_the_rest(
         assert key is not None
         harness.store.put_bytes(key, b"not a parquet file")
     now = [0.0]
-    original = library_projects._standalone_original
+    original = library_projects.standalone_original
 
     def slow(store: Any, activity: VaultActivity) -> Any:
         now[0] += 2.0
         return original(store, activity)
 
-    monkeypatch.setattr(library_projects, "_standalone_original", slow)
+    monkeypatch.setattr(library_projects, "standalone_original", slow)
     monkeypatch.setattr(library_projects, "monotonic", lambda: now[0])
 
     for _ in range(2):
@@ -148,13 +148,13 @@ def test_previously_failed_items_are_tried_after_untried_ones(
             row.reuse_verify_failed_at = datetime.now(UTC)
         db.commit()
     now = [0.0]
-    original = library_projects._standalone_original
+    original = library_projects.standalone_original
 
     def slow(store: Any, activity: VaultActivity) -> Any:
         now[0] += 6.0
         return original(store, activity)
 
-    monkeypatch.setattr(library_projects, "_standalone_original", slow)
+    monkeypatch.setattr(library_projects, "standalone_original", slow)
     monkeypatch.setattr(library_projects, "monotonic", lambda: now[0])
 
     statuses = _verify(harness, user.email, ids)

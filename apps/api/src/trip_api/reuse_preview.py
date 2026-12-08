@@ -69,12 +69,13 @@ def store_verification_results(
     failed: dict[uuid.UUID, str],
     *,
     user_id: uuid.UUID | None = None,
+    now: datetime | None = None,
 ) -> None:
     """Persist verification outcomes of the fingerprints that were checked; commits."""
     ids = [*verified, *failed]
     if not ids:
         return
-    now = datetime.now(UTC)
+    now = now or datetime.now(UTC)
     query = select(VaultActivity).where(VaultActivity.id.in_(ids))
     if user_id is not None:
         query = query.where(VaultActivity.user_id == user_id)

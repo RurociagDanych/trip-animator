@@ -89,7 +89,7 @@ def _owned_activities(
     result: list[tuple[VaultActivity, Stage]] = []
     for activity_id in activity_ids:
         activity = by_id[activity_id]
-        source = _standalone_original(store, activity)
+        source = standalone_original(store, activity)
         if source is None and activity.source_stage_id is None:
             source = _find_unlinked_original(db, store, user_id, activity)
         elif source is None:
@@ -224,7 +224,7 @@ def batch_reuse_preview(
             if monotonic() >= deadline:
                 statuses[activity.id] = "waiting"
                 continue
-            if _standalone_original(store, activity) is not None:
+            if standalone_original(store, activity) is not None:
                 verified[activity.id] = reuse_fingerprint(activity)
                 statuses[activity.id] = "ready"
                 continue
@@ -260,7 +260,8 @@ def batch_reuse_preview(
     return statuses
 
 
-def _standalone_original(store: StoreDep, activity: VaultActivity) -> Stage | None:
+def standalone_original(store: StoreDep, activity: VaultActivity) -> Stage | None:
+    """Return a stage-shaped view of the activity's own verified original artifacts, or None."""
     if (
         activity.source_provider != "strava"
         or activity.strava_activity_id is None

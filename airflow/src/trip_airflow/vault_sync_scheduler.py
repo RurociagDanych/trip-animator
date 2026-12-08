@@ -12,6 +12,7 @@ from trip_api.config import Settings, object_store_config
 from trip_api.db import OAuthConnection, User, VaultSyncState
 from trip_api.ingest import process_pending_ingest_jobs
 from trip_api.library_enrichment import enqueue_library_enrichment
+from trip_api.reuse_backfill import backfill_reuse_verifications
 from trip_api.vault_sync import (
     completed_sync_reference_at,
     process_pending_vault_syncs,
@@ -47,6 +48,8 @@ def discover_queue_and_process_vault_syncs(
         "ingest_jobs_ignored": 0,
         "ingest_jobs_failed": 0,
         "ingest_jobs_deferred": 0,
+        "reuse_backfill_verified": 0,
+        "reuse_backfill_failed": 0,
     }
 
     with session_factory() as db:
@@ -143,6 +146,16 @@ def discover_queue_and_process_vault_syncs(
         )
     for key in ("claimed", "succeeded", "ignored", "failed", "deferred"):
         counters[f"ingest_jobs_{key}"] = int(enrichment_stats.get(key, 0))
+    # Last, so a store outage cannot hold back the sync and enrichment steps above.
+    backfill = backfill_reuse_verifications(
+        session_factory,
+        store,
+        batch_size=settings.reuse_backfill_batch_size,
+        budget_s=settings.reuse_backfill_budget_s,
+        now=current_time,
+    )
+    counters["reuse_backfill_verified"] = backfill["verified"]
+    counters["reuse_backfill_failed"] = backfill["failed"]
     return counters
 
 

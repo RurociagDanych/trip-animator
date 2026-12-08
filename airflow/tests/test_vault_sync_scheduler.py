@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import socket
+import uuid
 from datetime import UTC, date, datetime, timedelta
+from io import BytesIO
 from typing import TYPE_CHECKING, Any
 
 import httpx
@@ -17,8 +20,10 @@ from trip_api.db import (
     VaultManualSyncCharge,
     VaultSyncState,
 )
+from trip_api.reuse_preview import has_valid_verification
 from trip_api.security import encrypt_secret
 from trip_api.vault_sync import bump_user_vault_version, start_or_resume_strava_vault_sync
+from trip_telemetry import build_silver_dataframe, parse_strava_streams
 
 if TYPE_CHECKING:
     from conftest import AirflowTaskHarness
@@ -110,6 +115,8 @@ def test_scheduler_runs_real_vault_processor_and_keeps_payload_safe(
         "ingest_jobs_ignored": 0,
         "ingest_jobs_failed": 0,
         "ingest_jobs_deferred": 0,
+        "reuse_backfill_verified": 0,
+        "reuse_backfill_failed": 0,
     }
     assert requests == [
         "/api/v3/athlete",
@@ -888,3 +895,105 @@ def test_scheduler_drains_webhooks_and_enrichment_regardless_of_sync_budget(
     assert result["ingest_jobs_claimed"] == 2
     assert result["ingest_jobs_succeeded"] == 2
     assert result["ingest_jobs_failed"] == 0
+
+
+def _seed_original(
+    harness: AirflowTaskHarness, user_id: uuid.UUID, *, broken: bool = False
+) -> uuid.UUID:
+    activity_id = uuid.uuid4()
+    strava_id = 93000 + activity_id.int % 1_000_000
+    streams = {
+        "latlng": {"data": [[1.0, 2.0], [1.001, 2.001], [1.002, 2.002]]},
+        "time": {"data": [0, 60, 120]},
+        "altitude": {"data": [100.0, 110.0, 120.0]},
+    }
+    started_at = datetime(2025, 1, 1, tzinfo=UTC)
+    raw_bronze = json.dumps(
+        {
+            "activity": {
+                "id": strava_id,
+                "name": "Ride",
+                "start_date": started_at.isoformat().replace("+00:00", "Z"),
+            },
+            "streams": streams,
+        },
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode()
+    parsed = parse_strava_streams(streams, start_date=started_at, name="Ride")
+    frame, _ = build_silver_dataframe(parsed, trip_id="source", stage_id="source")
+    silver = BytesIO()
+    frame.write_parquet(silver)
+    bronze_key = f"bronze/{activity_id}/original.json"
+    silver_key = f"silver/{activity_id}/original.parquet"
+    harness.store.put_bytes(bronze_key, raw_bronze)
+    harness.store.put_bytes(silver_key, b"not a parquet file" if broken else silver.getvalue())
+    with harness.session_factory() as db:
+        db.add(
+            VaultActivity(
+                id=activity_id,
+                user_id=user_id,
+                source_provider="strava",
+                external_activity_id=str(strava_id),
+                strava_activity_id=strava_id,
+                name="Ride",
+                activity_type="cycling",
+                started_at=started_at,
+                local_date=started_at.date(),
+                bronze_object_key=bronze_key,
+                silver_object_key=silver_key,
+                source_sha256=hashlib.sha256(raw_bronze).hexdigest(),
+                has_gps=True,
+                tile_precision="full_stream",
+            )
+        )
+        db.commit()
+    return activity_id
+
+
+def _verified(harness: AirflowTaskHarness, ids: list[uuid.UUID]) -> int:
+    with harness.session_factory() as db:
+        return sum(has_valid_verification(db.get(VaultActivity, i)) for i in ids)  # type: ignore[arg-type]
+
+
+def test_scheduler_backfills_reuse_verification_in_bounded_batches(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("backfill-dag@example.com")
+    ids = [_seed_original(airflow_harness, user.id) for _ in range(3)]
+    settings = airflow_harness.settings.model_copy(update={"reuse_backfill_batch_size": 2})
+    now = datetime(2026, 6, 1, 12, tzinfo=UTC)
+
+    first = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory, settings, now=now
+    )
+    second = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory, settings, now=now
+    )
+    third = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory, settings, now=now
+    )
+
+    assert [r["reuse_backfill_verified"] for r in (first, second, third)] == [2, 1, 0]
+    assert [r["reuse_backfill_failed"] for r in (first, second, third)] == [0, 0, 0]
+    assert _verified(airflow_harness, ids) == 3
+
+
+def test_scheduler_reports_failed_backfill_rows_and_does_not_retry_them_at_once(
+    airflow_harness: AirflowTaskHarness,
+) -> None:
+    user = airflow_harness.create_user("backfill-dag-fail@example.com")
+    good = _seed_original(airflow_harness, user.id)
+    _seed_original(airflow_harness, user.id, broken=True)
+    now = datetime(2026, 6, 1, 12, tzinfo=UTC)
+
+    first = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory, airflow_harness.settings, now=now
+    )
+    second = discover_queue_and_process_vault_syncs(
+        airflow_harness.session_factory, airflow_harness.settings, now=now + timedelta(minutes=1)
+    )
+
+    assert (first["reuse_backfill_verified"], first["reuse_backfill_failed"]) == (1, 1)
+    assert (second["reuse_backfill_verified"], second["reuse_backfill_failed"]) == (0, 0)
+    assert _verified(airflow_harness, [good]) == 1
