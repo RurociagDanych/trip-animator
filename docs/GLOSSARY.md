@@ -1,4 +1,18 @@
-# Activity Library
+# Glossary
+
+> Purpose: Define the domain language of Trip Animator: activity library, playback, render execution, credits and map terms.
+> Audience: contributors, reviewers
+> Last reviewed: 2026-12-08
+
+Context: Activity Library
+
+Sections:
+
+- Language
+- Trip Playback
+- Render Execution
+- Rendering & Credits
+- Map
 
 The personal activity-history area of Trip Animator. The English product name is provisional.
 
