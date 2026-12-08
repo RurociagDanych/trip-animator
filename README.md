@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/RurociagDanych/trip-animator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/RurociagDanych/trip-animator/actions/workflows/ci.yml)
 
-Trip Animator turns GPX, TCX or FIT tracks (or Strava activities, via an optional OAuth app you configure) into an animated multi-day trip film.
+Trip Animator turns GPX or TCX tracks (FIT files are parsed too, but manual FIT import is not yet validated) or Strava activities, via an optional OAuth app you configure, into an animated multi-day trip film.
 
 A browser editor lets you arrange stages, preview the synchronized map and elevation/speed telemetry, and export an MP4. Sharing and playback views are included.
 
@@ -127,7 +127,7 @@ make lint-airflow
 
 ### Export an MP4
 
-In the editor’s **Export** tab, choose **Export MP4 locally (GPU)** to render the map on your device and download an MP4 without queuing a server job. This requires a secure context (HTTPS or localhost), accelerated WebGL, and WebCodecs support for H.264 at the chosen resolution and frame rate. GPU rendering does not guarantee hardware encoding: the browser may encode on the CPU.
+In the editor's **Export** tab, use the **Export MP4 (<resolution>)** button tagged **Local** to render the map on your device and download an MP4 without queuing a server job. This requires a secure context (HTTPS or localhost), accelerated WebGL, and WebCodecs support for H.264 at the chosen resolution and frame rate. GPU rendering does not guarantee hardware encoding: the browser may encode on the CPU.
 
 Keep the editor’s Export panel and browser tab open until the download link appears. Local files are not added to server render history. You can still export on the server if local export is unavailable or fails.
 
@@ -145,7 +145,7 @@ Every variable in [`.env.example`](.env.example) belongs to a row below. Copy it
 | Security and encryption | `SESSION_SECRET`, `TOKEN_ENCRYPTION_KEY`, `ALLOWED_ORIGINS` |
 | Object storage (`local` or `s3`) | `OBJECT_STORE_BACKEND`, `LOCAL_OBJECT_STORE_DIR`, `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_REGION` |
 | Strava OAuth2 | `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REDIRECT_URI` |
-| Marked Trails overlay and Summit Names | `MARKED_TRAILS_BASE_URL` (empty turns the overlay off; the API, the worker and Airflow also read `summit_names.parquet` of the current build from it), `TRIP_SUMMIT_NAMES_CACHE_DIR` (local cache of that file), publisher: `MARKED_TRAILS_STORE`, `MARKED_TRAILS_S3_BUCKET`, `MARKED_TRAILS_S3_PREFIX`, `MARKED_TRAILS_STORE_DIR`; Airflow build: `MARKED_TRAILS_BUILD_BACKEND`, `MARKED_TRAILS_FARGATE_CLUSTER`, `MARKED_TRAILS_FARGATE_TASK_DEFINITION`, `MARKED_TRAILS_FARGATE_SUBNETS`, `MARKED_TRAILS_FARGATE_SECURITY_GROUPS`, `MARKED_TRAILS_FARGATE_TIMEOUT_SECONDS`; the s3 publisher reuses `AWS_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
+| Marked Trails overlay and Summit Names | `MARKED_TRAILS_BASE_URL` (empty turns the overlay off; the API, the worker and Airflow also read `summit_names.parquet` of the current build from it), `TRIP_SUMMIT_NAMES_CACHE_DIR` (optional local cache of that file, not set in `.env.example`), publisher: `MARKED_TRAILS_STORE`, `MARKED_TRAILS_S3_BUCKET`, `MARKED_TRAILS_S3_PREFIX`, `MARKED_TRAILS_STORE_DIR`; Airflow build: `MARKED_TRAILS_BUILD_BACKEND`, `MARKED_TRAILS_FARGATE_CLUSTER`, `MARKED_TRAILS_FARGATE_TASK_DEFINITION`, `MARKED_TRAILS_FARGATE_SUBNETS`, `MARKED_TRAILS_FARGATE_SECURITY_GROUPS`, `MARKED_TRAILS_FARGATE_TIMEOUT_SECONDS`; the s3 publisher reuses `AWS_REGION`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` |
 | Weather Sync | `VISUAL_CROSSING_API_KEY` (empty disables Weather Sync), `WEATHER_SYNC_BUDGET_S` |
 | Google OIDC Sign-In | `GOOGLE_AUTH_CLIENT_ID`, `GOOGLE_AUTH_CLIENT_SECRET`, `GOOGLE_AUTH_REDIRECT_URI` |
 | Map tiles and render worker | `MAP_TILE_ALLOWLIST`, `RENDER_BASE_URL`, `WORKER_CONCURRENCY`, `WORKER_GPU_ENABLED`, `WORKER_CPU_RENDERER`, `WORKER_GPU_DEVICE`, `WORKER_GPU_RENDER_GID`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `RENDER_BACKEND`, `RENDER_AWS_*`, `RENDER_CALLBACK_*`, `RENDER_REMOTE_*`, `COST_*` (render and Weather Sync cost estimates) |
@@ -165,7 +165,7 @@ make format-check   # ruff format --check on the same paths
 make typecheck      # mypy --strict (api, worker, telemetry, object-store, marked-trails, airflow) + tsc --noEmit
 make test           # pytest over the pyproject testpaths (no docker marker) + vitest
 make test-pg        # PostgreSQL-backed API and worker tests (pytest -m postgres)
-make test-airflow   # Airflow and infra script tests (needs: uv sync --project airflow --frozen)
+make test-airflow   # Airflow and infra script tests (syncs the airflow project itself)
 make test-marked-trails-image # Docker test: build and run the Marked Trails builder image
 make dbt-parse      # uv run dbt parse --project-dir dbt --profiles-dir dbt
 make dbt-build      # dbt build on synthetic Silver data
