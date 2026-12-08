@@ -2477,6 +2477,28 @@ def test_sync_endpoint_abuse_guard_returns_429_on_the_eleventh_call_in_a_minute(
     assert "Manual Strava sync limit" not in statuses[10].json()["detail"]
 
 
+def test_login_sync_never_raises_when_rollback_fails_in_the_error_handler(
+    make_harness: HarnessFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import trip_api.vault_sync as vs_mod
+
+    h = make_harness()
+    user = h.create_user("broken-rollback@example.com")
+    _seed_strava_oauth(h, user.id, athlete_id="580005")
+
+    def failing_lock(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("simulated db error")
+
+    def failing_rollback() -> None:
+        raise RuntimeError("connection lost")
+
+    monkeypatch.setattr(vs_mod, "_lock_user_vault_sync_state", failing_lock)
+    with h.session_factory() as db:
+        monkeypatch.setattr(db, "rollback", failing_rollback)
+        assert enqueue_login_strava_vault_sync(db, h.settings, user_id=user.id) is False
+
+
 def test_lazy_athlete_gear_fetch_malformed_json_does_not_fail_sync(
     make_harness: HarnessFactory,
     monkeypatch: pytest.MonkeyPatch,

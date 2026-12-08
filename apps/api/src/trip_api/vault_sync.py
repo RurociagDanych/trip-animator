@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 import math
@@ -1652,11 +1653,13 @@ def enqueue_login_strava_vault_sync(
         db.commit()
         return True
     except _VaultSyncLockUnavailableError:
-        db.rollback()
+        with contextlib.suppress(Exception):
+            db.rollback()
         logger.info("Login Strava sync skipped: vault sync state is locked by another writer")
         return False
     except Exception as exc:
-        db.rollback()
+        with contextlib.suppress(Exception):
+            db.rollback()
         logger.warning("Best-effort login Strava sync enqueue failed (%s)", type(exc).__name__)
         return False
 

@@ -588,7 +588,7 @@ describe("ActivityLibraryView", () => {
       .mockResolvedValue(
         syncStatus(1, "completed", { manual_sync_limit: 3, manual_sync_remaining: 0, manual_sync_reset_at: resetAt }),
       );
-    vi.spyOn(vaultApi, "sync").mockRejectedValueOnce(new ApiError(429, "HTTP_429", detail, { detail }, 120));
+    vi.spyOn(vaultApi, "sync").mockRejectedValueOnce(new ApiError(429, "HTTP_429", detail, { detail }));
     renderLibrary();
 
     const syncButton = await screen.findByRole("button", { name: "Sync Strava catalog" });
