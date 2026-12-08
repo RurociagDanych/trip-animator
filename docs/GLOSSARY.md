@@ -43,7 +43,7 @@ The automatic background Strava synchronization that refreshes a user's Activity
 _Avoid_: 30-minute poll, hourly sync, scheduled backfill
 
 **Login Sync**:
-An automatic incremental Strava synchronization started when a user signs in, bounded by a short cooldown and independent of the Manual Sync Budget.
+An automatic Strava synchronization started when a user signs in (incremental, or a Historical Import for users without history), bounded by a short cooldown after a completion or failure and independent of the Manual Sync Budget.
 _Avoid_: Session sync, page-load sync
 
 **Manual Sync Budget**:
