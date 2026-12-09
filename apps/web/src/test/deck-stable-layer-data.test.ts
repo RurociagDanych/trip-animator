@@ -61,6 +61,12 @@ function makeStages(): TimelineStage[] {
   ];
 }
 
+function withoutPoint(index: number): TimelineStage[] {
+  const stages = makeStages();
+  stages[0]!.points.splice(index, 1);
+  return stages;
+}
+
 function specWith(overrides: Partial<RenderSpecV2>): RenderSpecV2 {
   return { ...createDefaultRenderSpecV2(), ...overrides };
 }
@@ -343,5 +349,17 @@ describe("completed segment cache bound", () => {
     expect(frame(0)).not.toBe(first);
     expect(frame(19)).toBe(frame(19));
     expect(latest.color).not.toEqual(first.color);
+  });
+});
+
+describe("curtain completeness with non-finite distances", () => {
+  it("applies the distance filter to a stage with a NaN distance", () => {
+    const stages = makeStages();
+    stages[0]!.points[5]!.globalDistM = Number.NaN;
+    const aRidge = (data: ReturnType<typeof buildElevationCurtainData>) =>
+      data.ridges.find((r) => r.id === "a-ridge")!.path;
+    expect(aRidge(buildElevationCurtainData(stages, 1.4, 1e9))).toEqual(
+      aRidge(buildElevationCurtainData(withoutPoint(5), 1.4)),
+    );
   });
 });

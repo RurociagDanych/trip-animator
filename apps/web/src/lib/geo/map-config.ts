@@ -902,6 +902,7 @@ interface StageCurtainCacheEntry {
   sig: string;
   minDistM: number;
   maxDistM: number;
+  allFinite: boolean;
   byExag: Map<number, StageCurtain>;
 }
 
@@ -959,11 +960,13 @@ function getStageCurtainEntry(stage: TimelineStage): StageCurtainCacheEntry {
   if (!entry || entry.sig !== sig) {
     let minDistM = Infinity;
     let maxDistM = -Infinity;
+    let allFinite = true;
     for (const p of stage.points) {
+      if (!Number.isFinite(p.globalDistM)) allFinite = false;
       if (p.globalDistM < minDistM) minDistM = p.globalDistM;
       if (p.globalDistM > maxDistM) maxDistM = p.globalDistM;
     }
-    entry = { sig, minDistM, maxDistM, byExag: new Map() };
+    entry = { sig, minDistM, maxDistM, allFinite, byExag: new Map() };
     STAGE_CURTAIN_CACHE.set(stage, entry);
   }
   return entry;
@@ -981,7 +984,8 @@ function computeElevationCurtainData(
   for (const stage of stages) {
     const entry = getStageCurtainEntry(stage);
     // A stage whose every point passes the distance filter equals its unfiltered curtain, so it is cacheable.
-    const complete = maxDistanceM === undefined || entry.maxDistM <= maxDistanceM + 1;
+    // NaN distances fail the filter but are invisible to the min/max scan, so such a stage is never complete.
+    const complete = maxDistanceM === undefined || (entry.allFinite && entry.maxDistM <= maxDistanceM + 1);
     let curtain: StageCurtain;
     if (complete) {
       let cached = entry.byExag.get(exaggeration);
