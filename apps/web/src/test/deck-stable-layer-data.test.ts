@@ -3,6 +3,7 @@ import { createDefaultRenderSpecV2, type RenderSpecV2 } from "../lib/api/types";
 import {
   buildDeckOverlayProps,
   buildElevationCurtainData,
+  buildElevationCurtainLayers,
   createArrayStabilizer,
 } from "../lib/geo/map-config";
 import {
@@ -349,6 +350,78 @@ describe("completed segment cache bound", () => {
     expect(frame(0)).not.toBe(first);
     expect(frame(19)).toBe(frame(19));
     expect(latest.color).not.toEqual(first.color);
+  });
+});
+
+describe("progressive elevation curtain layers", () => {
+  it("hands back the same completed arrays while the playhead stays inside a later stage", () => {
+    const stages = makeStages();
+    const first = buildElevationCurtainLayers(stages, 1.4, 4500);
+    const second = buildElevationCurtainLayers(stages, 1.4, 4700);
+    expect(first.completed.polygons.length).toBeGreaterThan(0);
+    expect(second.completed.polygons).toBe(first.completed.polygons);
+    expect(second.completed.ridges).toBe(first.completed.ridges);
+    expect(first.completed.ridges.map((r) => r.id)).toEqual(["a-ridge"]);
+    expect(second.active.polygons).not.toBe(first.active.polygons);
+    expect(second.active.ridges.map((r) => r.id)).toEqual(["b-ridge"]);
+  });
+
+  it("only changes the completed arrays when another stage completes", () => {
+    const stages = makeStages();
+    const inB = buildElevationCurtainLayers(stages, 1.4, 4500);
+    const inC = buildElevationCurtainLayers(stages, 1.4, 8000);
+    expect(inC.completed.ridges.map((r) => r.id)).toEqual(["a-ridge", "b-ridge"]);
+    expect(inC.completed.polygons).not.toBe(inB.completed.polygons);
+    expect(buildElevationCurtainLayers(stages, 2, 8000).completed.polygons).not.toBe(inC.completed.polygons);
+  });
+
+  it("concatenates to the combined curtain", () => {
+    const stages = makeStages();
+    for (const max of [0, 3899, 3901, 4500, 7800, 9000, 20000]) {
+      const layers = buildElevationCurtainLayers(stages, 1.4, max);
+      const combined = buildElevationCurtainData(makeStages(), 1.4, max);
+      expect([...layers.completed.polygons, ...layers.active.polygons]).toEqual(combined.polygons);
+      expect([...layers.completed.ridges, ...layers.active.ridges]).toEqual(combined.ridges);
+    }
+  });
+
+  it("keeps completed curtain data stable through the deck layers", () => {
+    const stages = makeStages();
+    const frame = (maxDistanceM: number) =>
+      buildDeckOverlayProps([], [0, 0], {
+        elevationCurtain: true,
+        elevationStages: stages,
+        terrainExaggeration: 1.4,
+        maxDistanceM,
+      });
+    const find = (props: ReturnType<typeof buildDeckOverlayProps>, id: string) =>
+      (props.layers as unknown as { id: string; props: { data: unknown } }[]).find((l) => l.id === id);
+    const one = frame(4500);
+    const two = frame(4700);
+    expect(find(two, "trip-elevation-curtain-done")!.props.data).toBe(find(one, "trip-elevation-curtain-done")!.props.data);
+    expect(find(two, "trip-elevation-ridge-done")!.props.data).toBe(find(one, "trip-elevation-ridge-done")!.props.data);
+    const ids = (one.layers as unknown as { id: string }[]).map((l) => l.id).filter((id) => id.startsWith("trip-elevation-"));
+    expect(ids).toEqual([
+      "trip-elevation-curtain-done",
+      "trip-elevation-curtain",
+      "trip-elevation-ridge-done",
+      "trip-elevation-ridge",
+    ]);
+  });
+
+  it("never treats a stage with a non-finite distance as complete", () => {
+    const stages = makeStages();
+    stages[0]!.points[5]!.globalDistM = Number.NaN;
+    const expected = buildElevationCurtainData(withoutPoint(5), 1.4);
+    const aRidgePath = (data: { ridges: { id: string; path: unknown }[] }) =>
+      data.ridges.find((r) => r.id === "a-ridge")!.path;
+    for (const max of [1e9, 4500]) {
+      const layers = buildElevationCurtainLayers(stages, 1.4, max);
+      expect(layers.completed.polygons.filter((p) => p.id.startsWith("a-"))).toEqual([]);
+      expect(aRidgePath({ ridges: [...layers.completed.ridges, ...layers.active.ridges] })).toEqual(
+        aRidgePath(expected),
+      );
+    }
   });
 });
 
