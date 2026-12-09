@@ -7,11 +7,8 @@ import {
   type RouterHistory,
 } from "@tanstack/react-router";
 import { RouteLoadingFallback } from "./components/layout/RouteLoadingFallback";
-import { AccountPage } from "./routes/AccountPage";
-import { DashboardPage } from "./routes/DashboardPage";
 import { ForgotPasswordPage } from "./routes/ForgotPasswordPage";
 import { GoogleCallbackPage } from "./routes/GoogleCallbackPage";
-import { LoginPage } from "./routes/LoginPage";
 import { NotFoundPage } from "./routes/NotFoundPage";
 import { PrivacyPage } from "./routes/PrivacyPage";
 import { ResetPasswordPage } from "./routes/ResetPasswordPage";
@@ -19,6 +16,18 @@ import { StravaCallbackPage } from "./routes/StravaCallbackPage";
 import { TermsPage } from "./routes/TermsPage";
 import { VerifyEmailPage } from "./routes/VerifyEmailPage";
 
+const LazyDashboardPage = lazyRouteComponent(
+  () => import("./routes/DashboardPage"),
+  "DashboardPage",
+);
+const LazyLoginPage = lazyRouteComponent(
+  () => import("./routes/LoginPage"),
+  "LoginPage",
+);
+const LazyAccountPage = lazyRouteComponent(
+  () => import("./routes/AccountPage"),
+  "AccountPage",
+);
 const LazyEditorPage = lazyRouteComponent(
   () => import("./routes/EditorPage"),
   "EditorPage",
@@ -39,13 +48,15 @@ const rootRoute = createRootRoute({
 const dashboardRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/",
-  component: DashboardPage,
+  component: LazyDashboardPage,
+  pendingComponent: RouteLoadingFallback,
 });
 
 const loginRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/login",
-  component: LoginPage,
+  component: LazyLoginPage,
+  pendingComponent: RouteLoadingFallback,
 });
 
 const stravaCallbackRoute = createRoute({
@@ -81,7 +92,8 @@ const resetPasswordRoute = createRoute({
 const accountRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/account",
-  component: AccountPage,
+  component: LazyAccountPage,
+  pendingComponent: RouteLoadingFallback,
 });
 
 const editorRoute = createRoute({

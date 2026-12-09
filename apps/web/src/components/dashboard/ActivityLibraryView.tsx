@@ -1,15 +1,19 @@
 /** Display the searchable activity catalog and its shared selection. */
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { ApiError } from "../../lib/api/client";
 import { vaultApi, type VaultActivityFilters } from "../../lib/api/endpoints";
 import type { ProjectReuseEligibility } from "../../lib/api/types";
-import { ActivityLibraryMap } from "./ActivityLibraryMap";
 import { LibraryActivityActions } from "./LibraryActivityActions";
 import { LibrarySavedViews } from "./LibrarySavedViews";
 import { LibrarySportFilter } from "./LibrarySportFilter";
 import { loadActivityLibrarySelection, saveActivityLibrarySelection } from "./activity-library-selection";
 
+
+// maplibre-gl is about 1 MB; load it only when the library map renders.
+const LazyActivityLibraryMap = lazy(() =>
+  import("./ActivityLibraryMap").then((module) => ({ default: module.ActivityLibraryMap })),
+);
 
 const PAGE_SIZE = 50;
 const REUSE_BATCH_SIZE = 200;
@@ -132,7 +136,9 @@ function ActivityLibraryOwnerView({ ownerId }: { ownerId: string | null }) {
     </div>
     {status.data && <div className="rounded border border-border bg-surface p-3 text-sm" role="status">{status.data.connected ? `${status.data.phase_label} · ${status.data.processed_activities} processed${status.data.progress_pct == null ? "" : ` · ${Math.round(status.data.progress_pct)}%`}` : "Connect Strava before syncing the activity catalog."}{status.data.connected && <p className="text-ink-muted">Manual syncs remaining: {status.data.manual_sync_remaining} of {status.data.manual_sync_limit}{status.data.manual_sync_remaining === 0 && status.data.manual_sync_reset_at ? ` · Next available ${new Date(status.data.manual_sync_reset_at).toLocaleString()}` : ""}</p>}{status.data.last_error && <p className="text-red-600">{status.data.last_error}</p>}{status.data.last_synced_at && <p className="text-ink-muted">Last synced {new Date(status.data.last_synced_at).toLocaleString()}</p>}</div>}
     {sync.isError && <p role="alert" className="text-sm text-red-600">{sync.error instanceof ApiError ? sync.error.message : "Could not start catalog sync."}</p>}
-    <ActivityLibraryMap ownerId={ownerId} filters={filters} area={filters.area} onAreaChange={(area) => setFilters((current) => ({ ...current, area, offset: 0 }))} selectedId={selectedId} onSelect={setSelectedId} refreshKey={status.data?.vault_version} />
+    <Suspense fallback={<div className="h-[420px] rounded border border-border bg-surface" aria-busy="true" aria-label="Loading map" />}>
+      <LazyActivityLibraryMap ownerId={ownerId} filters={filters} area={filters.area} onAreaChange={(area) => setFilters((current) => ({ ...current, area, offset: 0 }))} selectedId={selectedId} onSelect={setSelectedId} refreshKey={status.data?.vault_version} />
+    </Suspense>
     <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
       <label className="text-xs text-ink-muted">Search name<input aria-label="Search activity name" className={`${baseInput} mt-1 w-full`} value={filters.name ?? ""} onChange={(e) => change("name", e.currentTarget.value || undefined)} /></label>
       <LibrarySportFilter ownerId={ownerId} includeHidden={filters.include_hidden ?? false} value={filters.sport} onChange={(sports) => change("sport", sports)} />
