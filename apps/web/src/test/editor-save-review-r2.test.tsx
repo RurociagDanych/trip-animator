@@ -161,4 +161,18 @@ describe("EditorPage review round 2", () => {
     expect(confirmSpy).toHaveBeenCalledTimes(1);
     expect(h.patches).toHaveLength(1);
   });
+
+  it("writes the saved project under the URL id the queries are keyed by", async () => {
+    installFetch();
+    const { queryClient } = renderEditor("/projects/PROJ-A");
+    await screen.findByText("Alpha Stage");
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    act(() => useEditorStore.getState().setTitle("Edited A"));
+    fireEvent.click(await screen.findByRole("button", { name: /Unsaved/ }));
+    await waitFor(() => expect(useEditorStore.getState().hasUnsavedChanges).toBe(false));
+
+    expect(queryClient.getQueryData<{ revision: number }>(["projects", "PROJ-A"])?.revision).toBe(2);
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["projects", "PROJ-A", "audit"] });
+    expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["projects", "proj-a", "audit"] });
+  });
 });

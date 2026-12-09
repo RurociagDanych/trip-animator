@@ -112,6 +112,11 @@ export function EditorPage() {
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const autosaveTimerRef = useRef<number | null>(null);
   const saveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const urlProjectIdRef = useRef(projectId);
+
+  useLayoutEffect(() => {
+    urlProjectIdRef.current = projectId;
+  }, [projectId]);
 
   useEffect(() => {
     const preventFileNavigation = (event: DragEvent) => {
@@ -311,6 +316,8 @@ export function EditorPage() {
     }
 
     const savedId = state.projectId;
+    // Queries are keyed by the URL id, which can differ in case from the canonical store id.
+    const queryId = urlProjectIdRef.current;
     markSaving(true);
     try {
       const updated = await projectsApi.update(savedId, {
@@ -318,8 +325,8 @@ export function EditorPage() {
         title: state.title.trim() || "Untitled trip",
         settings: state.spec,
       });
-      queryClient.setQueryData(["projects", savedId], updated);
-      void queryClient.invalidateQueries({ queryKey: ["projects", savedId, "audit"] });
+      queryClient.setQueryData(["projects", queryId], updated);
+      void queryClient.invalidateQueries({ queryKey: ["projects", queryId, "audit"] });
       const current = useEditorStore.getState();
       if (current.projectId === savedId) {
         // The store replaces spec immutably on every edit, so identity shows edits made mid-request.
@@ -493,6 +500,7 @@ export function EditorPage() {
 
   const overwriteWithLocalEdits = useCallback(async (): Promise<boolean> => {
     const savedId = useEditorStore.getState().projectId ?? projectId;
+    const queryId = urlProjectIdRef.current;
     setConflictError(null);
     markSaving(true);
     try {
@@ -503,8 +511,8 @@ export function EditorPage() {
         title: state.title.trim() || latest.title,
         settings: state.spec,
       });
-      queryClient.setQueryData(["projects", savedId], updated);
-      void queryClient.invalidateQueries({ queryKey: ["projects", savedId, "audit"] });
+      queryClient.setQueryData(["projects", queryId], updated);
+      void queryClient.invalidateQueries({ queryKey: ["projects", queryId, "audit"] });
       if (useEditorStore.getState().projectId === savedId) {
         markSaved(updated.revision);
       }
