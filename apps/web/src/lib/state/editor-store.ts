@@ -132,7 +132,7 @@ export interface EditorState {
   undo: () => void;
   redo: () => void;
   markSaving: (saving: boolean) => void;
-  markSaved: (revision: number) => void;
+  markSaved: (revision: number, stillDirty?: boolean) => void;
   setConflictError: (message: string | null) => void;
   resetEditor: () => void;
 }
@@ -432,10 +432,10 @@ export const useEditorStore = create<EditorState>((set) => ({
     }),
 
   markSaving: (saving) => set({ isSaving: saving }),
-  markSaved: (revision) =>
+  markSaved: (revision, stillDirty = false) =>
     set({
       revision,
-      hasUnsavedChanges: false,
+      hasUnsavedChanges: stillDirty,
       isSaving: false,
       conflictError: null,
       lastSavedAt: new Date().toISOString(),

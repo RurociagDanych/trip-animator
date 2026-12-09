@@ -1,5 +1,5 @@
 import { useQueries, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { Link, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
 import {
   Activity,
   AlertCircle,
@@ -108,6 +108,7 @@ export function EditorPage() {
   const [stravaModalOpen, setStravaModalOpen] = useState(false);
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const autosaveTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef<Promise<boolean> | null>(null);
 
   useEffect(() => {
     const preventFileNavigation = (event: DragEvent) => {
@@ -284,20 +285,8 @@ export function EditorPage() {
       window.clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
     }
-    if (prev.hasUnsavedChanges && !prev.conflictError) {
-      const prevProjectId = prev.projectId;
-      // Best effort: the editor is already showing another project, so a failure has no UI to land in.
-      void projectsApi
-        .update(prevProjectId, {
-          revision: prev.revision,
-          title: prev.title.trim() || "Untitled trip",
-          settings: prev.spec,
-        })
-        .then((updated) => queryClient.setQueryData(["projects", prevProjectId], updated))
-        .catch(() => undefined);
-    }
     useEditorStore.getState().resetEditor();
-  }, [projectId, queryClient]);
+  }, [projectId]);
 
   useEffect(() => {
     if (projectQuery.data) {
@@ -305,12 +294,7 @@ export function EditorPage() {
     }
   }, [projectQuery.data, hydrateProject]);
 
-  const flushSave = useCallback(async (): Promise<boolean> => {
-    if (autosaveTimerRef.current !== null) {
-      window.clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-
+  const performSave = useCallback(async (): Promise<boolean> => {
     const state = useEditorStore.getState();
     if (!state.projectId || !state.hasUnsavedChanges) {
       return !state.conflictError;
@@ -319,26 +303,64 @@ export function EditorPage() {
       return false;
     }
 
+    const savedId = state.projectId;
     markSaving(true);
     try {
-      const updated = await projectsApi.update(state.projectId, {
+      const updated = await projectsApi.update(savedId, {
         revision: state.revision,
         title: state.title.trim() || "Untitled trip",
         settings: state.spec,
       });
-      markSaved(updated.revision);
-      queryClient.setQueryData(["projects", projectId], updated);
-      void queryClient.invalidateQueries({ queryKey: ["projects", projectId, "audit"] });
+      queryClient.setQueryData(["projects", savedId], updated);
+      void queryClient.invalidateQueries({ queryKey: ["projects", savedId, "audit"] });
+      const current = useEditorStore.getState();
+      if (current.projectId === savedId) {
+        // The store replaces spec immutably on every edit, so identity shows edits made mid-request.
+        markSaved(updated.revision, current.title !== state.title || current.spec !== state.spec);
+      }
       return true;
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setConflictError(err.message);
-      } else {
+      if (useEditorStore.getState().projectId === savedId) {
         setConflictError(err instanceof ApiError ? err.message : "Autosave failed.");
       }
       return false;
     }
-  }, [markSaving, markSaved, setConflictError, queryClient, projectId]);
+  }, [markSaving, markSaved, setConflictError, queryClient]);
+
+  const flushSave = useCallback((): Promise<boolean> => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const previous = saveInFlightRef.current;
+    const next = (async () => {
+      if (previous) {
+        await previous;
+      }
+      return performSave();
+    })();
+    saveInFlightRef.current = next;
+    const release = () => {
+      if (saveInFlightRef.current === next) {
+        saveInFlightRef.current = null;
+      }
+    };
+    void next.then(release, release);
+    return next;
+  }, [performSave]);
+
+  useBlocker({
+    shouldBlockFn: async ({ next }) => {
+      if (next.pathname === "/login") {
+        return false;
+      }
+      if (await flushSave()) {
+        return false;
+      }
+      return !window.confirm("Your latest changes could not be saved. Leave anyway?");
+    },
+    enableBeforeUnload: () => useEditorStore.getState().hasUnsavedChanges,
+  });
 
   useEffect(() => {
     if (!hasUnsavedChanges || conflictError || !projectQuery.data) {
@@ -432,21 +454,26 @@ export function EditorPage() {
   }
 
   async function handleForceOverwrite() {
+    const savedId = useEditorStore.getState().projectId ?? projectId;
     setConflictError(null);
     markSaving(true);
     try {
-      const latest = await projectsApi.get(projectId);
+      const latest = await projectsApi.get(savedId);
       const state = useEditorStore.getState();
-      const updated = await projectsApi.update(projectId, {
+      const updated = await projectsApi.update(savedId, {
         revision: latest.revision,
         title: state.title.trim() || latest.title,
         settings: state.spec,
       });
-      markSaved(updated.revision);
-      queryClient.setQueryData(["projects", projectId], updated);
-      void queryClient.invalidateQueries({ queryKey: ["projects", projectId, "audit"] });
+      queryClient.setQueryData(["projects", savedId], updated);
+      void queryClient.invalidateQueries({ queryKey: ["projects", savedId, "audit"] });
+      if (useEditorStore.getState().projectId === savedId) {
+        markSaved(updated.revision);
+      }
     } catch (err) {
-      setConflictError(err instanceof ApiError ? err.message : "Failed to overwrite project.");
+      if (useEditorStore.getState().projectId === savedId) {
+        setConflictError(err instanceof ApiError ? err.message : "Failed to overwrite project.");
+      }
     }
   }
 
