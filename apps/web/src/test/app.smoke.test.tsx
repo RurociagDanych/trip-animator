@@ -417,7 +417,7 @@ describe("Trip Animator web routes and config builders", () => {
     );
     expect(deckProps.interleaved).toBe(true);
     expect(Array.isArray(deckProps.layers)).toBe(true);
-    expect((deckProps.layers as unknown[]).length).toBe(4);
+    expect((deckProps.layers as unknown[]).length).toBe(6);
 
     const plotOptions = buildTelemetryPlotOptions(640, 120);
     expect(plotOptions.width).toBe(640);
