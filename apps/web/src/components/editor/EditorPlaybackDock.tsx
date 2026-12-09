@@ -9,6 +9,7 @@ import type {
   TelemetryChartPoint,
 } from "../../lib/api/types";
 import { formatDistance, formatElapsedTime, formatElevation } from "../../lib/geo/format";
+import { clampFrameDelta } from "../../lib/playback-clock";
 import { renderFpsForSpec, snapRatioToRenderFrame } from "../../lib/geo/playback";
 import {
   evaluateTimelineSchedule,
@@ -93,7 +94,7 @@ export const EditorPlaybackDock = memo(function EditorPlaybackDock({
     let published = ratio;
 
     const tick = (now: number) => {
-      const dt = now - lastTs;
+      const dt = clampFrameDelta(now - lastTs);
       lastTs = now;
       const stored = useEditorStore.getState().currentTimeRatio;
       if (stored !== published) {
