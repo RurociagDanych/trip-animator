@@ -300,7 +300,8 @@ export function EditorPage() {
   const performSave = useCallback(async (): Promise<boolean> => {
     const state = useEditorStore.getState();
     if (!state.projectId || !state.hasUnsavedChanges) {
-      return !state.conflictError;
+      // Nothing unsaved means nothing to lose, even if an old conflict flag is still set.
+      return true;
     }
     if (state.conflictError) {
       return false;
@@ -330,17 +331,13 @@ export function EditorPage() {
     }
   }, [markSaving, markSaved, setConflictError, queryClient]);
 
-  const flushSave = useCallback((): Promise<boolean> => {
-    if (autosaveTimerRef.current !== null) {
-      window.clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
+  const runSerialized = useCallback((task: () => Promise<boolean>): Promise<boolean> => {
     const previous = saveInFlightRef.current;
     const next = (async () => {
       if (previous) {
         await previous;
       }
-      return performSave();
+      return task();
     })();
     saveInFlightRef.current = next;
     const release = () => {
@@ -350,7 +347,15 @@ export function EditorPage() {
     };
     void next.then(release, release);
     return next;
-  }, [performSave]);
+  }, []);
+
+  const flushSave = useCallback((): Promise<boolean> => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    return runSerialized(performSave);
+  }, [performSave, runSerialized]);
 
   useBlocker({
     shouldBlockFn: async ({ next }) => {
@@ -456,7 +461,7 @@ export function EditorPage() {
     }
   }
 
-  async function handleForceOverwrite() {
+  const overwriteWithLocalEdits = useCallback(async (): Promise<boolean> => {
     const savedId = useEditorStore.getState().projectId ?? projectId;
     setConflictError(null);
     markSaving(true);
@@ -473,11 +478,17 @@ export function EditorPage() {
       if (useEditorStore.getState().projectId === savedId) {
         markSaved(updated.revision);
       }
+      return true;
     } catch (err) {
       if (useEditorStore.getState().projectId === savedId) {
         setConflictError(err instanceof ApiError ? err.message : "Failed to overwrite project.");
       }
+      return false;
     }
+  }, [projectId, markSaving, markSaved, setConflictError, queryClient]);
+
+  function handleForceOverwrite() {
+    return runSerialized(overwriteWithLocalEdits);
   }
 
   const refreshProjectAndTelemetry = useCallback(async () => {
