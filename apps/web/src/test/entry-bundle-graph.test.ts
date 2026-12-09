@@ -23,7 +23,7 @@ function staticClosure(entry: string): { files: Set<string>; packages: Set<strin
     files.add(file);
     const source = readFileSync(file, "utf8");
     for (const match of source.matchAll(STATIC_IMPORT)) {
-      const spec = match[1] ?? match[2];
+      const spec = match[1] ?? match[2] ?? "";
       if (spec.startsWith(".")) {
         const next = resolveModule(file, spec);
         if (next) queue.push(next);
