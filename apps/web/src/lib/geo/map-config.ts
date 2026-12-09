@@ -862,11 +862,14 @@ export interface ElevationCurtainData {
   ridges: ElevationRidgeDatum[];
 }
 
+type PathLayerColor = [number, number, number, number] | ((d: TrackFeatureDatum) => [number, number, number]);
+
 export interface DeckOverlayBuildOptions {
   trackWidthPx?: number;
   markerColorHex?: string;
   stops?: readonly StopMarker[];
   photoPins?: readonly PhotoPinDatum[];
+  completedTracks?: readonly VisiblePathSegment[];
   colorBy?: ColorByMode;
   elevationCurtain?: boolean;
   terrainExaggeration?: number;
@@ -1119,29 +1122,34 @@ export function buildDeckOverlayProps(
     }
   }
 
+  const completedTracks = (options?.completedTracks ?? []) as readonly TrackFeatureDatum[];
+  const activeTracks = tracks as readonly TrackFeatureDatum[];
+  const routeLayer = (
+    id: string,
+    data: readonly TrackFeatureDatum[],
+    getColor: PathLayerColor,
+    width: number,
+  ) =>
+    new PathLayer<TrackFeatureDatum>({
+      id,
+      data,
+      dataComparator: sameElements,
+      getPath: (d) => d.path,
+      getColor,
+      getWidth: width,
+      widthUnits: "pixels",
+      capRounded: true,
+      jointRounded: true,
+    });
+  const casingColor: PathLayerColor = [13, 19, 25, 190];
+  const pathColor: PathLayerColor = (d) => d.color;
+
+  // All casings stay below all paths, and completed data precedes active data, which reproduces the single-layer order.
   layers.push(
-    new PathLayer<TrackFeatureDatum>({
-      id: "trip-route-casing",
-      data: tracks as readonly TrackFeatureDatum[],
-      dataComparator: sameElements,
-      getPath: (d) => d.path,
-      getColor: [13, 19, 25, 190],
-      getWidth: widthPx + 3,
-      widthUnits: "pixels",
-      capRounded: true,
-      jointRounded: true,
-    }),
-    new PathLayer<TrackFeatureDatum>({
-      id: "trip-route-paths",
-      data: tracks as readonly TrackFeatureDatum[],
-      dataComparator: sameElements,
-      getPath: (d) => d.path,
-      getColor: (d) => d.color,
-      getWidth: widthPx,
-      widthUnits: "pixels",
-      capRounded: true,
-      jointRounded: true,
-    }),
+    routeLayer("trip-route-casing-done", completedTracks, casingColor, widthPx + 3),
+    routeLayer("trip-route-casing", activeTracks, casingColor, widthPx + 3),
+    routeLayer("trip-route-paths-done", completedTracks, pathColor, widthPx),
+    routeLayer("trip-route-paths", activeTracks, pathColor, widthPx),
   );
 
   if (options?.showTransferArcs !== false && options?.transferArcs && options.transferArcs.length > 0) {

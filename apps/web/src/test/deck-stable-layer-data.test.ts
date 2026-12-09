@@ -13,6 +13,7 @@ import {
   sliceStagePathLinear,
   type TimelinePoint,
   type TimelineStage,
+  type VisiblePathSegment,
 } from "../lib/geo/timeline";
 
 function makeStage(id: string, startDistM: number, startElapsedS: number, n: number): TimelineStage {
@@ -210,5 +211,115 @@ describe("progressive elevation curtain cache", () => {
   it("matches full curtain when the window covers every stage", () => {
     const stages = makeStages();
     expect(buildElevationCurtainData(stages, 1.4, 1e9)).toEqual(buildElevationCurtainData(stages, 1.4));
+  });
+});
+
+type RouteLayerProbe = {
+  id: string;
+  props: { data: readonly unknown[]; dataComparator?: (a: unknown, b: unknown) => boolean };
+};
+
+function routeLayers(props: ReturnType<typeof buildDeckOverlayProps>): RouteLayerProbe[] {
+  return (props.layers as unknown as RouteLayerProbe[]).filter((l) => l.id.startsWith("trip-route-"));
+}
+
+function buildSplitFrame(
+  stabilizeDone: ReturnType<typeof createArrayStabilizer<VisiblePathSegment>>,
+  stabilizeActive: ReturnType<typeof createArrayStabilizer<VisiblePathSegment>>,
+  stages: TimelineStage[],
+  spec: RenderSpecV2,
+  progress: number,
+) {
+  const evaluated = evaluateTimeline(stages, spec, progress);
+  return {
+    evaluated,
+    props: buildDeckOverlayProps(stabilizeActive(evaluated.activePaths), evaluated.markerPosition, {
+      completedTracks: stabilizeDone(evaluated.completedPaths),
+    }),
+  };
+}
+
+describe("completed and active route layers", () => {
+  it("keeps the completed layer data untouched while the playhead moves inside a later stage", () => {
+    const stages = makeStages();
+    const spec = specWith({ visibility_mode: "traversed", color_by: "stage" });
+    const stabilizeDone = createArrayStabilizer<VisiblePathSegment>();
+    const stabilizeActive = createArrayStabilizer<VisiblePathSegment>();
+    const first = buildSplitFrame(stabilizeDone, stabilizeActive, stages, spec, 0.7);
+    const second = buildSplitFrame(stabilizeDone, stabilizeActive, stages, spec, 0.75);
+
+    const doneFirst = routeLayers(first.props).find((l) => l.id === "trip-route-paths-done")!;
+    const doneSecond = routeLayers(second.props).find((l) => l.id === "trip-route-paths-done")!;
+    expect(doneFirst.props.data.length).toBeGreaterThan(0);
+    expect(doneSecond.props.data).toBe(doneFirst.props.data);
+    expect(doneFirst.props.dataComparator!(doneSecond.props.data, doneFirst.props.data)).toBe(true);
+
+    const casingFirst = routeLayers(first.props).find((l) => l.id === "trip-route-casing-done")!;
+    const casingSecond = routeLayers(second.props).find((l) => l.id === "trip-route-casing-done")!;
+    expect(casingSecond.props.data).toBe(casingFirst.props.data);
+
+    const activeFirst = routeLayers(first.props).find((l) => l.id === "trip-route-paths")!;
+    const activeSecond = routeLayers(second.props).find((l) => l.id === "trip-route-paths")!;
+    expect(activeSecond.props.data).not.toBe(activeFirst.props.data);
+    expect((activeSecond.props.data as VisiblePathSegment[]).every((s) => s.stageId === "c")).toBe(true);
+  });
+
+  it("changes the completed data only when a stage becomes fully covered", () => {
+    const stages = makeStages();
+    const spec = specWith({ visibility_mode: "traversed", color_by: "stage" });
+    const stabilizeDone = createArrayStabilizer<VisiblePathSegment>();
+    const stabilizeActive = createArrayStabilizer<VisiblePathSegment>();
+    const inB = buildSplitFrame(stabilizeDone, stabilizeActive, stages, spec, 0.45);
+    const inC = buildSplitFrame(stabilizeDone, stabilizeActive, stages, spec, 0.7);
+    expect(inB.evaluated.completedPaths.every((s) => s.stageId === "a")).toBe(true);
+    expect(new Set(inC.evaluated.completedPaths.map((s) => s.stageId))).toEqual(new Set(["a", "b"]));
+    expect(inC.evaluated.completedPaths).not.toBe(inB.evaluated.completedPaths);
+  });
+
+  it("draws casings below paths and keeps the old stacking order", () => {
+    const stages = makeStages();
+    const spec = specWith({ visibility_mode: "traversed" });
+    const { props } = buildSplitFrame(
+      createArrayStabilizer<VisiblePathSegment>(),
+      createArrayStabilizer<VisiblePathSegment>(),
+      stages,
+      spec,
+      0.7,
+    );
+    expect(routeLayers(props).map((l) => l.id)).toEqual([
+      "trip-route-casing-done",
+      "trip-route-casing",
+      "trip-route-paths-done",
+      "trip-route-paths",
+    ]);
+  });
+
+  it.each(["traversed", "full", "trail"] as const)(
+    "concatenates to the visible paths in %s mode",
+    (mode) => {
+      const stages = makeStages();
+      for (const colorBy of ["stage", "grade"] as const) {
+        const spec = specWith({
+          visibility_mode: mode,
+          color_by: colorBy,
+          trail_duration_seconds: 2,
+          duration_seconds: 10,
+        });
+        for (const progress of [0, 0.2, 0.45, 0.7, 0.99, 1]) {
+          const evaluated = evaluateTimeline(stages, spec, progress);
+          expect([...evaluated.completedPaths, ...evaluated.activePaths]).toEqual(evaluated.visiblePaths);
+          evaluated.completedPaths.forEach((s, i) => expect(evaluated.visiblePaths[i]).toBe(s));
+        }
+      }
+    },
+  );
+
+  it("treats every path as active when no completed tracks are given", () => {
+    const stages = makeStages();
+    const evaluated = evaluateTimeline(stages, specWith({ visibility_mode: "traversed" }), 0.7);
+    const props = buildDeckOverlayProps(evaluated.visiblePaths, evaluated.markerPosition);
+    const layers = routeLayers(props);
+    expect(layers.find((l) => l.id === "trip-route-paths-done")!.props.data).toEqual([]);
+    expect(layers.find((l) => l.id === "trip-route-paths")!.props.data).toBe(evaluated.visiblePaths);
   });
 });

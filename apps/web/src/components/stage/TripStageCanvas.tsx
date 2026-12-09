@@ -1603,6 +1603,7 @@ export function TripStageCanvas({
   );
 
   const stabilizeTracks = useMemo(() => createArrayStabilizer<VisiblePathSegment>(), []);
+  const stabilizeCompletedTracks = useMemo(() => createArrayStabilizer<VisiblePathSegment>(), []);
 
   const stabilizePhotoPins = useMemo(
     () =>
@@ -2104,7 +2105,8 @@ export function TripStageCanvas({
     };
 
     overlay.setProps(
-      buildDeckOverlayProps(stabilizeTracks(evaluated.visiblePaths), evaluated.markerPosition, {
+      buildDeckOverlayProps(stabilizeTracks(evaluated.activePaths), evaluated.markerPosition, {
+        completedTracks: stabilizeCompletedTracks(evaluated.completedPaths),
         trackWidthPx: spec.track_width_px,
         markerColorHex: spec.marker_color,
         stops: evaluated.overnightStops,
@@ -2316,6 +2318,7 @@ export function TripStageCanvas({
     reachedPhotos,
     reachedClimbs,
     stabilizeTracks,
+    stabilizeCompletedTracks,
     stabilizePhotoPins,
     stages,
     fullCurtainData,

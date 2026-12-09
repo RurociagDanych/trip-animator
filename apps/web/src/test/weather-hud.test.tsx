@@ -44,6 +44,8 @@ function makeState(weather: EvaluatedWeather | null): EvaluatedTimelineState {
     elapsedSeconds: 100,
     currentTsUtcMs: Date.parse("2040-07-01T10:00:00Z"),
     visiblePaths: [],
+    completedPaths: [],
+    activePaths: [],
     overnightStops: [],
     bounds: [0.4, 0.2, 0.6, 0.4],
     weather,

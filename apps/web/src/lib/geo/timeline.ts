@@ -161,6 +161,10 @@ export interface EvaluatedTimelineState {
   elapsedSeconds: number;
   currentTsUtcMs: number | null;
   visiblePaths: VisiblePathSegment[];
+  /** Leading segments of stages the window fully covers; identical objects on every frame. */
+  completedPaths: VisiblePathSegment[];
+  /** Remaining visible segments, in draw order after `completedPaths`. */
+  activePaths: VisiblePathSegment[];
   overnightStops: StopMarker[];
   transferArcs?: TransferArcSegment[];
   chapterCard?: ChapterCardState | null;
@@ -1413,7 +1417,7 @@ const COMPLETE_STAGE_SEGMENTS = new WeakMap<
   { pointCount: number; byKey: Map<string, VisiblePathSegment[]> }
 >();
 
-/** Visible segments for one stage; fully covered stages return the same objects on every call. */
+/** Visible segments for one stage; `complete` stages return the same objects on every call. */
 function getStageVisibleSegments(
   stage: TimelineStage,
   minMetric: number,
@@ -1421,7 +1425,7 @@ function getStageVisibleSegments(
   useTimeMetric: boolean,
   colorBy: ColorByMode,
   fallbackRgb: [number, number, number],
-): VisiblePathSegment[] {
+): { segments: VisiblePathSegment[]; complete: boolean } {
   const compute = (): VisiblePathSegment[] => {
     if (colorBy !== "stage") {
       return sliceStageColorByPaths(stage, minMetric, maxMetric, useTimeMetric, colorBy, fallbackRgb);
@@ -1435,7 +1439,7 @@ function getStageVisibleSegments(
   };
 
   if (!windowCoversStage(stage, minMetric, maxMetric, useTimeMetric)) {
-    return compute();
+    return { segments: compute(), complete: false };
   }
   let entry = COMPLETE_STAGE_SEGMENTS.get(stage);
   if (!entry || entry.pointCount !== stage.points.length) {
@@ -1448,7 +1452,7 @@ function getStageVisibleSegments(
     segments = compute();
     entry.byKey.set(key, segments);
   }
-  return segments;
+  return { segments, complete: true };
 }
 
 function computeVamMPerH(
@@ -1587,6 +1591,8 @@ export function evaluateTimeline(
       elapsedSeconds: 0,
       currentTsUtcMs: null,
       visiblePaths: [],
+      completedPaths: [],
+      activePaths: [],
       overnightStops: [],
       transferArcs: [],
       chapterCard: null,
@@ -1629,22 +1635,29 @@ export function evaluateTimeline(
         : Math.max(minMetric, targetMetric - (maxMetric - minMetric) * effectiveTrailFraction);
   const windowMaxMetric = spec.visibility_mode === "full" ? maxMetric : targetMetric;
 
-  const visiblePaths: VisiblePathSegment[] = [];
+  const completedPaths: VisiblePathSegment[] = [];
+  const activePaths: VisiblePathSegment[] = [];
+  // Only a leading run of covered stages may be split off: moving a later covered stage below an earlier partial one would change the stacking order.
+  let completedPrefixOpen = true;
   nonEmptyStages.forEach((stage) => {
     const fallbackRgb = hexToRgbTuple(
       spec.stage_colors[stage.id] ?? stage.color ?? spec.track_color,
       [56, 189, 248],
     );
-    visiblePaths.push(
-      ...getStageVisibleSegments(
-        stage,
-        windowMinMetric,
-        windowMaxMetric,
-        useTimeMetric,
-        colorBy,
-        fallbackRgb,
-      ),
+    const { segments, complete } = getStageVisibleSegments(
+      stage,
+      windowMinMetric,
+      windowMaxMetric,
+      useTimeMetric,
+      colorBy,
+      fallbackRgb,
     );
+    if (completedPrefixOpen && complete) {
+      completedPaths.push(...segments);
+      return;
+    }
+    if (segments.length > 0) completedPrefixOpen = false;
+    activePaths.push(...segments);
   });
 
   const overnightStops: StopMarker[] = [];
@@ -1723,7 +1736,9 @@ export function evaluateTimeline(
     totalDistanceM: maxGlobalDist,
     elapsedSeconds: activePoint.globalElapsedS,
     currentTsUtcMs: activePoint.tsUtcMs,
-    visiblePaths,
+    visiblePaths: [...completedPaths, ...activePaths],
+    completedPaths,
+    activePaths,
     overnightStops,
     transferArcs,
     chapterCard,
