@@ -91,6 +91,8 @@ function makeEvaluatedState(): EvaluatedTimelineState {
     elapsedSeconds: 3725,
     currentTsUtcMs: Date.parse("2001-06-14T10:15:30Z"),
     visiblePaths: [],
+    completedPaths: [],
+    activePaths: [],
     overnightStops: [],
     bounds: [0.4512, 0.2173, 0.7113, 0.3552],
   };

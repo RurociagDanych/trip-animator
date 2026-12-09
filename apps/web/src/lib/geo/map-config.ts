@@ -862,11 +862,14 @@ export interface ElevationCurtainData {
   ridges: ElevationRidgeDatum[];
 }
 
+type PathLayerColor = [number, number, number, number] | ((d: TrackFeatureDatum) => [number, number, number]);
+
 export interface DeckOverlayBuildOptions {
   trackWidthPx?: number;
   markerColorHex?: string;
   stops?: readonly StopMarker[];
   photoPins?: readonly PhotoPinDatum[];
+  completedTracks?: readonly VisiblePathSegment[];
   colorBy?: ColorByMode;
   elevationCurtain?: boolean;
   terrainExaggeration?: number;
@@ -890,60 +893,211 @@ const ELEVATION_CURTAIN_CACHE = new WeakMap<
 >();
 const MAX_CURTAIN_EXAG_ENTRIES = 16;
 
-function computeElevationCurtainData(
-  stages: readonly TimelineStage[],
-  exaggeration: number,
-  maxDistanceM?: number,
-): ElevationCurtainData {
+interface StageCurtain {
+  polygons: ElevationCurtainPolygonDatum[];
+  ridge: ElevationRidgeDatum | null;
+}
+
+interface StageCurtainCacheEntry {
+  sig: string;
+  minDistM: number;
+  maxDistM: number;
+  allFinite: boolean;
+  byExag: Map<number, StageCurtain>;
+}
+
+const STAGE_CURTAIN_CACHE = new WeakMap<TimelineStage, StageCurtainCacheEntry>();
+
+function computeStageCurtain(
+  stage: TimelineStage,
+  scaleZ: number,
+  maxDistanceM: number | undefined,
+): StageCurtain {
   const polygons: ElevationCurtainPolygonDatum[] = [];
-  const ridges: ElevationRidgeDatum[] = [];
-  const scaleZ = Math.max(0.5, exaggeration) * 1.5;
+  const stageRgb = hexToRgbTuple(stage.color, [56, 189, 248]);
+  const pts = stage.points.filter(
+    (p) =>
+      p.elevM !== null &&
+      Number.isFinite(p.elevM) &&
+      (maxDistanceM === undefined || p.globalDistM <= maxDistanceM + 1),
+  );
+  if (pts.length < 2) return { polygons, ridge: null };
 
-  for (const stage of stages) {
-    const stageRgb = hexToRgbTuple(stage.color, [56, 189, 248]);
-    const pts = stage.points.filter(
-      (p) =>
-        p.elevM !== null &&
-        Number.isFinite(p.elevM) &&
-        (maxDistanceM === undefined || p.globalDistM <= maxDistanceM + 1),
-    );
-    if (pts.length < 2) continue;
+  const stride = Math.max(1, Math.floor(pts.length / 240));
+  const sampled = pts.filter((_, i) => i % stride === 0 || i === pts.length - 1);
+  const ridgePath: [number, number, number][] = [];
 
-    const stride = Math.max(1, Math.floor(pts.length / 240));
-    const sampled = pts.filter((_, i) => i % stride === 0 || i === pts.length - 1);
-    const ridgePath: [number, number, number][] = [];
-
-    for (let i = 0; i < sampled.length; i++) {
-      const p = sampled[i]!;
-      const z = Math.max(20, (p.elevM ?? 0) * scaleZ);
-      ridgePath.push([p.lonUnwrapped, p.lat, z]);
-      if (i > 0) {
-        const prev = sampled[i - 1]!;
-        if (prev.segmentIdx !== p.segmentIdx) continue;
-        const zPrev = Math.max(20, (prev.elevM ?? 0) * scaleZ);
-        polygons.push({
-          id: `${stage.id}-curtain-${i}`,
-          color: [stageRgb[0], stageRgb[1], stageRgb[2], 75],
-          polygon: [
-            [prev.lonUnwrapped, prev.lat, zPrev],
-            [p.lonUnwrapped, p.lat, z],
-            [p.lonUnwrapped, p.lat, 0],
-            [prev.lonUnwrapped, prev.lat, 0],
-          ],
-        });
-      }
-    }
-
-    if (ridgePath.length >= 2) {
-      ridges.push({
-        id: `${stage.id}-ridge`,
-        color: stageRgb,
-        path: ridgePath,
+  for (let i = 0; i < sampled.length; i++) {
+    const p = sampled[i]!;
+    const z = Math.max(20, (p.elevM ?? 0) * scaleZ);
+    ridgePath.push([p.lonUnwrapped, p.lat, z]);
+    if (i > 0) {
+      const prev = sampled[i - 1]!;
+      if (prev.segmentIdx !== p.segmentIdx) continue;
+      const zPrev = Math.max(20, (prev.elevM ?? 0) * scaleZ);
+      polygons.push({
+        id: `${stage.id}-curtain-${i}`,
+        color: [stageRgb[0], stageRgb[1], stageRgb[2], 75],
+        polygon: [
+          [prev.lonUnwrapped, prev.lat, zPrev],
+          [p.lonUnwrapped, p.lat, z],
+          [p.lonUnwrapped, p.lat, 0],
+          [prev.lonUnwrapped, prev.lat, 0],
+        ],
       });
     }
   }
 
+  return {
+    polygons,
+    ridge: ridgePath.length >= 2 ? { id: `${stage.id}-ridge`, color: stageRgb, path: ridgePath } : null,
+  };
+}
+
+function getStageCurtainEntry(stage: TimelineStage): StageCurtainCacheEntry {
+  const sig = `${stage.id}:${stage.color}:${stage.points.length}`;
+  let entry = STAGE_CURTAIN_CACHE.get(stage);
+  if (!entry || entry.sig !== sig) {
+    let minDistM = Infinity;
+    let maxDistM = -Infinity;
+    let allFinite = true;
+    for (const p of stage.points) {
+      if (!Number.isFinite(p.globalDistM)) allFinite = false;
+      if (p.globalDistM < minDistM) minDistM = p.globalDistM;
+      if (p.globalDistM > maxDistM) maxDistM = p.globalDistM;
+    }
+    entry = { sig, minDistM, maxDistM, allFinite, byExag: new Map() };
+    STAGE_CURTAIN_CACHE.set(stage, entry);
+  }
+  return entry;
+}
+
+export interface ElevationCurtainLayers {
+  completed: ElevationCurtainData;
+  active: ElevationCurtainData;
+}
+
+const EMPTY_CURTAIN: ElevationCurtainData = { polygons: [], ridges: [] };
+const COMPLETED_CURTAIN_CACHE = new WeakMap<
+  readonly TimelineStage[],
+  Map<string, ElevationCurtainData>
+>();
+
+function getCompleteStageCurtain(
+  stage: TimelineStage,
+  entry: StageCurtainCacheEntry,
+  exaggeration: number,
+  scaleZ: number,
+): StageCurtain {
+  let cached = entry.byExag.get(exaggeration);
+  if (!cached) {
+    cached = computeStageCurtain(stage, scaleZ, undefined);
+    if (entry.byExag.size >= MAX_CURTAIN_EXAG_ENTRIES) {
+      const oldestKey = entry.byExag.keys().next().value;
+      if (oldestKey !== undefined) entry.byExag.delete(oldestKey);
+    }
+    entry.byExag.set(exaggeration, cached);
+  }
+  return cached;
+}
+
+function collectCurtain(curtains: readonly StageCurtain[]): ElevationCurtainData {
+  const polygons: ElevationCurtainPolygonDatum[] = [];
+  const ridges: ElevationRidgeDatum[] = [];
+  for (const curtain of curtains) {
+    for (const polygon of curtain.polygons) polygons.push(polygon);
+    if (curtain.ridge) ridges.push(curtain.ridge);
+  }
   return { polygons, ridges };
+}
+
+function computeElevationCurtainLayers(
+  stages: readonly TimelineStage[],
+  exaggeration: number,
+  maxDistanceM: number | undefined,
+  stabilizeCompleted: boolean,
+): ElevationCurtainLayers {
+  const scaleZ = Math.max(0.5, exaggeration) * 1.5;
+  const completedStages: TimelineStage[] = [];
+  const activeCurtains: StageCurtain[] = [];
+  // Only a leading run of complete stages may be split off: moving a later complete stage below an earlier partial one would change the fill stacking.
+  let completedPrefixOpen = true;
+
+  for (const stage of stages) {
+    const entry = getStageCurtainEntry(stage);
+    // A stage whose every point passes the distance filter equals its unfiltered curtain, so it is cacheable.
+    // NaN distances fail the filter but are invisible to the min/max scan, so such a stage is never complete.
+    const complete =
+      maxDistanceM === undefined || (entry.allFinite && entry.maxDistM <= maxDistanceM + 1);
+    if (complete && completedPrefixOpen) {
+      completedStages.push(stage);
+      continue;
+    }
+    let curtain: StageCurtain;
+    if (complete) {
+      curtain = getCompleteStageCurtain(stage, entry, exaggeration, scaleZ);
+    } else if (maxDistanceM !== undefined && entry.minDistM > maxDistanceM + 1) {
+      continue;
+    } else {
+      curtain = computeStageCurtain(stage, scaleZ, maxDistanceM);
+    }
+    if (curtain.polygons.length === 0 && !curtain.ridge) continue;
+    completedPrefixOpen = false;
+    activeCurtains.push(curtain);
+  }
+
+  const buildCompleted = () =>
+    collectCurtain(
+      completedStages.map((stage) =>
+        getCompleteStageCurtain(stage, getStageCurtainEntry(stage), exaggeration, scaleZ),
+      ),
+    );
+  let completed = EMPTY_CURTAIN;
+  if (completedStages.length > 0) {
+    if (!stabilizeCompleted) {
+      completed = buildCompleted();
+    } else {
+      const key = `${exaggeration}|${completedStages.map((s) => `${s.id}:${s.color}:${s.points.length}`).join("|")}`;
+      let byKey = COMPLETED_CURTAIN_CACHE.get(stages);
+      if (!byKey) {
+        byKey = new Map();
+        COMPLETED_CURTAIN_CACHE.set(stages, byKey);
+      }
+      let cached = byKey.get(key);
+      if (!cached) {
+        cached = buildCompleted();
+        if (byKey.size >= MAX_CURTAIN_EXAG_ENTRIES) {
+          const oldestKey = byKey.keys().next().value;
+          if (oldestKey !== undefined) byKey.delete(oldestKey);
+        }
+        byKey.set(key, cached);
+      }
+      completed = cached;
+    }
+  }
+  return { completed, active: collectCurtain(activeCurtains) };
+}
+
+function computeElevationCurtainData(
+  stages: readonly TimelineStage[],
+  exaggeration: number,
+  maxDistanceM: number | undefined,
+): ElevationCurtainData {
+  const { completed, active } = computeElevationCurtainLayers(stages, exaggeration, maxDistanceM, false);
+  return {
+    polygons: [...completed.polygons, ...active.polygons],
+    ridges: [...completed.ridges, ...active.ridges],
+  };
+}
+
+/** Splits the curtain into stages the distance limit fully covers (stable arrays, cached) and the rest. */
+export function buildElevationCurtainLayers(
+  stages: readonly TimelineStage[],
+  exaggeration: number,
+  maxDistanceM?: number,
+): ElevationCurtainLayers {
+  const normalizedExag = Math.max(0.5, Number.isFinite(exaggeration) ? exaggeration : 1.4);
+  return computeElevationCurtainLayers(stages, normalizedExag, maxDistanceM, true);
 }
 
 export function buildElevationCurtainData(
@@ -979,6 +1133,38 @@ export function buildElevationCurtainData(
   return computed;
 }
 
+/** Returns a function that keeps handing back the previous array while its elements stay equal. */
+export function createArrayStabilizer<T>(
+  isEqual: (a: T, b: T) => boolean = Object.is,
+): (next: readonly T[]) => readonly T[] {
+  let previous: readonly T[] | null = null;
+  return (next) => {
+    if (previous && shallowEqualArrays(previous, next, isEqual)) {
+      return previous;
+    }
+    previous = next;
+    return next;
+  };
+}
+
+function shallowEqualArrays<T>(
+  a: readonly T[],
+  b: readonly T[],
+  isEqual: (x: T, y: T) => boolean,
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!isEqual(a[i]!, b[i]!)) return false;
+  }
+  return true;
+}
+
+// Deck.gl compares `data` by identity; an element-wise comparator keeps buffers when only the array was rebuilt.
+function sameElements<T>(next: unknown, previous: unknown): boolean {
+  return shallowEqualArrays(next as readonly T[], previous as readonly T[], Object.is);
+}
+
 export function buildDeckOverlayProps(
   tracks: readonly VisiblePathSegment[] | readonly TrackFeatureDatum[],
   markerPosition: [number, number],
@@ -994,63 +1180,84 @@ export function buildDeckOverlayProps(
     options?.elevationCurtain &&
     (options.elevationCurtainData || (options.elevationStages && options.elevationStages.length > 0))
   ) {
-    const { polygons, ridges } =
-      options.elevationCurtainData ??
-      buildElevationCurtainData(
-        options.elevationStages!,
-        options.terrainExaggeration ?? 1.4,
-        options.maxDistanceM,
-      );
-    if (polygons.length > 0) {
-      layers.push(
-        new PolygonLayer<ElevationCurtainPolygonDatum>({
-          id: "trip-elevation-curtain",
-          data: polygons,
-          getPolygon: (d) => d.polygon,
-          getFillColor: (d) => d.color,
-          extruded: false,
-          stroked: false,
-          filled: true,
-        }),
-      );
+    // Without a distance limit the whole curtain is one cached object already, so it stays in the plain layers.
+    const progressive = !options.elevationCurtainData && options.maxDistanceM !== undefined;
+    const layersData: ElevationCurtainLayers = progressive
+      ? buildElevationCurtainLayers(
+          options.elevationStages!,
+          options.terrainExaggeration ?? 1.4,
+          options.maxDistanceM,
+        )
+      : {
+          completed: EMPTY_CURTAIN,
+          active:
+            options.elevationCurtainData ??
+            buildElevationCurtainData(options.elevationStages!, options.terrainExaggeration ?? 1.4),
+        };
+    const curtainLayer = (id: string, data: readonly ElevationCurtainPolygonDatum[]) =>
+      new PolygonLayer<ElevationCurtainPolygonDatum>({
+        id,
+        data,
+        getPolygon: (d) => d.polygon,
+        getFillColor: (d) => d.color,
+        extruded: false,
+        stroked: false,
+        filled: true,
+      });
+    const ridgeLayer = (id: string, data: readonly ElevationRidgeDatum[]) =>
+      new PathLayer<ElevationRidgeDatum>({
+        id,
+        data,
+        getPath: (d) => d.path,
+        getColor: (d) => d.color,
+        getWidth: Math.max(2, widthPx * 0.75),
+        widthUnits: "pixels",
+        capRounded: true,
+        jointRounded: true,
+      });
+    const { completed, active } = layersData;
+    if (completed.polygons.length > 0) {
+      layers.push(curtainLayer("trip-elevation-curtain-done", completed.polygons));
     }
-    if (ridges.length > 0) {
-      layers.push(
-        new PathLayer<ElevationRidgeDatum>({
-          id: "trip-elevation-ridge",
-          data: ridges,
-          getPath: (d) => d.path,
-          getColor: (d) => d.color,
-          getWidth: Math.max(2, widthPx * 0.75),
-          widthUnits: "pixels",
-          capRounded: true,
-          jointRounded: true,
-        }),
-      );
+    if (active.polygons.length > 0) {
+      layers.push(curtainLayer("trip-elevation-curtain", active.polygons));
+    }
+    if (completed.ridges.length > 0) {
+      layers.push(ridgeLayer("trip-elevation-ridge-done", completed.ridges));
+    }
+    if (active.ridges.length > 0) {
+      layers.push(ridgeLayer("trip-elevation-ridge", active.ridges));
     }
   }
 
+  const completedTracks = (options?.completedTracks ?? []) as readonly TrackFeatureDatum[];
+  const activeTracks = tracks as readonly TrackFeatureDatum[];
+  const routeLayer = (
+    id: string,
+    data: readonly TrackFeatureDatum[],
+    getColor: PathLayerColor,
+    width: number,
+  ) =>
+    new PathLayer<TrackFeatureDatum>({
+      id,
+      data,
+      dataComparator: sameElements,
+      getPath: (d) => d.path,
+      getColor,
+      getWidth: width,
+      widthUnits: "pixels",
+      capRounded: true,
+      jointRounded: true,
+    });
+  const casingColor: PathLayerColor = [13, 19, 25, 190];
+  const pathColor: PathLayerColor = (d) => d.color;
+
+  // All casings stay below all paths, and completed data precedes active data, which reproduces the single-layer order.
   layers.push(
-    new PathLayer<TrackFeatureDatum>({
-      id: "trip-route-casing",
-      data: [...tracks],
-      getPath: (d) => d.path,
-      getColor: [13, 19, 25, 190],
-      getWidth: widthPx + 3,
-      widthUnits: "pixels",
-      capRounded: true,
-      jointRounded: true,
-    }),
-    new PathLayer<TrackFeatureDatum>({
-      id: "trip-route-paths",
-      data: [...tracks],
-      getPath: (d) => d.path,
-      getColor: (d) => d.color,
-      getWidth: widthPx,
-      widthUnits: "pixels",
-      capRounded: true,
-      jointRounded: true,
-    }),
+    routeLayer("trip-route-casing-done", completedTracks, casingColor, widthPx + 3),
+    routeLayer("trip-route-casing", activeTracks, casingColor, widthPx + 3),
+    routeLayer("trip-route-paths-done", completedTracks, pathColor, widthPx),
+    routeLayer("trip-route-paths", activeTracks, pathColor, widthPx),
   );
 
   if (options?.showTransferArcs !== false && options?.transferArcs && options.transferArcs.length > 0) {
@@ -1111,7 +1318,8 @@ export function buildDeckOverlayProps(
     layers.push(
       new ScatterplotLayer<PhotoPinDatum>({
         id: "trip-photo-pins",
-        data: [...photoPins],
+        data: photoPins,
+        dataComparator: sameElements,
         getPosition: (d) => d.position,
         getFillColor: [15, 23, 42, 235],
         getLineColor: [56, 189, 248, 255],
