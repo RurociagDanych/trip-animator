@@ -421,4 +421,15 @@ describe("editor-store.ts", () => {
     expect(useEditorStore.getState().pinModePhotoId).toBeNull();
     expect(useEditorStore.getState().sidebarTab).toBe("stages");
   });
+
+  it("keeps the dirty flag when markSaved is told edits arrived during the save", () => {
+    const store = useEditorStore.getState();
+    store.hydrateProject(makeProject());
+    store.setTitle("Edited");
+    store.markSaved(2, true);
+    expect(useEditorStore.getState().revision).toBe(2);
+    expect(useEditorStore.getState().hasUnsavedChanges).toBe(true);
+    store.markSaved(3);
+    expect(useEditorStore.getState().hasUnsavedChanges).toBe(false);
+  });
 });

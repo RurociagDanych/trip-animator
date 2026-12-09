@@ -1,5 +1,5 @@
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate, useParams } from "@tanstack/react-router";
+import { useQueries, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
+import { Link, useBlocker, useNavigate, useParams } from "@tanstack/react-router";
 import {
   Activity,
   AlertCircle,
@@ -12,7 +12,7 @@ import {
   Save,
   Undo2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AuditLogDrawer } from "../components/editor/AuditLogDrawer";
 import { EditorPlaybackDock } from "../components/editor/EditorPlaybackDock";
 import { InspectorPanel } from "../components/editor/InspectorPanel";
@@ -80,6 +80,30 @@ function isEditableElement(target: EventTarget | null): boolean {
   return Boolean(target.closest("[role='dialog']"));
 }
 
+interface StageGeometrySummary {
+  features: TelemetryGeometryFeature[];
+  pendingCount: number;
+  errorCount: number;
+}
+
+// Module-level so useQueries only re-runs it when a query result changes.
+function combineStageGeometry(
+  results: readonly UseQueryResult<TelemetryGeometryFeature>[],
+): StageGeometrySummary {
+  const features: TelemetryGeometryFeature[] = [];
+  let pendingCount = 0;
+  let errorCount = 0;
+  for (const q of results) {
+    if (q.data) features.push(q.data);
+    if (q.isPending) pendingCount += 1;
+    if (q.isError) errorCount += 1;
+  }
+  return { features, pendingCount, errorCount };
+}
+
+// The API client sets no request timeout, so this bounds how long a navigation waits on a save.
+const SAVE_WAIT_LIMIT_MS = 15_000;
+
 export function EditorPage() {
   const { projectId } = useParams({ from: "/projects/$projectId" });
   const navigate = useNavigate();
@@ -87,6 +111,12 @@ export function EditorPage() {
   const [stravaModalOpen, setStravaModalOpen] = useState(false);
   const [auditDrawerOpen, setAuditDrawerOpen] = useState(false);
   const autosaveTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef<Promise<boolean> | null>(null);
+  const urlProjectIdRef = useRef(projectId);
+
+  useLayoutEffect(() => {
+    urlProjectIdRef.current = projectId;
+  }, [projectId]);
 
   useEffect(() => {
     const preventFileNavigation = (event: DragEvent) => {
@@ -105,6 +135,7 @@ export function EditorPage() {
   const title = useEditorStore((s) => s.title);
   const revision = useEditorStore((s) => s.revision);
   const stages = useEditorStore((s) => s.stages);
+  const storeProjectId = useEditorStore((s) => s.projectId);
   const spec = useEditorStore((s) => s.spec);
   const shareEnabled = useEditorStore((s) => s.shareEnabled);
   const shareSlug = useEditorStore((s) => s.shareSlug);
@@ -156,7 +187,11 @@ export function EditorPage() {
     retry: false,
   });
 
-  const stageGeometryQueries = useQueries({
+  // The URL spelling of the id can differ from the canonical id the store holds.
+  const storeMatchesProject = storeProjectId !== null && storeProjectId === projectQuery.data?.id;
+
+  const stageGeometryResult = useQueries({
+    combine: combineStageGeometry,
     queries: stages.map((stage) => ({
       queryKey: [
         "projects",
@@ -172,7 +207,7 @@ export function EditorPage() {
         telemetryApi.stageGeometry(projectId, stage.id, { lod: "medium", signal }),
       staleTime: Infinity,
       retry: 2,
-      enabled: Boolean(projectQuery.data),
+      enabled: storeMatchesProject,
     })),
   });
 
@@ -191,7 +226,7 @@ export function EditorPage() {
       stages.map((s) => [s.id, s.point_count, s.trim_start_s, s.trim_end_s]),
     ],
     queryFn: ({ signal }) => telemetryApi.timeline(projectId, { signal }),
-    enabled: Boolean(projectQuery.data),
+    enabled: storeMatchesProject,
     staleTime: Infinity,
     retry: false,
   });
@@ -250,46 +285,132 @@ export function EditorPage() {
     }
   }, [sessionQuery.isError, sessionQuery.error, navigate]);
 
+  // Layout effect so the previous project's state is cleared before paint and before
+  // the hydrate effect below runs for cached data of the new project.
+  useLayoutEffect(() => {
+    const prev = useEditorStore.getState();
+    if (prev.projectId === null || prev.projectId === projectId) {
+      return;
+    }
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    useEditorStore.getState().resetEditor();
+  }, [projectId]);
+
   useEffect(() => {
     if (projectQuery.data) {
       hydrateProject(projectQuery.data);
     }
   }, [projectQuery.data, hydrateProject]);
 
-  const flushSave = useCallback(async (): Promise<boolean> => {
-    if (autosaveTimerRef.current !== null) {
-      window.clearTimeout(autosaveTimerRef.current);
-      autosaveTimerRef.current = null;
-    }
-
+  const performSave = useCallback(async (): Promise<boolean> => {
     const state = useEditorStore.getState();
     if (!state.projectId || !state.hasUnsavedChanges) {
-      return !state.conflictError;
+      // Nothing unsaved means nothing to lose, even if an old conflict flag is still set.
+      return true;
     }
     if (state.conflictError) {
       return false;
     }
 
+    const savedId = state.projectId;
+    // Queries are keyed by the URL id, which can differ in case from the canonical store id.
+    const queryId = urlProjectIdRef.current;
     markSaving(true);
     try {
-      const updated = await projectsApi.update(state.projectId, {
+      const updated = await projectsApi.update(savedId, {
         revision: state.revision,
         title: state.title.trim() || "Untitled trip",
         settings: state.spec,
       });
-      markSaved(updated.revision);
-      queryClient.setQueryData(["projects", projectId], updated);
-      void queryClient.invalidateQueries({ queryKey: ["projects", projectId, "audit"] });
+      const current = useEditorStore.getState();
+      if (current.projectId === savedId && updated.revision <= current.revision) {
+        // An out-of-order response must not roll the cache or the store back to older server state.
+        markSaving(false);
+        return true;
+      }
+      queryClient.setQueryData(["projects", queryId], updated);
+      void queryClient.invalidateQueries({ queryKey: ["projects", queryId, "audit"] });
+      if (current.projectId === savedId) {
+        // The store replaces spec immutably on every edit, so identity shows edits made mid-request.
+        markSaved(updated.revision, current.title !== state.title || current.spec !== state.spec);
+      }
       return true;
     } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        setConflictError(err.message);
-      } else {
+      if (useEditorStore.getState().projectId === savedId) {
         setConflictError(err instanceof ApiError ? err.message : "Autosave failed.");
       }
       return false;
     }
-  }, [markSaving, markSaved, setConflictError, queryClient, projectId]);
+  }, [markSaving, markSaved, setConflictError, queryClient]);
+
+  const runSerialized = useCallback((task: () => Promise<boolean>): Promise<boolean> => {
+    const previous = saveInFlightRef.current;
+    const next = (async () => {
+      if (previous) {
+        await previous;
+      }
+      return task();
+    })();
+    saveInFlightRef.current = next;
+    const release = () => {
+      if (saveInFlightRef.current === next) {
+        saveInFlightRef.current = null;
+      }
+    };
+    void next.then(release, release);
+    return next;
+  }, []);
+
+  const flushSave = useCallback((): Promise<boolean> => {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    return runSerialized(performSave);
+  }, [performSave, runSerialized]);
+
+  const blockerDecisionRef = useRef<Promise<boolean> | null>(null);
+
+  useBlocker({
+    shouldBlockFn: ({ next }) => {
+      if (next.pathname === "/login") {
+        return false;
+      }
+      if (blockerDecisionRef.current) {
+        return blockerDecisionRef.current;
+      }
+      const decision = (async () => {
+        let timer: number | undefined;
+        const timeout = new Promise<"timeout">((resolve) => {
+          timer = window.setTimeout(() => resolve("timeout"), SAVE_WAIT_LIMIT_MS);
+        });
+        try {
+          const result = await Promise.race([flushSave(), timeout]);
+          if (result === true) {
+            return false;
+          }
+          if (result === "timeout") {
+            return !window.confirm("Your changes are still saving. Leave anyway?");
+          }
+          return !window.confirm("Your latest changes could not be saved. Leave anyway?");
+        } finally {
+          window.clearTimeout(timer);
+        }
+      })();
+      blockerDecisionRef.current = decision;
+      const clear = () => {
+        if (blockerDecisionRef.current === decision) {
+          blockerDecisionRef.current = null;
+        }
+      };
+      void decision.then(clear, clear);
+      return decision;
+    },
+    enableBeforeUnload: () => useEditorStore.getState().hasUnsavedChanges,
+  });
 
   useEffect(() => {
     if (!hasUnsavedChanges || conflictError || !projectQuery.data) {
@@ -382,23 +503,35 @@ export function EditorPage() {
     }
   }
 
-  async function handleForceOverwrite() {
+  const overwriteWithLocalEdits = useCallback(async (): Promise<boolean> => {
+    const savedId = useEditorStore.getState().projectId ?? projectId;
+    const queryId = urlProjectIdRef.current;
     setConflictError(null);
     markSaving(true);
     try {
-      const latest = await projectsApi.get(projectId);
+      const latest = await projectsApi.get(savedId);
       const state = useEditorStore.getState();
-      const updated = await projectsApi.update(projectId, {
+      const updated = await projectsApi.update(savedId, {
         revision: latest.revision,
         title: state.title.trim() || latest.title,
         settings: state.spec,
       });
-      markSaved(updated.revision);
-      queryClient.setQueryData(["projects", projectId], updated);
-      void queryClient.invalidateQueries({ queryKey: ["projects", projectId, "audit"] });
+      queryClient.setQueryData(["projects", queryId], updated);
+      void queryClient.invalidateQueries({ queryKey: ["projects", queryId, "audit"] });
+      if (useEditorStore.getState().projectId === savedId) {
+        markSaved(updated.revision);
+      }
+      return true;
     } catch (err) {
-      setConflictError(err instanceof ApiError ? err.message : "Failed to overwrite project.");
+      if (useEditorStore.getState().projectId === savedId) {
+        setConflictError(err instanceof ApiError ? err.message : "Failed to overwrite project.");
+      }
+      return false;
     }
+  }, [projectId, markSaving, markSaved, setConflictError, queryClient]);
+
+  function handleForceOverwrite() {
+    return runSerialized(overwriteWithLocalEdits);
   }
 
   const refreshProjectAndTelemetry = useCallback(async () => {
@@ -421,31 +554,23 @@ export function EditorPage() {
     ]);
   }, [queryClient, projectId]);
 
-  const resolvedFeatures = useMemo(() => {
-    const features: TelemetryGeometryFeature[] = [];
-    for (const q of stageGeometryQueries) {
-      if (q.data) {
-        features.push(q.data);
-      }
-    }
-    return features;
-  }, [stageGeometryQueries]);
+  const resolvedFeatures = stageGeometryResult.features;
+  const { pendingCount, errorCount } = stageGeometryResult;
 
-  const geometryStatus = useMemo(() => {
-    const pendingCount = stageGeometryQueries.filter((q) => q.isPending).length;
-    const errorCount = stageGeometryQueries.filter((q) => q.isError).length;
-    return {
+  const geometryStatus = useMemo(
+    () => ({
       pendingCount,
       errorCount,
       onRetryFailed: () => {
-        for (const q of stageGeometryQueries) {
-          if (q.isError) {
-            void q.refetch();
-          }
-        }
+        void queryClient.refetchQueries({
+          queryKey: ["projects", projectId, "stage-geometry"],
+          type: "active",
+          predicate: (q) => q.state.status === "error",
+        });
       },
-    };
-  }, [stageGeometryQueries]);
+    }),
+    [pendingCount, errorCount, queryClient, projectId],
+  );
 
   const timelineStages = useMemo(
     () =>
@@ -612,6 +737,12 @@ export function EditorPage() {
       }
     },
     [timelineStages, selectedStageId, projectId, refreshProjectAndTelemetry],
+  );
+
+  const hasStages = stages.length > 0;
+  const onTrimBrush = useCallback(
+    (startM: number, endM: number) => void handleTrimBrush(startM, endM),
+    [handleTrimBrush],
   );
 
   const handleApplyDirectorPreset = useCallback(
@@ -920,11 +1051,7 @@ export function EditorPage() {
           onCancelPinMode={handleCancelPinMode}
           onSelectStage={selectStage}
           onUpdateKeyframes={handleUpdateKeyframes}
-          onTrimBrush={
-            stages.length > 0
-              ? (startM, endM) => void handleTrimBrush(startM, endM)
-              : undefined
-          }
+          onTrimBrush={hasStages ? onTrimBrush : undefined}
         />
 
         <InspectorPanel

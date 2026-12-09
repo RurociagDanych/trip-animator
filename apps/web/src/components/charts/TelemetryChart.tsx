@@ -1,5 +1,5 @@
 import { Scissors } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import uPlot from "uplot";
 import type {
   ClimbHighlightOut,
@@ -40,6 +40,24 @@ export interface TelemetryChartProps {
   onTrimBrush?: (startDistM: number, endDistM: number) => void;
 }
 
+// Module-level defaults keep identity stable so dependent memos and the uPlot effect do not re-run.
+const NO_STAGES: readonly TimelineStage[] = [];
+const NO_CLIMBS: readonly (ClimbHighlightOut | ManifestClimb)[] = [];
+const NO_CLIMB_BANDS: readonly ChartClimbBand[] = [];
+
+/** Returns the previous array while the next one has equal items, so effects keyed on it stay quiet. */
+function useStableList<T>(next: readonly T[], isEqual: (a: T, b: T) => boolean): readonly T[] {
+  const [stable, setStable] = useState(next);
+  if (stable === next) {
+    return stable;
+  }
+  if (stable.length === next.length && next.every((item, i) => isEqual(item, stable[i]!))) {
+    return stable;
+  }
+  setStable(next);
+  return next;
+}
+
 function canUseCanvas2d(): boolean {
   if (
     typeof document === "undefined" ||
@@ -61,14 +79,18 @@ export function TelemetryChart({
   units,
   progressRatio,
   smoothingWindow = 1,
-  stages = [],
-  climbs = [],
+  stages = NO_STAGES,
+  climbs = NO_CLIMBS,
   onSeek,
   onTrimBrush,
 }: TelemetryChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const plotRef = useRef<uPlot | null>(null);
+  const onTrimBrushRef = useRef(onTrimBrush);
+  useLayoutEffect(() => {
+    onTrimBrushRef.current = onTrimBrush;
+  });
   const [size, setSize] = useState<{ width: number; height: number }>({ width: 640, height: 108 });
   const [visibility, setVisibility] = useState<ChartSeriesVisibility>({
     elevation: true,
@@ -105,7 +127,7 @@ export function TelemetryChart({
     [points],
   );
 
-  const dayDividers = useMemo<ChartDayDivider[]>(() => {
+  const nextDayDividers = useMemo<ChartDayDivider[]>(() => {
     const dividers: ChartDayDivider[] = [];
     let prevDay: number | null = null;
     for (const st of stages) {
@@ -122,8 +144,8 @@ export function TelemetryChart({
     return dividers;
   }, [stages]);
 
-  const climbBands = useMemo<ChartClimbBand[]>(() => {
-    if (climbs.length === 0) return [];
+  const nextClimbBands = useMemo<readonly ChartClimbBand[]>(() => {
+    if (climbs.length === 0) return NO_CLIMB_BANDS;
     const stageStartDist = new Map<string, number>();
     for (const st of stages) {
       if (st.points.length > 0) {
@@ -141,6 +163,21 @@ export function TelemetryChart({
       };
     });
   }, [climbs, stages]);
+
+  // Spec edits rebuild stages with equal geometry; keeping identity avoids tearing down uPlot.
+  const dayDividers = useStableList(
+    nextDayDividers,
+    (a, b) => a.distM === b.distM && a.dayIndex === b.dayIndex && a.label === b.label,
+  );
+  const climbBands = useStableList(
+    nextClimbBands,
+    (a, b) =>
+      a.id === b.id &&
+      a.name === b.name &&
+      a.category === b.category &&
+      a.startDistM === b.startDistM &&
+      a.endDistM === b.endDistM,
+  );
 
   const activePoint = useMemo(() => {
     if (smoothedPoints.length === 0) {
@@ -198,8 +235,9 @@ export function TelemetryChart({
       enableDragBrush: trimMode,
       onCursorIndex: (idx) => setHoverIndex(idx),
       onBrushRange: (startDistM, endDistM) => {
-        if (trimMode && onTrimBrush && endDistM - startDistM > 5) {
-          onTrimBrush(startDistM, endDistM);
+        const handler = onTrimBrushRef.current;
+        if (trimMode && handler && endDistM - startDistM > 5) {
+          handler(startDistM, endDistM);
           setTrimMode(false);
         }
       },
@@ -223,7 +261,6 @@ export function TelemetryChart({
     dayDividers,
     climbBands,
     trimMode,
-    onTrimBrush,
     size.width,
     size.height,
   ]);
