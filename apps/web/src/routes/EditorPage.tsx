@@ -179,6 +179,9 @@ export function EditorPage() {
     retry: false,
   });
 
+  // The URL spelling of the id can differ from the canonical id the store holds.
+  const storeMatchesProject = storeProjectId !== null && storeProjectId === projectQuery.data?.id;
+
   const stageGeometryResult = useQueries({
     combine: combineStageGeometry,
     queries: stages.map((stage) => ({
@@ -196,7 +199,7 @@ export function EditorPage() {
         telemetryApi.stageGeometry(projectId, stage.id, { lod: "medium", signal }),
       staleTime: Infinity,
       retry: 2,
-      enabled: Boolean(projectQuery.data) && storeProjectId === projectId,
+      enabled: storeMatchesProject,
     })),
   });
 
@@ -215,7 +218,7 @@ export function EditorPage() {
       stages.map((s) => [s.id, s.point_count, s.trim_start_s, s.trim_end_s]),
     ],
     queryFn: ({ signal }) => telemetryApi.timeline(projectId, { signal }),
-    enabled: Boolean(projectQuery.data),
+    enabled: storeMatchesProject,
     staleTime: Infinity,
     retry: false,
   });
@@ -506,11 +509,9 @@ export function EditorPage() {
       errorCount,
       onRetryFailed: () => {
         void queryClient.refetchQueries({
-          predicate: (q) =>
-            q.state.status === "error" &&
-            q.queryKey[0] === "projects" &&
-            q.queryKey[1] === projectId &&
-            q.queryKey[2] === "stage-geometry",
+          queryKey: ["projects", projectId, "stage-geometry"],
+          type: "active",
+          predicate: (q) => q.state.status === "error",
         });
       },
     }),
