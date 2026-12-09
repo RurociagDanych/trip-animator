@@ -175,4 +175,19 @@ describe("EditorPage review round 2", () => {
     expect(invalidate).toHaveBeenCalledWith({ queryKey: ["projects", "PROJ-A", "audit"] });
     expect(invalidate).not.toHaveBeenCalledWith({ queryKey: ["projects", "proj-a", "audit"] });
   });
+
+  it("does not apply a save result whose revision is not newer than the store", async () => {
+    installServer({ patchRevision: (rev) => rev });
+    renderEditor();
+    await screen.findByText("Alpha Stage");
+    act(() => useEditorStore.getState().setTitle("Edited A"));
+    fireEvent.click(await screen.findByRole("button", { name: /Unsaved/ }));
+    await waitFor(() => expect(useEditorStore.getState().isSaving).toBe(false));
+    await sleep(50);
+
+    const s = useEditorStore.getState();
+    expect(s.revision).toBe(1);
+    expect(s.title).toBe("Edited A");
+    expect(s.hasUnsavedChanges).toBe(true);
+  });
 });

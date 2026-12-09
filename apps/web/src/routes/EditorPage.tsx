@@ -325,9 +325,14 @@ export function EditorPage() {
         title: state.title.trim() || "Untitled trip",
         settings: state.spec,
       });
+      const current = useEditorStore.getState();
+      if (current.projectId === savedId && updated.revision <= current.revision) {
+        // An out-of-order response must not roll the cache or the store back to older server state.
+        markSaving(false);
+        return true;
+      }
       queryClient.setQueryData(["projects", queryId], updated);
       void queryClient.invalidateQueries({ queryKey: ["projects", queryId, "audit"] });
-      const current = useEditorStore.getState();
       if (current.projectId === savedId) {
         // The store replaces spec immutably on every edit, so identity shows edits made mid-request.
         markSaved(updated.revision, current.title !== state.title || current.spec !== state.spec);
