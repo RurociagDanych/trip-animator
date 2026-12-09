@@ -1412,6 +1412,9 @@ export function sliceStagePath(
   return sliceStagePathRange(stage, minMetric, maxMetric, useTimeMetric, range.from, range.to);
 }
 
+// Keys grow with colour overrides and colorBy modes a session cycles through; 16 matches the curtain cache bound.
+const MAX_COMPLETE_SEGMENT_KEYS = 16;
+
 const COMPLETE_STAGE_SEGMENTS = new WeakMap<
   TimelineStage,
   { pointCount: number; byKey: Map<string, VisiblePathSegment[]> }
@@ -1450,6 +1453,10 @@ function getStageVisibleSegments(
   let segments = entry.byKey.get(key);
   if (!segments) {
     segments = compute();
+    if (entry.byKey.size >= MAX_COMPLETE_SEGMENT_KEYS) {
+      const oldestKey = entry.byKey.keys().next().value;
+      if (oldestKey !== undefined) entry.byKey.delete(oldestKey);
+    }
     entry.byKey.set(key, segments);
   }
   return { segments, complete: true };

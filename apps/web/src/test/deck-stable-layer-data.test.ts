@@ -323,3 +323,25 @@ describe("completed and active route layers", () => {
     expect(layers.find((l) => l.id === "trip-route-paths")!.props.data).toBe(evaluated.visiblePaths);
   });
 });
+
+describe("completed segment cache bound", () => {
+  it("evicts the oldest colour key instead of growing without limit", () => {
+    const stages = makeStages();
+    const frame = (i: number) =>
+      evaluateTimeline(
+        stages,
+        specWith({
+          visibility_mode: "traversed",
+          stage_colors: { a: `#${(0x100000 + i * 0x101).toString(16)}` },
+        }),
+        0.9,
+      ).completedPaths.find((s) => s.stageId === "a")!;
+    const first = frame(0);
+    expect(frame(0)).toBe(first);
+    const latest = frame(20);
+    for (let i = 1; i < 20; i++) frame(i);
+    expect(frame(0)).not.toBe(first);
+    expect(frame(19)).toBe(frame(19));
+    expect(latest.color).not.toEqual(first.color);
+  });
+});
