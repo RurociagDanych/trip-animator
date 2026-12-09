@@ -75,6 +75,8 @@ import {
   type MarkedTrailsStyleOverlay,
   type TerrainReliefOverlay,
   buildDeckOverlayProps,
+  createArrayStabilizer,
+  type PhotoPinDatum,
   buildElevationCurtainData,
   buildMapLibreInitOptions,
   computeMapPixelRatio,
@@ -118,6 +120,7 @@ import {
   type EvaluatedTimelineState,
   type StopMarker,
   type TimelineStage,
+  type VisiblePathSegment,
 } from "../../lib/geo/timeline";
 import { ActivityIcon, ActivityMarkerBadge, ActivitySvgGroup } from "../icons";
 import { buildMapAttributionCredits } from "../../lib/geo/map-attribution";
@@ -1599,6 +1602,16 @@ export function TripStageCanvas({
     [layout.followPadding, overlayScale],
   );
 
+  const stabilizeTracks = useMemo(() => createArrayStabilizer<VisiblePathSegment>(), []);
+
+  const stabilizePhotoPins = useMemo(
+    () =>
+      createArrayStabilizer<PhotoPinDatum>(
+        (a, b) => a.id === b.id && a.position[0] === b.position[0] && a.position[1] === b.position[1],
+      ),
+    [],
+  );
+
   const reachedPhotos = useMemo(() => {
     if (!spec.show_photos) return [];
     return matchedPhotos.filter(
@@ -2091,14 +2104,16 @@ export function TripStageCanvas({
     };
 
     overlay.setProps(
-      buildDeckOverlayProps(evaluated.visiblePaths, evaluated.markerPosition, {
+      buildDeckOverlayProps(stabilizeTracks(evaluated.visiblePaths), evaluated.markerPosition, {
         trackWidthPx: spec.track_width_px,
         markerColorHex: spec.marker_color,
         stops: evaluated.overnightStops,
-        photoPins: reachedPhotos.map((p) => ({
-          id: p.id,
-          position: p.pinPosition!,
-        })),
+        photoPins: stabilizePhotoPins(
+          reachedPhotos.map((p) => ({
+            id: p.id,
+            position: p.pinPosition!,
+          })),
+        ),
         colorBy: spec.color_by,
         elevationCurtain: spec.elevation_curtain,
         terrainExaggeration: spec.terrain_exaggeration,
@@ -2300,6 +2315,8 @@ export function TripStageCanvas({
     evaluated,
     reachedPhotos,
     reachedClimbs,
+    stabilizeTracks,
+    stabilizePhotoPins,
     stages,
     fullCurtainData,
     effectiveFollowCenter,

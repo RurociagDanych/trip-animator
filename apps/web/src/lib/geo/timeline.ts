@@ -857,13 +857,15 @@ function rgbEqual(a: [number, number, number], b: [number, number, number]): boo
   return a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 }
 
-function sliceStageColorByPaths(
+function sliceStageColorByPathsRange(
   stage: TimelineStage,
   minMetric: number,
   maxMetric: number,
   useTimeMetric: boolean,
   colorBy: ColorByMode,
   fallbackRgb: [number, number, number],
+  startIdx: number,
+  endIdx: number,
 ): VisiblePathSegment[] {
   const pts = stage.points;
   if (pts.length === 0) {
@@ -872,7 +874,7 @@ function sliceStageColorByPaths(
   const metricOf = (p: TimelinePoint) => (useTimeMetric ? p.globalElapsedS : p.globalDistM);
   const clipped: { coord: [number, number]; rgb: [number, number, number]; segIdx: number }[] = [];
 
-  for (let i = 0; i < pts.length; i++) {
+  for (let i = startIdx; i <= endIdx; i++) {
     const p = pts[i]!;
     const m = metricOf(p);
     if (i > 0) {
@@ -974,6 +976,150 @@ function sliceStageColorByPaths(
     });
   }
   return out;
+}
+
+interface StageMetricIndex {
+  pointCount: number;
+  dist: Float64Array;
+  time: Float64Array;
+  distMonotonic: boolean;
+  timeMonotonic: boolean;
+}
+
+const STAGE_METRIC_INDEX = new WeakMap<TimelineStage, StageMetricIndex>();
+
+function getStageMetricIndex(stage: TimelineStage): StageMetricIndex {
+  const pts = stage.points;
+  const cached = STAGE_METRIC_INDEX.get(stage);
+  if (cached && cached.pointCount === pts.length) {
+    return cached;
+  }
+  const dist = new Float64Array(pts.length);
+  const time = new Float64Array(pts.length);
+  let distMonotonic = true;
+  let timeMonotonic = true;
+  for (let i = 0; i < pts.length; i++) {
+    dist[i] = pts[i]!.globalDistM;
+    time[i] = pts[i]!.globalElapsedS;
+    if (i > 0) {
+      // Negated comparison also rejects NaN, which would break the binary search.
+      if (!(dist[i]! >= dist[i - 1]!)) distMonotonic = false;
+      if (!(time[i]! >= time[i - 1]!)) timeMonotonic = false;
+    }
+  }
+  if (pts.length > 0 && (Number.isNaN(dist[0]!) || Number.isNaN(time[0]!))) {
+    distMonotonic = false;
+    timeMonotonic = false;
+  }
+  const index = { pointCount: pts.length, dist, time, distMonotonic, timeMonotonic };
+  STAGE_METRIC_INDEX.set(stage, index);
+  return index;
+}
+
+/** Returns the first index whose metric is >= target (or length when none is). */
+function lowerBound(metrics: Float64Array, target: number): number {
+  let lo = 0;
+  let hi = metrics.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (metrics[mid]! < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Returns the first index whose metric is > target (or length when none is). */
+function upperBound(metrics: Float64Array, target: number): number {
+  let lo = 0;
+  let hi = metrics.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (metrics[mid]! <= target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+/** Index range [from, to] the linear slicers need to visit for a metric window, or null when a full scan is required. */
+function resolveSliceRange(
+  stage: TimelineStage,
+  minMetric: number,
+  maxMetric: number,
+  useTimeMetric: boolean,
+): { from: number; to: number } | null {
+  const index = getStageMetricIndex(stage);
+  const monotonic = useTimeMetric ? index.timeMonotonic : index.distMonotonic;
+  if (!monotonic || !(minMetric <= maxMetric) || index.pointCount === 0) {
+    return null;
+  }
+  const metrics = useTimeMetric ? index.time : index.dist;
+  // The entry interpolation reads the point before the first one inside the window.
+  const from = Math.max(0, lowerBound(metrics, minMetric) - 1);
+  // The exit interpolation happens on the first point past the window; later points add nothing.
+  const to = Math.min(index.pointCount - 1, upperBound(metrics, maxMetric));
+  return { from, to };
+}
+
+/** True when the window covers the whole stage, so the slice no longer depends on the exact window. */
+function windowCoversStage(
+  stage: TimelineStage,
+  minMetric: number,
+  maxMetric: number,
+  useTimeMetric: boolean,
+): boolean {
+  const index = getStageMetricIndex(stage);
+  const monotonic = useTimeMetric ? index.timeMonotonic : index.distMonotonic;
+  if (!monotonic || index.pointCount === 0) {
+    return false;
+  }
+  const metrics = useTimeMetric ? index.time : index.dist;
+  return minMetric <= metrics[0]! && maxMetric >= metrics[metrics.length - 1]!;
+}
+
+/** Reference O(N) colorBy slicer kept for equivalence tests and non-monotonic stages. */
+export function sliceStageColorByPathsLinear(
+  stage: TimelineStage,
+  minMetric: number,
+  maxMetric: number,
+  useTimeMetric: boolean,
+  colorBy: ColorByMode,
+  fallbackRgb: [number, number, number],
+): VisiblePathSegment[] {
+  return sliceStageColorByPathsRange(
+    stage,
+    minMetric,
+    maxMetric,
+    useTimeMetric,
+    colorBy,
+    fallbackRgb,
+    0,
+    stage.points.length - 1,
+  );
+}
+
+/** Slices a stage into colorBy segments using binary search on the cumulative metric. */
+export function sliceStageColorByPaths(
+  stage: TimelineStage,
+  minMetric: number,
+  maxMetric: number,
+  useTimeMetric: boolean,
+  colorBy: ColorByMode,
+  fallbackRgb: [number, number, number],
+): VisiblePathSegment[] {
+  const range = resolveSliceRange(stage, minMetric, maxMetric, useTimeMetric);
+  if (!range) {
+    return sliceStageColorByPathsLinear(stage, minMetric, maxMetric, useTimeMetric, colorBy, fallbackRgb);
+  }
+  return sliceStageColorByPathsRange(
+    stage,
+    minMetric,
+    maxMetric,
+    useTimeMetric,
+    colorBy,
+    fallbackRgb,
+    range.from,
+    range.to,
+  );
 }
 
 export const TRANSFER_ARC_MIN_GAP_M = 2000;
@@ -1173,11 +1319,13 @@ export function mapClimbsToTimelineProgress(
     .sort((a, b) => a.summitProgress - b.summitProgress);
 }
 
-function sliceStagePath(
+function sliceStagePathRange(
   stage: TimelineStage,
   minMetric: number,
   maxMetric: number,
   useTimeMetric: boolean,
+  startIdx: number,
+  endIdx: number,
 ): [number, number][][] {
   const pts = stage.points;
   if (pts.length === 0) {
@@ -1187,7 +1335,7 @@ function sliceStagePath(
 
   const segments: [number, number][][] = [];
   let currentSeg: [number, number][] = [];
-  let currentSegIdx = pts[0]!.segmentIdx;
+  let currentSegIdx = pts[startIdx]!.segmentIdx;
 
   const flushSeg = () => {
     if (currentSeg.length >= 2) {
@@ -1198,7 +1346,7 @@ function sliceStagePath(
     currentSeg = [];
   };
 
-  for (let i = 0; i < pts.length; i++) {
+  for (let i = startIdx; i <= endIdx; i++) {
     const p = pts[i]!;
     const m = metricOf(p);
     if (p.segmentIdx !== currentSegIdx) {
@@ -1233,6 +1381,73 @@ function sliceStagePath(
     }
   }
   flushSeg();
+  return segments;
+}
+
+/** Reference O(N) path slicer kept for equivalence tests and non-monotonic stages. */
+export function sliceStagePathLinear(
+  stage: TimelineStage,
+  minMetric: number,
+  maxMetric: number,
+  useTimeMetric: boolean,
+): [number, number][][] {
+  return sliceStagePathRange(stage, minMetric, maxMetric, useTimeMetric, 0, stage.points.length - 1);
+}
+
+/** Slices a stage path to a metric window using binary search on the cumulative metric. */
+export function sliceStagePath(
+  stage: TimelineStage,
+  minMetric: number,
+  maxMetric: number,
+  useTimeMetric: boolean,
+): [number, number][][] {
+  const range = resolveSliceRange(stage, minMetric, maxMetric, useTimeMetric);
+  if (!range) {
+    return sliceStagePathLinear(stage, minMetric, maxMetric, useTimeMetric);
+  }
+  return sliceStagePathRange(stage, minMetric, maxMetric, useTimeMetric, range.from, range.to);
+}
+
+const COMPLETE_STAGE_SEGMENTS = new WeakMap<
+  TimelineStage,
+  { pointCount: number; byKey: Map<string, VisiblePathSegment[]> }
+>();
+
+/** Visible segments for one stage; fully covered stages return the same objects on every call. */
+function getStageVisibleSegments(
+  stage: TimelineStage,
+  minMetric: number,
+  maxMetric: number,
+  useTimeMetric: boolean,
+  colorBy: ColorByMode,
+  fallbackRgb: [number, number, number],
+): VisiblePathSegment[] {
+  const compute = (): VisiblePathSegment[] => {
+    if (colorBy !== "stage") {
+      return sliceStageColorByPaths(stage, minMetric, maxMetric, useTimeMetric, colorBy, fallbackRgb);
+    }
+    return sliceStagePath(stage, minMetric, maxMetric, useTimeMetric).map((path, segIndex) => ({
+      id: `${stage.id}-seg-${segIndex}`,
+      stageId: stage.id,
+      color: fallbackRgb,
+      path,
+    }));
+  };
+
+  if (!windowCoversStage(stage, minMetric, maxMetric, useTimeMetric)) {
+    return compute();
+  }
+  let entry = COMPLETE_STAGE_SEGMENTS.get(stage);
+  if (!entry || entry.pointCount !== stage.points.length) {
+    entry = { pointCount: stage.points.length, byKey: new Map() };
+    COMPLETE_STAGE_SEGMENTS.set(stage, entry);
+  }
+  const key = `${useTimeMetric ? "t" : "d"}|${colorBy}|${fallbackRgb.join(",")}`;
+  let segments = entry.byKey.get(key);
+  if (!segments) {
+    segments = compute();
+    entry.byKey.set(key, segments);
+  }
   return segments;
 }
 
@@ -1420,27 +1635,16 @@ export function evaluateTimeline(
       spec.stage_colors[stage.id] ?? stage.color ?? spec.track_color,
       [56, 189, 248],
     );
-    if (colorBy !== "stage") {
-      const colored = sliceStageColorByPaths(
+    visiblePaths.push(
+      ...getStageVisibleSegments(
         stage,
         windowMinMetric,
         windowMaxMetric,
         useTimeMetric,
         colorBy,
         fallbackRgb,
-      );
-      visiblePaths.push(...colored);
-    } else {
-      const sliced = sliceStagePath(stage, windowMinMetric, windowMaxMetric, useTimeMetric);
-      sliced.forEach((path, segIndex) => {
-        visiblePaths.push({
-          id: `${stage.id}-seg-${segIndex}`,
-          stageId: stage.id,
-          color: fallbackRgb,
-          path,
-        });
-      });
-    }
+      ),
+    );
   });
 
   const overnightStops: StopMarker[] = [];
