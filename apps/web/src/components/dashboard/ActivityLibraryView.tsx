@@ -136,7 +136,7 @@ function ActivityLibraryOwnerView({ ownerId }: { ownerId: string | null }) {
     </div>
     {status.data && <div className="rounded border border-border bg-surface p-3 text-sm" role="status">{status.data.connected ? `${status.data.phase_label} · ${status.data.processed_activities} processed${status.data.progress_pct == null ? "" : ` · ${Math.round(status.data.progress_pct)}%`}` : "Connect Strava before syncing the activity catalog."}{status.data.connected && <p className="text-ink-muted">Manual syncs remaining: {status.data.manual_sync_remaining} of {status.data.manual_sync_limit}{status.data.manual_sync_remaining === 0 && status.data.manual_sync_reset_at ? ` · Next available ${new Date(status.data.manual_sync_reset_at).toLocaleString()}` : ""}</p>}{status.data.last_error && <p className="text-red-600">{status.data.last_error}</p>}{status.data.last_synced_at && <p className="text-ink-muted">Last synced {new Date(status.data.last_synced_at).toLocaleString()}</p>}</div>}
     {sync.isError && <p role="alert" className="text-sm text-red-600">{sync.error instanceof ApiError ? sync.error.message : "Could not start catalog sync."}</p>}
-    <Suspense fallback={<div className="h-[420px] rounded border border-border bg-surface" role="status" aria-label="Loading map" />}>
+    <Suspense fallback={<div className="h-[420px] rounded border border-border bg-surface" aria-busy="true" aria-label="Loading map" />}>
       <LazyActivityLibraryMap ownerId={ownerId} filters={filters} area={filters.area} onAreaChange={(area) => setFilters((current) => ({ ...current, area, offset: 0 }))} selectedId={selectedId} onSelect={setSelectedId} refreshKey={status.data?.vault_version} />
     </Suspense>
     <div className="grid grid-cols-2 gap-2 md:grid-cols-4">
