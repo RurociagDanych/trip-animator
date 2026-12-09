@@ -40,6 +40,10 @@ export interface TelemetryChartProps {
   onTrimBrush?: (startDistM: number, endDistM: number) => void;
 }
 
+// Module-level defaults keep identity stable so dependent memos and the uPlot effect do not re-run.
+const NO_STAGES: readonly TimelineStage[] = [];
+const NO_CLIMBS: readonly (ClimbHighlightOut | ManifestClimb)[] = [];
+
 function canUseCanvas2d(): boolean {
   if (
     typeof document === "undefined" ||
@@ -61,14 +65,18 @@ export function TelemetryChart({
   units,
   progressRatio,
   smoothingWindow = 1,
-  stages = [],
-  climbs = [],
+  stages = NO_STAGES,
+  climbs = NO_CLIMBS,
   onSeek,
   onTrimBrush,
 }: TelemetryChartProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hostRef = useRef<HTMLDivElement | null>(null);
   const plotRef = useRef<uPlot | null>(null);
+  const onTrimBrushRef = useRef(onTrimBrush);
+  useEffect(() => {
+    onTrimBrushRef.current = onTrimBrush;
+  });
   const [size, setSize] = useState<{ width: number; height: number }>({ width: 640, height: 108 });
   const [visibility, setVisibility] = useState<ChartSeriesVisibility>({
     elevation: true,
@@ -198,8 +206,9 @@ export function TelemetryChart({
       enableDragBrush: trimMode,
       onCursorIndex: (idx) => setHoverIndex(idx),
       onBrushRange: (startDistM, endDistM) => {
-        if (trimMode && onTrimBrush && endDistM - startDistM > 5) {
-          onTrimBrush(startDistM, endDistM);
+        const handler = onTrimBrushRef.current;
+        if (trimMode && handler && endDistM - startDistM > 5) {
+          handler(startDistM, endDistM);
           setTrimMode(false);
         }
       },
@@ -223,7 +232,6 @@ export function TelemetryChart({
     dayDividers,
     climbBands,
     trimMode,
-    onTrimBrush,
     size.width,
     size.height,
   ]);
