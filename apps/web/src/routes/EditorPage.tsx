@@ -101,6 +101,9 @@ function combineStageGeometry(
   return { features, pendingCount, errorCount };
 }
 
+// The API client sets no request timeout, so this bounds how long a navigation waits on a save.
+const SAVE_WAIT_LIMIT_MS = 15_000;
+
 export function EditorPage() {
   const { projectId } = useParams({ from: "/projects/$projectId" });
   const navigate = useNavigate();
@@ -357,15 +360,42 @@ export function EditorPage() {
     return runSerialized(performSave);
   }, [performSave, runSerialized]);
 
+  const blockerDecisionRef = useRef<Promise<boolean> | null>(null);
+
   useBlocker({
-    shouldBlockFn: async ({ next }) => {
+    shouldBlockFn: ({ next }) => {
       if (next.pathname === "/login") {
         return false;
       }
-      if (await flushSave()) {
-        return false;
+      if (blockerDecisionRef.current) {
+        return blockerDecisionRef.current;
       }
-      return !window.confirm("Your latest changes could not be saved. Leave anyway?");
+      const decision = (async () => {
+        let timer: number | undefined;
+        const timeout = new Promise<"timeout">((resolve) => {
+          timer = window.setTimeout(() => resolve("timeout"), SAVE_WAIT_LIMIT_MS);
+        });
+        try {
+          const result = await Promise.race([flushSave(), timeout]);
+          if (result === true) {
+            return false;
+          }
+          if (result === "timeout") {
+            return !window.confirm("Your changes are still saving. Leave anyway?");
+          }
+          return !window.confirm("Your latest changes could not be saved. Leave anyway?");
+        } finally {
+          window.clearTimeout(timer);
+        }
+      })();
+      blockerDecisionRef.current = decision;
+      const clear = () => {
+        if (blockerDecisionRef.current === decision) {
+          blockerDecisionRef.current = null;
+        }
+      };
+      void decision.then(clear, clear);
+      return decision;
     },
     enableBeforeUnload: () => useEditorStore.getState().hasUnsavedChanges,
   });

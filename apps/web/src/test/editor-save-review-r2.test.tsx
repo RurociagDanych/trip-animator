@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearCsrfToken } from "../lib/api/client";
 import { useEditorStore } from "../lib/state/editor-store";
-import { jsonResponse, project, renderEditor } from "./editor-route-fixtures";
+import { installFetch, jsonResponse, project, renderEditor } from "./editor-route-fixtures";
 
 vi.mock("../components/editor/EditorPlaybackDock", () => ({ EditorPlaybackDock: () => null }));
 
@@ -82,4 +82,83 @@ describe("EditorPage review round 2", () => {
     expect(confirmSpy).not.toHaveBeenCalled();
     expect(router.state.location.pathname).toBe("/account");
   }, 20_000);
+
+  it("asks to leave anyway when the blocker save exceeds the wait limit and keeps the save running", async () => {
+    const h = installFetch({ gateAlphaPatch: true });
+    const { router } = renderEditor();
+    await screen.findByText("Alpha Stage");
+    act(() => useEditorStore.getState().setTitle("Edited A"));
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    act(() => {
+      void router.navigate({ to: "/account" });
+    });
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(confirmSpy).not.toHaveBeenCalled();
+    expect(router.state.location.pathname).toBe("/projects/proj-a");
+
+    await vi.advanceTimersByTimeAsync(1_500);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(confirmSpy).toHaveBeenCalledWith("Your changes are still saving. Leave anyway?");
+    expect(router.state.location.pathname).toBe("/account");
+    expect(useEditorStore.getState().isSaving).toBe(true);
+
+    await act(async () => {
+      h.releaseAlphaPatch();
+    });
+    vi.useRealTimers();
+    await waitFor(() => expect(h.patches[0]!.status).toBe(200));
+    expect(h.patches).toHaveLength(1);
+  });
+
+  it("stays on the page when the user declines leaving during a slow save", async () => {
+    const h = installFetch({ gateAlphaPatch: true });
+    const { router } = renderEditor();
+    await screen.findByText("Alpha Stage");
+    act(() => useEditorStore.getState().setTitle("Edited A"));
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    act(() => {
+      void router.navigate({ to: "/account" });
+    });
+    await vi.advanceTimersByTimeAsync(15_500);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(router.state.location.pathname).toBe("/projects/proj-a");
+
+    await act(async () => {
+      h.releaseAlphaPatch();
+    });
+    expect(h.patches).toHaveLength(1);
+  });
+
+  it("reuses the pending blocker decision for navigations during a slow save", async () => {
+    const h = installFetch({ gateAlphaPatch: true });
+    const { router } = renderEditor();
+    await screen.findByText("Alpha Stage");
+    act(() => useEditorStore.getState().setTitle("Edited A"));
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    act(() => {
+      void router.navigate({ to: "/projects/$projectId", params: { projectId: "proj-b" } });
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    act(() => {
+      void router.navigate({ to: "/account" });
+    });
+    await vi.advanceTimersByTimeAsync(14_000);
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(h.patches).toHaveLength(1);
+
+    await act(async () => {
+      h.releaseAlphaPatch();
+    });
+    vi.useRealTimers();
+    await sleep(100);
+    expect(confirmSpy).toHaveBeenCalledTimes(1);
+    expect(h.patches).toHaveLength(1);
+  });
 });
