@@ -1,4 +1,4 @@
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueries, useQuery, useQueryClient, type UseQueryResult } from "@tanstack/react-query";
 import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
   Activity,
@@ -12,7 +12,7 @@ import {
   Save,
   Undo2,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AuditLogDrawer } from "../components/editor/AuditLogDrawer";
 import { EditorPlaybackDock } from "../components/editor/EditorPlaybackDock";
 import { InspectorPanel } from "../components/editor/InspectorPanel";
@@ -80,6 +80,27 @@ function isEditableElement(target: EventTarget | null): boolean {
   return Boolean(target.closest("[role='dialog']"));
 }
 
+interface StageGeometrySummary {
+  features: TelemetryGeometryFeature[];
+  pendingCount: number;
+  errorCount: number;
+}
+
+// Module-level so useQueries only re-runs it when a query result changes.
+function combineStageGeometry(
+  results: readonly UseQueryResult<TelemetryGeometryFeature>[],
+): StageGeometrySummary {
+  const features: TelemetryGeometryFeature[] = [];
+  let pendingCount = 0;
+  let errorCount = 0;
+  for (const q of results) {
+    if (q.data) features.push(q.data);
+    if (q.isPending) pendingCount += 1;
+    if (q.isError) errorCount += 1;
+  }
+  return { features, pendingCount, errorCount };
+}
+
 export function EditorPage() {
   const { projectId } = useParams({ from: "/projects/$projectId" });
   const navigate = useNavigate();
@@ -105,6 +126,7 @@ export function EditorPage() {
   const title = useEditorStore((s) => s.title);
   const revision = useEditorStore((s) => s.revision);
   const stages = useEditorStore((s) => s.stages);
+  const storeProjectId = useEditorStore((s) => s.projectId);
   const spec = useEditorStore((s) => s.spec);
   const shareEnabled = useEditorStore((s) => s.shareEnabled);
   const shareSlug = useEditorStore((s) => s.shareSlug);
@@ -156,7 +178,8 @@ export function EditorPage() {
     retry: false,
   });
 
-  const stageGeometryQueries = useQueries({
+  const stageGeometryResult = useQueries({
+    combine: combineStageGeometry,
     queries: stages.map((stage) => ({
       queryKey: [
         "projects",
@@ -172,7 +195,7 @@ export function EditorPage() {
         telemetryApi.stageGeometry(projectId, stage.id, { lod: "medium", signal }),
       staleTime: Infinity,
       retry: 2,
-      enabled: Boolean(projectQuery.data),
+      enabled: Boolean(projectQuery.data) && storeProjectId === projectId,
     })),
   });
 
@@ -249,6 +272,32 @@ export function EditorPage() {
       void navigate({ to: "/login" });
     }
   }, [sessionQuery.isError, sessionQuery.error, navigate]);
+
+  // Layout effect so the previous project's state is cleared before paint and before
+  // the hydrate effect below runs for cached data of the new project.
+  useLayoutEffect(() => {
+    const prev = useEditorStore.getState();
+    if (prev.projectId === null || prev.projectId === projectId) {
+      return;
+    }
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    if (prev.hasUnsavedChanges && !prev.conflictError) {
+      const prevProjectId = prev.projectId;
+      // Best effort: the editor is already showing another project, so a failure has no UI to land in.
+      void projectsApi
+        .update(prevProjectId, {
+          revision: prev.revision,
+          title: prev.title.trim() || "Untitled trip",
+          settings: prev.spec,
+        })
+        .then((updated) => queryClient.setQueryData(["projects", prevProjectId], updated))
+        .catch(() => undefined);
+    }
+    useEditorStore.getState().resetEditor();
+  }, [projectId, queryClient]);
 
   useEffect(() => {
     if (projectQuery.data) {
@@ -421,31 +470,25 @@ export function EditorPage() {
     ]);
   }, [queryClient, projectId]);
 
-  const resolvedFeatures = useMemo(() => {
-    const features: TelemetryGeometryFeature[] = [];
-    for (const q of stageGeometryQueries) {
-      if (q.data) {
-        features.push(q.data);
-      }
-    }
-    return features;
-  }, [stageGeometryQueries]);
+  const resolvedFeatures = stageGeometryResult.features;
+  const { pendingCount, errorCount } = stageGeometryResult;
 
-  const geometryStatus = useMemo(() => {
-    const pendingCount = stageGeometryQueries.filter((q) => q.isPending).length;
-    const errorCount = stageGeometryQueries.filter((q) => q.isError).length;
-    return {
+  const geometryStatus = useMemo(
+    () => ({
       pendingCount,
       errorCount,
       onRetryFailed: () => {
-        for (const q of stageGeometryQueries) {
-          if (q.isError) {
-            void q.refetch();
-          }
-        }
+        void queryClient.refetchQueries({
+          predicate: (q) =>
+            q.state.status === "error" &&
+            q.queryKey[0] === "projects" &&
+            q.queryKey[1] === projectId &&
+            q.queryKey[2] === "stage-geometry",
+        });
       },
-    };
-  }, [stageGeometryQueries]);
+    }),
+    [pendingCount, errorCount, queryClient, projectId],
+  );
 
   const timelineStages = useMemo(
     () =>
@@ -612,6 +655,12 @@ export function EditorPage() {
       }
     },
     [timelineStages, selectedStageId, projectId, refreshProjectAndTelemetry],
+  );
+
+  const hasStages = stages.length > 0;
+  const onTrimBrush = useCallback(
+    (startM: number, endM: number) => void handleTrimBrush(startM, endM),
+    [handleTrimBrush],
   );
 
   const handleApplyDirectorPreset = useCallback(
@@ -920,11 +969,7 @@ export function EditorPage() {
           onCancelPinMode={handleCancelPinMode}
           onSelectStage={selectStage}
           onUpdateKeyframes={handleUpdateKeyframes}
-          onTrimBrush={
-            stages.length > 0
-              ? (startM, endM) => void handleTrimBrush(startM, endM)
-              : undefined
-          }
+          onTrimBrush={hasStages ? onTrimBrush : undefined}
         />
 
         <InspectorPanel
