@@ -127,6 +127,15 @@ import { buildMapAttributionCredits } from "../../lib/geo/map-attribution";
 import { MapAttribution } from "./MapAttribution";
 import { MAP_CREDIT_STRIP_PX, MapCreditCaption } from "./MapCreditCaption";
 import { StatisticsHud } from "./StatisticsHud";
+import {
+  addDeckOverlayControl,
+  asSkyCapable,
+  asTerrainCapable,
+  getInterleavedDeck,
+  isMapPlacementSettled,
+  markTerrainDepthDirty,
+  removeDeckOverlayControl,
+} from "./canvas/maplibre-internals";
 
 const BUILDINGS_LAYER_ID = "trip-3d-buildings";
 const EMPTY_MATCHED_PHOTOS: readonly MatchedPhoto[] = [];
@@ -259,51 +268,6 @@ function awaitNextAnimationFrames(count = 2): Promise<void> {
   });
 }
 
-interface InterleavedDeckCanvasContextLike {
-  getDrawingBufferSize?: () => [number, number];
-  setDrawingBufferSize?: (width: number, height: number) => void;
-}
-
-interface InterleavedDeckLike {
-  isInitialized?: boolean;
-  device?: {
-    canvasContext?: InterleavedDeckCanvasContextLike;
-  };
-  layerManager?: {
-    updateLayers?: () => void;
-  };
-  needsRedraw?: (opts?: { clearRedrawFlags?: boolean }) => unknown;
-  redraw?: (reason?: string) => unknown;
-}
-
-interface MapLibreInternalLike {
-  _placementDirty?: boolean;
-  style?: {
-    placement?: {
-      stale?: boolean;
-    };
-    pauseablePlacement?: {
-      isDone?: () => boolean;
-    };
-  };
-  getTerrain?: () => unknown;
-  painter?: {
-    terrainFacilitator?: {
-      depthDirty?: boolean;
-    };
-  };
-}
-
-function getInterleavedDeck(
-  map: MapLibreMap,
-  overlay: MapboxOverlay | null,
-): InterleavedDeckLike | undefined {
-  return (
-    (overlay as unknown as { _deck?: InterleavedDeckLike } | null)?._deck ??
-    (map as unknown as { __deck?: InterleavedDeckLike }).__deck
-  );
-}
-
 function isInterleavedDeckInitialized(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
   const deck = getInterleavedDeck(map, overlay);
   return !deck || deck.isInitialized !== false;
@@ -354,30 +318,6 @@ function syncInterleavedDeck(map: MapLibreMap, overlay: MapboxOverlay | null): b
     return true;
   } catch {
     return true;
-  }
-}
-
-function isMapPlacementSettled(map: MapLibreMap): boolean {
-  const internal = map as unknown as MapLibreInternalLike;
-  return (
-    !internal._placementDirty &&
-    !internal.style?.placement?.stale &&
-    (internal.style?.pauseablePlacement?.isDone?.() ?? true)
-  );
-}
-
-function markTerrainDepthDirty(map: MapLibreMap): void {
-  try {
-    const internal = map as unknown as MapLibreInternalLike;
-    if (
-      typeof internal.getTerrain === "function" &&
-      internal.getTerrain() &&
-      internal.painter?.terrainFacilitator
-    ) {
-      internal.painter.terrainFacilitator.depthDirty = true;
-    }
-  } catch {
-    return;
   }
 }
 
@@ -478,11 +418,7 @@ function sync3dBuildingsAndSky(
     }
 
     const wantTerrain = enable3d;
-    const terrainCapable = map as unknown as {
-      getSource?: (id: string) => unknown;
-      addSource?: (id: string, spec: unknown) => void;
-      setTerrain?: (terrain: { source: string; exaggeration?: number } | null) => void;
-    };
+    const terrainCapable = asTerrainCapable(map);
     if (wantTerrain) {
       try {
         if (
@@ -561,9 +497,7 @@ function sync3dBuildingsAndSky(
       }
     }
 
-    const skyCapable = map as unknown as {
-      setSky?: (sky: Record<string, unknown> | undefined) => void;
-    };
+    const skyCapable = asSkyCapable(map);
     if (typeof skyCapable.setSky === "function") {
       if (enable3d) {
         skyCapable.setSky({
@@ -1937,7 +1871,7 @@ export function TripStageCanvas({
       interleaved: true,
       layers: [],
     });
-    map.addControl(overlay as unknown as maplibregl.IControl);
+    addDeckOverlayControl(map, overlay);
     mapRef.current = map;
     overlayRef.current = overlay;
     loadedStyleRef.current = mapStyleKey(
@@ -2018,7 +1952,7 @@ export function TripStageCanvas({
       map.off("resize", handleDeckBufferSync);
       map.off("render", handleDeckBufferSync);
       try {
-        map.removeControl(overlay as unknown as maplibregl.IControl);
+        removeDeckOverlayControl(map, overlay);
       } catch {
       }
       overlay.finalize();
