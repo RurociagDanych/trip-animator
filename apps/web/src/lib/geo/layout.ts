@@ -42,6 +42,22 @@ import {
   type StageLayoutSolution,
   type ViewportPadding,
 } from "./layout/types";
+import {
+  EDGE_MARGIN,
+  MAP_CREDIT_CHAR_WIDTH_PX,
+  MAP_CREDIT_GAP,
+  MAP_CREDIT_LINE_HEIGHT_PX,
+  MAP_CREDIT_PADDING_X_PX,
+  MAP_CREDIT_PADDING_Y_PX,
+  MAP_CREDIT_SAFETY_PX,
+  MAP_CREDIT_WRAP_SLACK_PX,
+  PHOTO_CARD_EDGE_GAP,
+  PHOTO_CARD_MIN_FITTED_SCALE,
+  PHOTO_MARKER_CLEARANCE_PX,
+  WATERMARK_MARGIN_BOTTOM,
+  WATERMARK_MARGIN_RIGHT,
+  WATERMARK_PANEL_GAP,
+} from "./layout/constants";
 
 export type {
   ClimbCalloutSlot,
@@ -55,20 +71,6 @@ export type {
   ViewportPadding,
 } from "./layout/types";
 
-const EDGE_MARGIN = 12;
-const PHOTO_CARD_EDGE_GAP = 12;
-const PHOTO_MARKER_CLEARANCE_PX = 40;
-const PHOTO_CARD_MIN_FITTED_SCALE = 0.5;
-const WATERMARK_MARGIN_RIGHT = 12;
-const WATERMARK_MARGIN_BOTTOM = 28;
-const WATERMARK_PANEL_GAP = 12;
-const MAP_CREDIT_CHAR_WIDTH_PX = 5.8;
-const MAP_CREDIT_PADDING_X_PX = 16;
-const MAP_CREDIT_PADDING_Y_PX = 4;
-const MAP_CREDIT_LINE_HEIGHT_PX = 16;
-const MAP_CREDIT_WRAP_SLACK_PX = 60;
-const MAP_CREDIT_SAFETY_PX = 4;
-const MAP_CREDIT_GAP = 8;
 const DEG2RAD = Math.PI / 180;
 const CAMERA_DISTANCE_FACTOR = 1.5;
 
