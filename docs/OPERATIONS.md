@@ -276,6 +276,7 @@ Weather Sync fills a shared hourly weather cache for a project's stages from the
 - **Per-user quotas** (configured in `.env`): `MAX_PROJECTS_PER_USER=25`, `MAX_STAGES_PER_PROJECT=30`, `MAX_ACTIVE_RENDERS_PER_USER=1` (alongside `MAX_PHOTOS_PER_PROJECT=100`).
 - **Server Render caps**: `SERVER_RENDER_MAX_DURATION_S=120.0`, `SERVER_RENDER_MAX_FPS_LOCAL=30`, and `SERVER_RENDER_MAX_FPS_REMOTE=60`. Local browser export remains uncapped by these server limits.
 - **AWS Lambda concurrency ceiling**: `RENDER_REMOTE_MAX_INFLIGHT=3` throttles the remote outbox dispatcher across API workers. Pair this with `reserved_concurrent_executions = 24` (`3 x 8`) in `infra/terraform/standalone-remote-render/terraform.tfvars`.
+  Accounts with a low Lambda concurrency quota must set `reserved_concurrent_executions = -1` or request a quota increase, because AWS keeps at least 100 unreserved executions.
 - **Multi-worker API & SSE scaling**: `UVICORN_WORKERS=2` (default in `infra/compose.yaml`) runs multiple FastAPI workers safely behind Caddy. Open render SSE streams share one in-process PostgreSQL `LISTEN render_job_events` connection per API worker.
 - **PostgreSQL backups**: Schedule `scripts/backup-vps.sh` via host cron or systemd timer to capture `pg_dump --format=custom` archives, prune local files older than `BACKUP_RETENTION_DAYS` (default `14`), and optionally sync to S3/R2/B2 via `BACKUP_S3_URI` (and optional `BACKUP_S3_ENDPOINT_URL`):
 
