@@ -51,6 +51,7 @@ models:
         tests:
           - not_null
       - name: started_at_local_date
+        description: "UTC start date shifted by round(mean lon / 15) hours, i.e. the local solar date; rounds half away from zero."
         tests:
           - not_null
       - name: point_count
@@ -69,6 +70,7 @@ models:
         tests:
           - not_null
       - name: elapsed_seconds
+        description: "Wall-clock span of the stage (latest minus earliest timestamp, at least 0); 0 when any point of the stage has no timestamp. Same definition as the Python pipeline."
         tests:
           - not_null
       - name: avg_moving_speed_mps
@@ -80,13 +82,19 @@ models:
       - name: vam_m_per_h
         tests:
           - not_null
+      - name: hr_sample_count
+        description: "Points of the stage with a heart rate; the weight of avg_hr_bpm in the daily pooled mean."
+      - name: watts_sample_count
+        description: "Points of the stage with a power reading; the weight of avg_watts in the daily pooled mean."
+      - name: cadence_sample_count
+        description: "Points of the stage with a cadence reading; the weight of avg_cadence in the daily pooled mean."
       - name: _dbt_invocation_id
         description: "dbt invocation ID of the run that last inserted or updated this stage row."
         tests:
           - not_null
 
   - name: mart_trip_daily_summary
-    description: "Gold local-date daily trip rollup across stages."
+    description: "Gold local-date daily trip rollup across stages. Totals sum the stage values (elapsed time is the sum of the stage wall-clock spans). Average heart rate, power and cadence are means pooled over all samples of the day, weighted by the stage sample counts, not means of stage means."
     columns:
       - name: trip_id
         tests:
@@ -121,9 +129,15 @@ models:
       - name: peak_speed_mps
         tests:
           - not_null
+      - name: avg_hr_bpm
+        description: "Mean heart rate over all samples of the day (stage means weighted by hr_sample_count); null without samples."
+      - name: avg_watts
+        description: "Mean power over all samples of the day (stage means weighted by watts_sample_count); null without samples."
+      - name: avg_cadence
+        description: "Mean cadence over all samples of the day (stage means weighted by cadence_sample_count); null without samples."
 
   - name: fct_climbs
-    description: "Categorized climbs (HC / Cat 1-4) detected from smoothed Silver grades, named after the OpenStreetMap peak, pass or saddle matched by the Summit Name rule."
+    description: "Categorized climbs (HC / Cat 1-4) detected like the Python analytics (_detect_climbs): a climb starts at the point before the first climbing step (grade >= 3 %, or rising >= 2.5 % over a step of at least 5 m), continues through a dip of at most 300 m and 15 m of drop from the last climbing point, and ends at a segment break. A missing grade is derived from the elevation step (0 below 1 m); points without elevation neither extend nor break a climb. At least 500 m long with 30 m of gain. Named after the OpenStreetMap peak, pass or saddle matched by the Summit Name rule."
     columns:
       - name: climb_id
         tests:
@@ -164,7 +178,7 @@ models:
           - not_null
 
   - name: fct_dwell_stops
-    description: "Detected stationary dwell stops (>=180s) with suggested transition icons."
+    description: "Detected stationary dwell stops (>=180s) with suggested transition icons, clustered like the Python analytics (_detect_dwell_stops): consecutive stationary points (not moving, or slower than 0.5 m/s) stay in a cluster while within 30 m of its first point; a farther point starts a new cluster and a point without timestamp ends it. Segments do not split a cluster. A cluster needs at least 2 points. The meal icon uses the local solar hour: UTC hour plus round(cluster mean lon / 15) hours (half away from zero), modulo 24, the same approximation as started_at_local_date in mart_stage_summary."
     columns:
       - name: dwell_id
         tests:
