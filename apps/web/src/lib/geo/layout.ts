@@ -481,7 +481,6 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
 
   const activeChapter = input.hasActiveChapterCard ?? Boolean(evaluated.chapterCard);
   let chapterSlot: StageLayoutSolution["chapterCard"] = null;
-  let resolvedChapterCard: StageLayoutSolution["chapterCard"] = null;
   if (spec.show_chapter_cards || activeChapter) {
     const chBase = estimateChapterCardSize(safeW);
     const obstacles: Rect[] = [];
@@ -546,7 +545,7 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
   let resolvedPhotoCard = photoResult.photoCard;
   chapterSlot = photoResult.chapterSlot;
 
-  resolvedChapterCard = activeChapter ? chapterSlot : null;
+  let resolvedChapterCard: StageLayoutSolution["chapterCard"] = activeChapter ? chapterSlot : null;
 
   const posterResult = solveFinalePoster({
     input,
