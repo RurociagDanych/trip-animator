@@ -15,6 +15,7 @@ from trip_telemetry import ActivityType, LodLevel
 
 from trip_api.db import Project, Stage
 from trip_api.deps import AppSettings, CurrentAuth, DbSession, StoreDep, ensure_utc
+from trip_api.gold_schema import gold_schema_supported
 from trip_api.gold_sync import ensure_local_gold_duckdb
 from trip_api.schemas import (
     ActivityBreakdownOut,
@@ -52,82 +53,32 @@ def _query_gold_countries_and_stages(
     con: duckdb.DuckDBPyConnection | None = None
     try:
         con = duckdb.connect(str(gold_db_path), read_only=True)
-        tables = {
-            str(r[0])
-            for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()
-        }
-        if "mart_stage_geo_context" in tables:
-            cols = {
-                str(r[0])
-                for r in con.execute(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_name = 'mart_stage_geo_context'"
-                ).fetchall()
-            }
-            if "trip_id" in cols and "primary_country" in cols:
-                if stage_ids is not None and "stage_id" in cols:
-                    rows = con.execute(
-                        "SELECT DISTINCT primary_country FROM mart_stage_geo_context "
-                        "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                        "AND list_contains(CAST(? AS VARCHAR[]), stage_id) "
-                        "AND primary_country IS NOT NULL",
-                        [project_ids, stage_ids],
-                    ).fetchall()
-                else:
-                    rows = con.execute(
-                        "SELECT DISTINCT primary_country FROM mart_stage_geo_context "
-                        "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                        "AND primary_country IS NOT NULL",
-                        [project_ids],
-                    ).fetchall()
-                for row in rows:
-                    val = str(row[0]).strip()
-                    if val:
-                        countries.add(val)
-            elif "trip_id" in cols and "country_name" in cols:
-                if stage_ids is not None and "stage_id" in cols:
-                    rows = con.execute(
-                        "SELECT DISTINCT country_name FROM mart_stage_geo_context "
-                        "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                        "AND list_contains(CAST(? AS VARCHAR[]), stage_id) "
-                        "AND country_name IS NOT NULL",
-                        [project_ids, stage_ids],
-                    ).fetchall()
-                else:
-                    rows = con.execute(
-                        "SELECT DISTINCT country_name FROM mart_stage_geo_context "
-                        "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                        "AND country_name IS NOT NULL",
-                        [project_ids],
-                    ).fetchall()
-                for row in rows:
-                    val = str(row[0]).strip()
-                    if val:
-                        countries.add(val)
-        if "mart_stage_summary" in tables:
-            cols = {
-                str(r[0])
-                for r in con.execute(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_name = 'mart_stage_summary'"
-                ).fetchall()
-            }
-            if "stage_id" in cols and "trip_id" in cols:
-                if stage_ids is not None:
-                    srows = con.execute(
-                        "SELECT DISTINCT stage_id FROM mart_stage_summary "
-                        "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                        "AND list_contains(CAST(? AS VARCHAR[]), stage_id)",
-                        [project_ids, stage_ids],
-                    ).fetchall()
-                else:
-                    srows = con.execute(
-                        "SELECT DISTINCT stage_id FROM mart_stage_summary "
-                        "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id)",
-                        [project_ids],
-                    ).fetchall()
-                for row in srows:
-                    gold_stage_ids.add(str(row[0]))
+        if not gold_schema_supported(con, gold_db_path):
+            return set(), set()
+        params: list[object] = [project_ids]
+        stage_filter = ""
+        if stage_ids is not None:
+            stage_filter = "AND list_contains(CAST(? AS VARCHAR[]), stage_id) "
+            params.append(stage_ids)
+        rows = con.execute(
+            "SELECT DISTINCT primary_country FROM mart_stage_geo_context "
+            "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
+            f"{stage_filter}"
+            "AND primary_country IS NOT NULL",
+            params,
+        ).fetchall()
+        for row in rows:
+            val = str(row[0]).strip()
+            if val:
+                countries.add(val)
+        srows = con.execute(
+            "SELECT DISTINCT stage_id FROM mart_stage_summary "
+            "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
+            f"{stage_filter}".rstrip(),
+            params,
+        ).fetchall()
+        for row in srows:
+            gold_stage_ids.add(str(row[0]))
     except Exception as exc:
         logger.warning("Gold DuckDB career query fallback to Postgres: %s", exc)
     finally:
@@ -142,7 +93,6 @@ def _query_gold_heatmap_cells(
     *,
     stage_ids: list[str] | None = None,
     year: int | None = None,
-    activity_type: ActivityType | None = None,
 ) -> list[HeatmapCellOut]:
     """Query `mart_spatial_coverage_h3` scoped strictly to owned `project_ids`."""
     if not project_ids or (stage_ids is not None and not stage_ids) or not gold_db_path.is_file():
@@ -152,210 +102,34 @@ def _query_gold_heatmap_cells(
     con: duckdb.DuckDBPyConnection | None = None
     try:
         con = duckdb.connect(str(gold_db_path), read_only=True)
-        tables = {
-            str(r[0])
-            for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()
-        }
-        if "mart_spatial_coverage_h3" not in tables:
+        if not gold_schema_supported(con, gold_db_path):
             return []
-
-        cols = {
-            str(r[0])
-            for r in con.execute(
-                "SELECT column_name FROM information_schema.columns "
-                "WHERE table_name = 'mart_spatial_coverage_h3'"
-            ).fetchall()
-        }
-        if "trip_id" not in cols or "h3_index" not in cols:
-            return []
-
-        has_center_lat = "center_lat" in cols
-        has_center_lon = "center_lon" in cols
-        has_lat = "lat" in cols
-        has_lon = "lon" in cols
-        if not ((has_center_lat or has_lat) and (has_center_lon or has_lon)):
-            return []
-
-        if has_center_lat and has_center_lon and "stage_id" in cols and "point_count" in cols:
-            if stage_ids is not None and "year" in cols:
-                rows = con.execute(
-                    "SELECT h3_index, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lat)"
-                    ") AS lat, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lon)"
-                    ") AS lon, "
-                    "SUM(point_count) AS point_count, "
-                    "COUNT(DISTINCT stage_id) AS stage_count "
-                    "FROM mart_spatial_coverage_h3 "
-                    "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                    "AND list_contains(CAST(? AS VARCHAR[]), stage_id) "
-                    "AND (CAST(? AS INTEGER) IS NULL OR year = CAST(? AS INTEGER)) "
-                    "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                    [project_ids, stage_ids, year, year],
-                ).fetchall()
-            elif stage_ids is not None:
-                rows = con.execute(
-                    "SELECT h3_index, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lat)"
-                    ") AS lat, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lon)"
-                    ") AS lon, "
-                    "SUM(point_count) AS point_count, "
-                    "COUNT(DISTINCT stage_id) AS stage_count "
-                    "FROM mart_spatial_coverage_h3 "
-                    "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                    "AND list_contains(CAST(? AS VARCHAR[]), stage_id) "
-                    "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                    [project_ids, stage_ids],
-                ).fetchall()
-            elif "year" in cols and "activity_type" in cols:
-                rows = con.execute(
-                    "SELECT h3_index, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lat)"
-                    ") AS lat, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lon)"
-                    ") AS lon, "
-                    "SUM(point_count) AS point_count, "
-                    "COUNT(DISTINCT stage_id) AS stage_count "
-                    "FROM mart_spatial_coverage_h3 "
-                    "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                    "AND (CAST(? AS INTEGER) IS NULL OR year = CAST(? AS INTEGER)) "
-                    "AND (CAST(? AS VARCHAR) IS NULL OR activity_type = CAST(? AS VARCHAR)) "
-                    "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                    [project_ids, year, year, activity_type, activity_type],
-                ).fetchall()
-            elif "year" in cols:
-                rows = con.execute(
-                    "SELECT h3_index, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lat)"
-                    ") AS lat, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lon)"
-                    ") AS lon, "
-                    "SUM(point_count) AS point_count, "
-                    "COUNT(DISTINCT stage_id) AS stage_count "
-                    "FROM mart_spatial_coverage_h3 "
-                    "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                    "AND (CAST(? AS INTEGER) IS NULL OR year = CAST(? AS INTEGER)) "
-                    "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                    [project_ids, year, year],
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT h3_index, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lat)"
-                    ") AS lat, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lon)"
-                    ") AS lon, "
-                    "SUM(point_count) AS point_count, "
-                    "COUNT(DISTINCT stage_id) AS stage_count "
-                    "FROM mart_spatial_coverage_h3 "
-                    "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                    "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                    [project_ids],
-                ).fetchall()
-        elif has_center_lat and has_center_lon and "point_count" in cols and "stage_count" in cols:
-            if "year" in cols and "activity_type" in cols:
-                rows = con.execute(
-                    "SELECT h3_index, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lat)"
-                    ") AS lat, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lon)"
-                    ") AS lon, "
-                    "SUM(point_count) AS point_count, SUM(stage_count) AS stage_count "
-                    "FROM mart_spatial_coverage_h3 "
-                    "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                    "AND (CAST(? AS INTEGER) IS NULL OR year = CAST(? AS INTEGER)) "
-                    "AND (CAST(? AS VARCHAR) IS NULL OR activity_type = CAST(? AS VARCHAR)) "
-                    "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                    [project_ids, year, year, activity_type, activity_type],
-                ).fetchall()
-            elif "year" in cols:
-                rows = con.execute(
-                    "SELECT h3_index, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lat)"
-                    ") AS lat, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lon)"
-                    ") AS lon, "
-                    "SUM(point_count) AS point_count, SUM(stage_count) AS stage_count "
-                    "FROM mart_spatial_coverage_h3 "
-                    "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                    "AND (CAST(? AS INTEGER) IS NULL OR year = CAST(? AS INTEGER)) "
-                    "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                    [project_ids, year, year],
-                ).fetchall()
-            else:
-                rows = con.execute(
-                    "SELECT h3_index, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lat)"
-                    ") AS lat, "
-                    "COALESCE("
-                    "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
-                    "AVG(center_lon)"
-                    ") AS lon, "
-                    "SUM(point_count) AS point_count, SUM(stage_count) AS stage_count "
-                    "FROM mart_spatial_coverage_h3 "
-                    "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                    "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                    [project_ids],
-                ).fetchall()
-        elif "point_count" in cols and has_lat and has_lon:
-            rows = con.execute(
-                "SELECT h3_index, AVG(lat) AS lat, AVG(lon) AS lon, "
-                "SUM(point_count) AS point_count, COUNT(DISTINCT trip_id) AS stage_count "
-                "FROM mart_spatial_coverage_h3 "
-                "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                [project_ids],
-            ).fetchall()
-        elif has_lat and has_lon:
-            rows = con.execute(
-                "SELECT h3_index, AVG(lat) AS lat, AVG(lon) AS lon, "
-                "COUNT(*) AS point_count, COUNT(DISTINCT trip_id) AS stage_count "
-                "FROM mart_spatial_coverage_h3 "
-                "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                [project_ids],
-            ).fetchall()
-        else:
-            rows = con.execute(
-                "SELECT h3_index, AVG(center_lat) AS lat, AVG(center_lon) AS lon, "
-                "COUNT(*) AS point_count, COUNT(DISTINCT trip_id) AS stage_count "
-                "FROM mart_spatial_coverage_h3 "
-                "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-                "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-                [project_ids],
-            ).fetchall()
-
+        params: list[object] = [project_ids]
+        filters = ""
+        if stage_ids is not None:
+            filters += "AND list_contains(CAST(? AS VARCHAR[]), stage_id) "
+            params.append(stage_ids)
+        if year is not None:
+            filters += "AND year = CAST(? AS INTEGER) "
+            params.append(year)
+        rows = con.execute(
+            "SELECT h3_index, "
+            "COALESCE("
+            "ROUND(SUM(center_lat * point_count) / NULLIF(SUM(point_count), 0), 5), "
+            "AVG(center_lat)"
+            ") AS lat, "
+            "COALESCE("
+            "ROUND(SUM(center_lon * point_count) / NULLIF(SUM(point_count), 0), 5), "
+            "AVG(center_lon)"
+            ") AS lon, "
+            "SUM(point_count) AS point_count, "
+            "COUNT(DISTINCT stage_id) AS stage_count "
+            "FROM mart_spatial_coverage_h3 "
+            "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
+            f"{filters}"
+            "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
+            params,
+        ).fetchall()
         for row in rows:
             cells.append(
                 HeatmapCellOut(
@@ -625,6 +399,5 @@ def get_analytics_heatmap(
         owned_ids_str,
         stage_ids=matched_stage_ids,
         year=year,
-        activity_type=activity_type,
     )
     return AnalyticsHeatmapOut(trips=trips, hex_cells=hex_cells)

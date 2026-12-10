@@ -233,3 +233,13 @@ models:
       - name: point_count
         tests:
           - not_null
+
+  - name: gold_schema_info
+    description: "One-row table with the Gold schema version (dbt var gold_schema_version) and the build time; the API and Airflow compare the version before using a Gold DuckDB."
+    columns:
+      - name: schema_version
+        tests:
+          - not_null
+      - name: built_at
+        tests:
+          - not_null
