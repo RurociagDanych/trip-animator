@@ -256,23 +256,33 @@ jobs:
             done
           }
 
+          schema_paths=(apps/api/alembic/versions airflow/uv.lock infra/docker/Dockerfile.airflow)
+
+          print_manual_steps() {
+            echo "Manual steps:" >&2
+            echo "  1. Decide whether the database must be downgraded (alembic downgrade) or restored from backup." >&2
+            echo "  2. git checkout -f --detach ${prev_commit}" >&2
+            echo "  3. Retag the previous images: docker tag trip-animator-v2-<name>:rollback trip-animator-v2-<name>:local" >&2
+            printf '  4. Re-run: ' >&2
+            printf '%q ' "${compose_cmd[@]}" >&2
+            echo "up -d --no-build --remove-orphans" >&2
+          }
+
           rollback_deploy() {
             if [[ "$rollback_available" != "true" ]]; then
               echo "Rollback skipped: no previous api image existed before this deploy." >&2
               return 0
             fi
-            local migrations
-            migrations="$(git diff --name-only "$prev_commit" HEAD -- apps/api/alembic/versions)"
-            if [[ -n "$migrations" ]]; then
-              echo "Automatic rollback skipped: database migrations changed between ${prev_commit:0:12} and $(git rev-parse --short HEAD):" >&2
-              printf '  %s\n' "$migrations" >&2
-              echo "Manual steps:" >&2
-              echo "  1. Decide whether the database must be downgraded (alembic downgrade) or restored from backup." >&2
-              echo "  2. git checkout -f --detach ${prev_commit}" >&2
-              echo "  3. Retag the previous images: docker tag trip-animator-v2-<name>:rollback trip-animator-v2-<name>:local" >&2
-              printf '  4. Re-run: ' >&2
-              printf '%q ' "${compose_cmd[@]}" >&2
-              echo "up -d --no-build --remove-orphans" >&2
+            local changed
+            if ! changed="$(git diff --name-only "$prev_commit" HEAD -- "${schema_paths[@]}")"; then
+              echo "Automatic rollback skipped: could not compare ${prev_commit:0:12} with HEAD (git diff failed)." >&2
+              print_manual_steps
+              return 0
+            fi
+            if [[ -n "$changed" ]]; then
+              echo "Automatic rollback skipped: database migrations or the Airflow image inputs changed between ${prev_commit:0:12} and $(git rev-parse --short HEAD):" >&2
+              printf '  %s\n' "$changed" >&2
+              print_manual_steps
               return 0
             fi
 
