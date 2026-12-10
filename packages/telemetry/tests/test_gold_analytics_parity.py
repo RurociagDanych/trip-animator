@@ -431,10 +431,6 @@ def test_fct_climbs_treats_null_like_nan(parity: dict[str, Any], base: str) -> N
     assert null_rows == nan_rows
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="extract_stage_highlights reads NULL doubles from a masked array as 0.0, not NaN",
-)
 @pytest.mark.parametrize(
     "base", ["climb-null-elevation", "climb-null-elevation-in-dip", "climb-null-grade"]
 )
