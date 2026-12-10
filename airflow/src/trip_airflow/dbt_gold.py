@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import shutil
 import tempfile
 import uuid
@@ -25,10 +26,12 @@ from trip_telemetry import (
     run_dbt_gold_build,
     summit_names_loader,
 )
+from trip_telemetry.duckdb_queries import _resolve_dbt_project_dir
 
 from trip_airflow.runtime import resolve_gold_output_dir
 
 _PARITY_TOLERANCE = 1e-6
+_SCHEMA_VERSION_VAR = re.compile(r"^\s+gold_schema_version:\s*(\d+)\s*$", re.MULTILINE)
 _MANIFEST_FILE = ".silver_cache_manifest.json"
 _MANIFEST_FORMAT_VERSION = "v2"
 # A retire race (trim, split, delete during staging) costs one or two objects; more misses under
@@ -267,6 +270,27 @@ def _seeded_db_problem(db_path: Path) -> str | None:
     return None
 
 
+def _dbt_gold_schema_version(dbt_project_dir: Path | None) -> int:
+    """Return the `gold_schema_version` var of the dbt project the build runs."""
+    project_file = _resolve_dbt_project_dir(dbt_project_dir) / "dbt_project.yml"
+    match = _SCHEMA_VERSION_VAR.search(project_file.read_text(encoding="utf-8"))
+    if match is None:
+        raise ValueError(f"{project_file} does not define the gold_schema_version var")
+    return int(match.group(1))
+
+
+def _gold_schema_version(db_path: Path) -> int | None:
+    """Return the version in `gold_schema_info`, or None when the table or its row is missing."""
+    con = duckdb.connect(str(db_path), read_only=True)
+    try:
+        row = con.execute("SELECT MAX(schema_version) FROM gold_schema_info").fetchone()
+    except duckdb.CatalogException:
+        return None
+    finally:
+        con.close()
+    return int(row[0]) if row is not None and row[0] is not None else None
+
+
 def materialize_gold_marts(
     db: Session,
     store: ObjectStore,
@@ -354,6 +378,20 @@ def materialize_gold_marts(
                 seeded_db.with_name(seeded_db.name + ".wal").unlink(missing_ok=True)
                 seeded_existing = False
                 full_refresh = True
+        if seeded_existing and not full_refresh:
+            expected_version = _dbt_gold_schema_version(dbt_project_dir)
+            try:
+                seeded_version = _gold_schema_version(seeded_db)
+            except duckdb.Error:
+                seeded_version = expected_version
+            if seeded_version != expected_version:
+                logger.warning(
+                    "Seeded Gold DuckDB has schema version %s, the dbt project builds %d; "
+                    "running a full refresh",
+                    "missing" if seeded_version is None else seeded_version,
+                    expected_version,
+                )
+                full_refresh = True
         try:
             run_dbt_gold_build(
                 silver_glob,
@@ -404,7 +442,9 @@ def materialize_gold_marts(
         # derive from BaseException and must not leave the candidate behind either.
         try:
             shutil.copyfile(built_db, staged_swap)
-            _validate_gold_db(staged_swap, expected_stage_count=len(refs))
+            _validate_gold_db(
+                staged_swap, expected_stage_count=len(refs), dbt_project_dir=dbt_project_dir
+            )
             os.replace(staged_swap, target_db)
         finally:
             staged_swap.unlink(missing_ok=True)
@@ -449,7 +489,12 @@ def validate_gold_marts(
     return _validate_gold_db(duckdb_path, expected_stage_count=expected_stage_count)
 
 
-def _validate_gold_db(duckdb_path: Path, *, expected_stage_count: int | None) -> dict[str, Any]:
+def _validate_gold_db(
+    duckdb_path: Path,
+    *,
+    expected_stage_count: int | None,
+    dbt_project_dir: Path | None = None,
+) -> dict[str, Any]:
     """Validate the Gold DuckDB file at `duckdb_path`; shared by candidates and the live DB."""
     if not duckdb_path.is_file():
         raise FileNotFoundError(f"Gold DuckDB database not found at {duckdb_path}")
@@ -473,10 +518,22 @@ def _validate_gold_db(duckdb_path: Path, *, expected_stage_count: int | None) ->
             "mart_stage_geo_context",
             "mart_user_career_summary",
             "mart_spatial_coverage_h3",
+            "gold_schema_info",
         }
         missing_tables = sorted(required_tables - tables)
         if missing_tables:
             raise ValueError(f"Gold DuckDB missing required mart tables: {missing_tables}")
+
+        expected_version = _dbt_gold_schema_version(dbt_project_dir)
+        version_row = con.execute("SELECT MAX(schema_version) FROM gold_schema_info").fetchone()
+        found_version = (
+            int(version_row[0]) if version_row is not None and version_row[0] is not None else None
+        )
+        if found_version != expected_version:
+            raise ValueError(
+                f"Gold DuckDB schema version {found_version} does not match the dbt project "
+                f"version {expected_version}"
+            )
 
         stage_agg = con.execute(
             """
