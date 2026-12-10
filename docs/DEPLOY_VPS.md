@@ -96,12 +96,12 @@ Before building, the workflow records the currently checked out commit and tags 
 
 Any failure after the first `docker compose up` (the `up` itself, the Airflow `--wait`, or the health check) triggers a rollback: the recorded commit is checked out (detached), the `:rollback` images are retagged to `:local`, the same services are started with `up -d --no-build --remove-orphans`, the health check runs once more, and service logs are printed. The workflow exits with status 1 either way, because a rolled-back deploy is still a failed deploy.
 
-Automatic rollback is skipped, with a message in the log, in two cases:
+Automatic rollback is skipped, with a message in the log, in these cases:
 
 - There was no previous `trip-animator-v2-api:local` image (first deploy).
-- Files under `apps/api/alembic/versions` differ between the recorded commit and the deployed commit. The log prints manual steps; decide on a database downgrade or backup restore before reverting the code.
+- Files under `apps/api/alembic/versions`, `airflow/uv.lock` or `infra/docker/Dockerfile.airflow` differ between the recorded commit and the deployed commit, or `git diff` itself fails. The log prints manual steps; decide on a database downgrade or backup restore before reverting the code.
 
-The BuildKit cache prune runs at most once per deploy, only after the health check passes. When `build_worker` is `false` and no worker image exists locally, every service from `docker compose config --services` is started except `worker` and `editor-probe`, so observability services are included.
+The BuildKit cache prune runs at most once per deploy, only after the health check passes. When `build_worker` is `false` and no worker image exists locally, every service listed by `docker compose config --services` is started except `worker` and `editor-probe`. That command lists only services whose profile is active, so the result equals a default `up`: observability services start only when their Compose profile is enabled. During a rollback the list is recomputed after the previous commit is checked out.
 
 ## Triggering a Deployment
 
