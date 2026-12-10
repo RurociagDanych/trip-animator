@@ -1,20 +1,11 @@
 import { Link } from "@tanstack/react-router";
 import {
-  AlertTriangle,
-  ArrowDown,
-  ArrowUp,
-  Calendar,
-  CheckCircle2,
-  ChevronDown,
   ChevronLeft,
-  ChevronRight,
   Focus,
-  GripVertical,
   Layers,
   Loader2,
   RotateCcw,
   Sparkles,
-  Trash2,
   Upload,
   X,
   Zap,
@@ -33,12 +24,6 @@ import type {
   TransitionIcon,
 } from "../../lib/api/types";
 import {
-  formatDistance,
-  formatElevation,
-  formatStageCalendarDate,
-  formatStageTimeWindow,
-} from "../../lib/geo/format";
-import {
   type MatchedPhoto,
 } from "../../lib/geo/photos";
 import {
@@ -47,20 +32,12 @@ import {
 import { PhotoDisplaySettings } from "./PhotoDisplaySettings";
 import { PhotoStopsSection } from "./PhotoStopsSection";
 import {
-  ActivityIcon,
-  getActivityIconMeta,
   type ActivityType,
 } from "../icons";
-import { TransitionBadgeIcon } from "./stage-sidebar/TransitionBadgeIcon";
 import { StageEditorForm } from "./stage-sidebar/StageEditorForm";
-import { formatStageFocusBadge } from "./stage-sidebar/format";
-
-interface UploadQueueItem {
-  key: string;
-  filename: string;
-  status: "uploading" | "succeeded" | "failed";
-  error?: string;
-}
+import { StageDayGroup } from "./stage-sidebar/StageDayGroup";
+import { StageWarningsSummary } from "./stage-sidebar/StageWarningsSummary";
+import { UploadStatus, type UploadQueueItem } from "./stage-sidebar/UploadStatus";
 
 export interface StageSidebarProps {
   projectId: string;
@@ -656,115 +633,17 @@ export function StageSidebar({
               ) : null}
             </div>
 
-            {uploads.length > 0 ? (() => {
-              const uploadingCount = uploads.filter((u) => u.status === "uploading").length;
-              const succeededCount = uploads.filter((u) => u.status === "succeeded").length;
-              const failedCount = uploads.filter((u) => u.status === "failed").length;
-              const allDone = uploadingCount === 0;
-
-              if (uploads.length === 1) {
-                const item = uploads[0]!;
-                return (
-                  <div
-                    aria-label="GPX upload status"
-                    className="flex items-center justify-between gap-2 rounded border border-border bg-canvas/70 px-2.5 py-1.5 text-[11px]"
-                  >
-                    <span className="truncate text-ink">{item.filename}</span>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {item.status === "uploading" ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-accent" aria-hidden="true" />
-                      ) : item.status === "succeeded" ? (
-                        <CheckCircle2 className="h-3.5 w-3.5 text-teal-accent" aria-hidden="true" />
-                      ) : (
-                        <span className="text-coral-accent">{item.error ?? "Error"}</span>
-                      )}
-                      {allDone ? (
-                        <button
-                          type="button"
-                          aria-label="Dismiss upload status"
-                          onClick={() => {
-                            setUploads([]);
-                            setUploadsExpanded(false);
-                          }}
-                          className="rounded p-0.5 text-ink-muted hover:text-ink"
-                        >
-                          <X className="h-3 w-3" aria-hidden="true" />
-                        </button>
-                      ) : null}
-                    </div>
-                  </div>
-                );
-              }
-
-              return (
-                <div
-                  aria-label="GPX upload status"
-                  data-testid="gpx-upload-summary"
-                  className="rounded-md border border-border bg-canvas/70 text-[11px]"
-                >
-                  <div className="flex items-center justify-between gap-2 px-2.5 py-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setUploadsExpanded((v) => !v)}
-                      className="inline-flex min-w-0 items-center gap-1.5 text-left text-ink hover:text-sky-accent"
-                    >
-                      {uploadingCount > 0 ? (
-                        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-accent" aria-hidden="true" />
-                      ) : failedCount > 0 ? (
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-accent" aria-hidden="true" />
-                      ) : (
-                        <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-teal-accent" aria-hidden="true" />
-                      )}
-                      <span className="truncate font-medium">
-                        {uploadingCount > 0
-                          ? `Uploading ${succeededCount + failedCount}/${uploads.length} tracks…`
-                          : failedCount > 0
-                            ? `Uploaded ${succeededCount}/${uploads.length} tracks (${failedCount} failed)`
-                            : `Uploaded ${succeededCount} track files`}
-                      </span>
-                      {uploadsExpanded ? (
-                        <ChevronDown className="h-3 w-3 shrink-0 text-ink-muted" aria-hidden="true" />
-                      ) : (
-                        <ChevronRight className="h-3 w-3 shrink-0 text-ink-muted" aria-hidden="true" />
-                      )}
-                    </button>
-                    {allDone ? (
-                      <button
-                        type="button"
-                        aria-label="Dismiss upload status"
-                        onClick={() => {
-                          setUploads([]);
-                          setUploadsExpanded(false);
-                        }}
-                        className="shrink-0 rounded p-0.5 text-ink-muted hover:text-ink"
-                      >
-                        <X className="h-3 w-3" aria-hidden="true" />
-                      </button>
-                    ) : null}
-                  </div>
-
-                  {uploadsExpanded ? (
-                    <ul className="space-y-1 border-t border-border/70 px-2.5 py-1.5">
-                      {uploads.map((item) => (
-                        <li
-                          key={item.key}
-                          className="flex items-center justify-between gap-2 text-[10px]"
-                        >
-                          <span className="truncate text-ink-muted">{item.filename}</span>
-                          {item.status === "uploading" ? (
-                            <Loader2 className="h-3 w-3 shrink-0 animate-spin text-sky-accent" aria-hidden="true" />
-                          ) : item.status === "succeeded" ? (
-                            <CheckCircle2 className="h-3 w-3 shrink-0 text-teal-accent" aria-hidden="true" />
-                          ) : (
-                            <span className="shrink-0 text-coral-accent">{item.error ?? "Error"}</span>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : null}
-                </div>
-              );
-            })() : null}
+            {uploads.length > 0 ? (
+              <UploadStatus
+                uploads={uploads}
+                expanded={uploadsExpanded}
+                onToggleExpanded={() => setUploadsExpanded((v) => !v)}
+                onDismiss={() => {
+                  setUploads([]);
+                  setUploadsExpanded(false);
+                }}
+              />
+            ) : null}
 
             {actionError ? (
               <div
@@ -781,280 +660,36 @@ export function StageSidebar({
               </div>
             ) : (
               <div className="space-y-3" aria-label="Ordered trip stages">
-                {groupedByDay.map(([dayNum, dayStages]) => {
-                  const isCollapsed = Boolean(collapsedDays[dayNum]);
-                  const dayDistM = dayStages.reduce((acc, s) => acc + s.distance_m, 0);
-                  const firstStartedAt =
-                    dayStages.find((s) => Boolean(s.started_at))?.started_at ?? null;
-                  const dayDateLabel = formatStageCalendarDate(firstStartedAt);
-                  return (
-                    <div key={dayNum} className="space-y-1.5">
-                      <button
-                        type="button"
-                        aria-expanded={!isCollapsed}
-                        onClick={() =>
-                          setCollapsedDays((prev) => ({ ...prev, [dayNum]: !prev[dayNum] }))
-                        }
-                        className="flex w-full items-center justify-between gap-2 rounded px-1 py-0.5 text-[11px] font-medium text-ink-muted hover:bg-elevated/60 hover:text-ink"
-                      >
-                        <span className="inline-flex min-w-0 items-center gap-1">
-                          {isCollapsed ? (
-                            <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
-                          ) : (
-                            <ChevronDown className="h-3 w-3 shrink-0" aria-hidden="true" />
-                          )}
-                          <span className="shrink-0">Day {dayNum}</span>
-                          {dayDateLabel ? (
-                            <span
-                              data-testid={`day-${dayNum}-date`}
-                              className="tabular-telemetry truncate font-normal text-ink-muted/80"
-                            >
-                              · {dayDateLabel}
-                            </span>
-                          ) : null}
-                        </span>
-                        <span className="tabular-telemetry shrink-0">
-                          {dayStages.length} stage{dayStages.length > 1 ? "s" : ""} •{" "}
-                          {formatDistance(dayDistM, spec.units)}
-                        </span>
-                      </button>
-
-                      {!isCollapsed ? (
-                        <ul className="space-y-1.5">
-                          {dayStages.map((stage) => {
-                            const isSelected = selectedStageId === stage.id;
-                            const colorHex = spec.stage_colors[stage.id] ?? spec.track_color;
-                            const transitionIcon = spec.stage_transitions[stage.id] ?? "none";
-                            const cameraOverride = spec.stage_camera_overrides?.[stage.id];
-                            const hasFocusBadge =
-                              cameraOverride !== undefined && cameraOverride.focus_mode !== "auto";
-                            const visualIdx = visualIndexById.get(stage.id) ?? 0;
-                            const stageDurationS =
-                              stage.elapsed_seconds > 0
-                                ? stage.elapsed_seconds
-                                : stage.moving_seconds;
-                            const timeWindow = formatStageTimeWindow(
-                              stage.started_at,
-                              stage.ended_at,
-                              stageDurationS,
-                            );
-
-                            return (
-                              <li
-                                key={stage.id}
-                                draggable
-                                onDragStart={() => setDragStageId(stage.id)}
-                                onDragOver={(e) => e.preventDefault()}
-                                onDrop={(e) => {
-                                  e.preventDefault();
-                                  void handleDropReorder(stage.id);
-                                }}
-                                className={`rounded-md border transition-colors ${
-                                  isSelected
-                                    ? "border-sky-accent bg-elevated"
-                                    : "border-border bg-canvas/55 hover:border-border/90 hover:bg-elevated/60"
-                                }`}
-                              >
-                                <div className="flex items-start gap-1.5 p-2.5">
-                                  <GripVertical
-                                    className="mt-0.5 h-3.5 w-3.5 shrink-0 cursor-grab text-ink-muted/60"
-                                    aria-hidden="true"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => onSelectStage(stage.id)}
-                                    className="min-w-0 flex-1 text-left"
-                                  >
-                                    <div className="flex items-center justify-between gap-1.5">
-                                      <span className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-ink">
-                                        <span
-                                          className="h-2.5 w-2.5 shrink-0 rounded-full"
-                                          style={{ backgroundColor: colorHex }}
-                                          aria-hidden="true"
-                                        />
-                                        <ActivityIcon
-                                          type={stage.activity_type}
-                                          size={14}
-                                          accentColor={colorHex}
-                                          duotoneOpacity={0.26}
-                                          className="shrink-0 text-ink"
-                                          title={getActivityIconMeta(stage.activity_type).label}
-                                        />
-                                        <span className="truncate">{stage.name}</span>
-                                      </span>
-                                      <div className="flex shrink-0 items-center gap-1">
-                                        {stage.warnings.length > 0 ? (
-                                          <span
-                                            title={stage.warnings.map((w) => w.message).join("; ")}
-                                            className="text-amber-accent"
-                                          >
-                                            <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                                          </span>
-                                        ) : null}
-                                        <span className="rounded border border-border bg-surface px-1.5 py-0.5 text-[10px] text-ink-muted">
-                                          {stage.source_format ?? stage.source_type}
-                                        </span>
-                                      </div>
-                                    </div>
-
-                                    {timeWindow ? (
-                                      <div
-                                        data-testid="stage-date-range"
-                                        className="tabular-telemetry mt-1 flex items-center gap-1 text-[11px] text-ink-muted"
-                                      >
-                                        <Calendar
-                                          className="h-3 w-3 shrink-0 text-ink-muted/75"
-                                          aria-hidden="true"
-                                        />
-                                        <span className="truncate">{timeWindow}</span>
-                                      </div>
-                                    ) : null}
-
-                                    <div className="tabular-telemetry mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-ink-muted">
-                                      <span>{formatDistance(stage.distance_m, spec.units)}</span>
-                                      <span>+{formatElevation(stage.elevation_gain_m, spec.units)}</span>
-                                      {transitionIcon !== "none" ? (
-                                        <span className="inline-flex items-center gap-1 text-amber-accent">
-                                          <TransitionBadgeIcon icon={transitionIcon} />
-                                          <span>{transitionIcon}</span>
-                                        </span>
-                                      ) : null}
-                                      {hasFocusBadge && cameraOverride ? (
-                                        <span
-                                          data-testid={`stage-focus-badge-${stage.id}`}
-                                          className="inline-flex items-center gap-1 rounded border border-sky-accent/40 bg-sky-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-sky-accent"
-                                        >
-                                          <Focus className="h-2.5 w-2.5" aria-hidden="true" />
-                                          <span>{formatStageFocusBadge(cameraOverride)}</span>
-                                        </span>
-                                      ) : null}
-                                    </div>
-                                  </button>
-
-                                  <div className="flex shrink-0 flex-col gap-0.5">
-                                    <button
-                                      type="button"
-                                      aria-label={`Move ${stage.name} up`}
-                                      disabled={visualIdx === 0 || busyAction !== null}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void moveStage(stage.id, -1);
-                                      }}
-                                      className="rounded p-0.5 text-ink-muted hover:bg-surface hover:text-ink disabled:opacity-30"
-                                    >
-                                      <ArrowUp className="h-3 w-3" aria-hidden="true" />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      aria-label={`Move ${stage.name} down`}
-                                      disabled={visualIdx === visualStages.length - 1 || busyAction !== null}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        void moveStage(stage.id, 1);
-                                      }}
-                                      className="rounded p-0.5 text-ink-muted hover:bg-surface hover:text-ink disabled:opacity-30"
-                                    >
-                                      <ArrowDown className="h-3 w-3" aria-hidden="true" />
-                                    </button>
-                                    {confirmDeleteStageId === stage.id ? (
-                                      <button
-                                        type="button"
-                                        aria-label={`Confirm delete ${stage.name}`}
-                                        title={`Click again to confirm deleting ${stage.name}`}
-                                        data-testid={`quick-delete-stage-${stage.id}`}
-                                        disabled={busyAction !== null}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          void handleDeleteStage(stage.id);
-                                        }}
-                                        onBlur={() =>
-                                          setConfirmDeleteStageId((cur) =>
-                                            cur === stage.id ? null : cur,
-                                          )
-                                        }
-                                        onKeyDown={(e) => {
-                                          if (e.key === "Escape") {
-                                            e.stopPropagation();
-                                            setConfirmDeleteStageId(null);
-                                          }
-                                        }}
-                                        className="rounded bg-coral-accent p-0.5 text-canvas hover:bg-coral-accent/90 focus:outline-none focus:ring-1 focus:ring-coral-accent disabled:opacity-30"
-                                      >
-                                        <Trash2 className="h-3 w-3" aria-hidden="true" />
-                                      </button>
-                                    ) : (
-                                      <button
-                                        type="button"
-                                        aria-label={`Delete ${stage.name}`}
-                                        title={`Delete ${stage.name}`}
-                                        data-testid={`quick-delete-stage-${stage.id}`}
-                                        disabled={busyAction !== null}
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          setConfirmDeleteStageId(stage.id);
-                                        }}
-                                        className="rounded p-0.5 text-ink-muted hover:bg-coral-accent/15 hover:text-coral-accent disabled:opacity-30"
-                                      >
-                                        <Trash2 className="h-3 w-3" aria-hidden="true" />
-                                      </button>
-                                    )}
-                                  </div>
-                                </div>
-                              </li>
-                            );
-                          })}
-                        </ul>
-                      ) : null}
-                    </div>
-                  );
-                })}
+                {groupedByDay.map(([dayNum, dayStages]) => (
+                  <StageDayGroup
+                    key={dayNum}
+                    dayNum={dayNum}
+                    dayStages={dayStages}
+                    isCollapsed={Boolean(collapsedDays[dayNum])}
+                    spec={spec}
+                    selectedStageId={selectedStageId}
+                    visualIndexById={visualIndexById}
+                    visualStageCount={visualStages.length}
+                    busyAction={busyAction}
+                    confirmDeleteStageId={confirmDeleteStageId}
+                    onToggleCollapsed={() =>
+                      setCollapsedDays((prev) => ({ ...prev, [dayNum]: !prev[dayNum] }))
+                    }
+                    onSelectStage={onSelectStage}
+                    setDragStageId={setDragStageId}
+                    setConfirmDeleteStageId={setConfirmDeleteStageId}
+                    handleDropReorder={handleDropReorder}
+                    moveStage={moveStage}
+                    handleDeleteStage={handleDeleteStage}
+                  />
+                ))}
 
                 {aggregatedWarnings.length > 0 ? (
-                  <div
-                    data-testid="stage-warnings-summary"
-                    className="rounded-md border border-amber-accent/35 bg-amber-accent/10 px-2.5 py-1.5 text-[10px] text-amber-accent"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => setWarningsExpanded((v) => !v)}
-                      className="flex w-full items-center justify-between gap-1.5 text-left"
-                    >
-                      <div className="flex min-w-0 items-center gap-1.5">
-                        <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
-                        <span className="truncate font-medium">
-                          {aggregatedWarnings.length === 1
-                            ? aggregatedWarnings[0]!.message
-                            : `${aggregatedWarnings.length} ingest notices`}
-                        </span>
-                      </div>
-                      <div className="flex shrink-0 items-center gap-1">
-                        {aggregatedWarnings.length === 1 &&
-                        aggregatedWarnings[0]!.stageNames.length > 1 ? (
-                          <span className="tabular-telemetry rounded bg-amber-accent/15 px-1 py-0.5 text-[9px]">
-                            {aggregatedWarnings[0]!.stageNames.length} stages
-                          </span>
-                        ) : null}
-                        {warningsExpanded ? (
-                          <ChevronDown className="h-3 w-3" aria-hidden="true" />
-                        ) : (
-                          <ChevronRight className="h-3 w-3" aria-hidden="true" />
-                        )}
-                      </div>
-                    </button>
-
-                    {warningsExpanded ? (
-                      <ul className="mt-1.5 space-y-1 border-t border-amber-accent/25 pt-1.5">
-                        {aggregatedWarnings.map((w) => (
-                          <li key={`${w.code}-${w.message}`} className="leading-snug">
-                            <span>{w.message}</span>
-                            <span className="ml-1 opacity-80">
-                              ({w.stageNames.join(", ")})
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : null}
-                  </div>
+                  <StageWarningsSummary
+                    warnings={aggregatedWarnings}
+                    expanded={warningsExpanded}
+                    onToggle={() => setWarningsExpanded((v) => !v)}
+                  />
                 ) : null}
               </div>
             )}
