@@ -1,13 +1,4 @@
 import { MapboxOverlay } from "@deck.gl/mapbox";
-import {
-  AlertTriangle,
-  Camera,
-  Loader2,
-  MapPin,
-  Mountain,
-  RefreshCw,
-  X,
-} from "lucide-react";
 import maplibregl, { type Map as MapLibreMap } from "maplibre-gl";
 import {
   useEffect,
@@ -32,9 +23,6 @@ import {
   smoothstep01,
 } from "../../lib/geo/camera";
 import {
-  formatDateInTimeZone,
-  formatDistance,
-  formatElapsedTime,
   formatElevation,
   fitResolutionPreset,
   frameInteriorSize,
@@ -44,7 +32,6 @@ import { buildElevationProfile } from "../../lib/geo/elevation-profile";
 import {
   clampFitTrackPadding,
   firstDrawnStatisticsPanelIndex,
-  leaderEndpointForRect,
   panelDrawsElevationChart,
   projectLngLatToScreen,
   solveStageLayout,
@@ -54,7 +41,6 @@ import {
 } from "../../lib/geo/layout";
 import {
   DOM_PIN_LABEL_METRICS,
-  PIN_LABEL_RISE_PX,
   type PinLabelObstacle,
   resolveClimbPinLabels,
   truncatePinLabel,
@@ -105,7 +91,6 @@ import {
   type TimelineStage,
   type VisiblePathSegment,
 } from "../../lib/geo/timeline";
-import { ActivityIcon, ActivityMarkerBadge } from "../icons";
 import { buildMapAttributionCredits } from "../../lib/geo/map-attribution";
 import { MapAttribution } from "./MapAttribution";
 import { MAP_CREDIT_STRIP_PX, MapCreditCaption } from "./MapCreditCaption";
@@ -118,14 +103,21 @@ import {
   removeDeckOverlayControl,
 } from "./canvas/maplibre-internals";
 import { ensureMarkedTrailsProtocol, isOptionalTerrainSourceError, isWebGlSupported } from "./canvas/map-sources";
-import { TransitionGlyph } from "./canvas/TransitionGlyph";
 import { awaitNextAnimationFrames, isInterleavedDeckInitialized, syncInterleavedDeck, syncInterleavedDeckDrawingBuffer } from "./canvas/deck-sync";
 import { raceWithAbort, sync3dBuildingsAndSky, waitForAbortableTimeout, waitForMapEvent } from "./canvas/map-sync";
 import { SvgFallbackLayer } from "./canvas/SvgFallbackLayer";
-import { type FitCameraSnapshot, type ManualCameraState, type ProjectedCameraSnapshot, type ProjectedPhoto, type ProjectedPoint, type ProjectedStop } from "./canvas/types";
+import { type CanvasGeometryStatus, type TripTotals, type FitCameraSnapshot, type ManualCameraState, type ProjectedCameraSnapshot, type ProjectedPhoto, type ProjectedPoint, type ProjectedStop } from "./canvas/types";
 import { readMapCameraSnapshot } from "./canvas/camera-snapshot";
 import { preloadAndDecodeImages } from "./canvas/photo-preload";
 import { FrameLayer } from "./canvas/FrameLayer";
+import { PinModeBanner } from "./canvas/PinModeBanner";
+import { ProjectedMarkersLayer } from "./canvas/ProjectedMarkersLayer";
+import { GeometryStatusBanners } from "./canvas/GeometryStatusBanners";
+import { ColorLegend } from "./canvas/ColorLegend";
+import { PhotoStopCard } from "./canvas/PhotoStopCard";
+import { ChapterCard } from "./canvas/ChapterCard";
+import { FinalePoster } from "./canvas/FinalePoster";
+import { CinematicPhotoStop } from "./canvas/CinematicPhotoStop";
 
 const EMPTY_MATCHED_PHOTOS: readonly MatchedPhoto[] = [];
 const EMPTY_CLIMBS: readonly (ClimbHighlightOut | ManifestClimb)[] = [];
@@ -136,11 +128,7 @@ export interface TripStageCanvasHandle {
   redrawForLocalExport: (signal: AbortSignal, initial?: boolean) => Promise<void>;
 }
 
-export interface CanvasGeometryStatus {
-  pendingCount: number;
-  errorCount: number;
-  onRetryFailed?: () => void;
-}
+export type { CanvasGeometryStatus };
 
 export interface TripStageCanvasProps {
   stages: readonly TimelineStage[];
@@ -163,12 +151,7 @@ export interface TripStageCanvasProps {
   onMapPinClick?: (lngLat: [number, number]) => void;
   onCancelPinMode?: () => void;
   projectTitle?: string;
-  totalStats?: {
-    distanceM: number;
-    elevationGainM: number;
-    movingSeconds: number;
-    stageCount: number;
-  };
+  totalStats?: TripTotals;
   markedTrailsBuild?: MarkedTrailsBuild | null;
   weather?: ActivityWeatherOut | null;
 }
@@ -1849,25 +1832,7 @@ export function TripStageCanvas({
         />
       )}
 
-      {pinModeActive ? (
-        <div
-          data-testid="pin-mode-banner"
-          className="absolute top-3 left-1/2 z-40 flex -translate-x-1/2 items-center gap-2 rounded-full border border-amber-accent bg-canvas/95 px-3.5 py-1.5 text-xs font-medium text-ink shadow-xl backdrop-blur-md"
-        >
-          <MapPin className="h-3.5 w-3.5 text-amber-accent" aria-hidden="true" />
-          <span>Click anywhere on the map or route to snap photo pin</span>
-          {onCancelPinMode ? (
-            <button
-              type="button"
-              onClick={onCancelPinMode}
-              aria-label="Cancel pin mode"
-              className="rounded-full p-0.5 text-ink-muted hover:bg-elevated hover:text-ink"
-            >
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          ) : null}
-        </div>
-      ) : null}
+      {pinModeActive ? <PinModeBanner onCancelPinMode={onCancelPinMode} /> : null}
 
       {webglAvailable &&
       (projectedStops.length > 0 ||
@@ -1875,229 +1840,25 @@ export function TripStageCanvas({
         climbPinLabels.length > 0 ||
         projectedPhotos.length > 0 ||
         (projectedMarker && evaluated.activeStage)) ? (
-        <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
-          {projectedStops.map(({ stop, x, y }) => (
-            <div
-              key={stop.stageId}
-              data-testid={`stop-marker-${stop.stageId}`}
-              className="absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-amber-accent bg-canvas/90 text-amber-accent shadow-md"
-              style={{ left: `${x}px`, top: `${y}px` }}
-              title={`Day ${stop.dayIndex}: ${stop.name}`}
-            >
-              <TransitionGlyph icon={stop.transition} />
-            </div>
-          ))}
-
-          {spec.show_climb_callouts !== false && layout.climbCallouts.length > 0
-            ? (() => {
-                const climbById = new Map(activeClimbs.map((c) => [c.id, c]));
-                const renderedSlots = renderedCalloutSlots;
-                if (renderedSlots.length === 0) return null;
-                return (
-                  <FrameLayer frame={frameSize} scale={overlayScale} testId="climb-overlay-layer">
-                    <svg
-                      data-testid="climb-callout-leaders"
-                      viewBox={`0 0 ${frameSize.width} ${frameSize.height}`}
-                      className="pointer-events-none absolute inset-0 h-full w-full"
-                      aria-hidden="true"
-                    >
-                      {renderedSlots.map((slot) => {
-                        const [edgeX, edgeY] = leaderEndpointForRect(
-                          slot.rect,
-                          slot.anchorX,
-                          slot.anchorY,
-                        );
-                        const opacity = Number((climbOpacityById.get(slot.id) ?? 1).toFixed(3));
-                        const leaderStrokeWidth = Number(
-                          Math.max(1.25, Math.min(2.5, 1.5 * Math.sqrt(slot.scale))).toFixed(2),
-                        );
-                        const anchorRadius = Number(
-                          Math.max(2.75, Math.min(5, 3.5 * Math.sqrt(slot.scale))).toFixed(2),
-                        );
-                        return (
-                          <g
-                            key={slot.id}
-                            data-testid={`climb-leader-group-${slot.id}`}
-                            style={{ opacity }}
-                          >
-                            <line
-                              x1={slot.anchorX}
-                              y1={slot.anchorY}
-                              x2={edgeX}
-                              y2={edgeY}
-                              stroke="rgba(13, 19, 25, 0.72)"
-                              strokeWidth={leaderStrokeWidth + 1.5}
-                              strokeLinecap="round"
-                            />
-                            <line
-                              data-testid={`climb-leader-${slot.id}`}
-                              x1={slot.anchorX}
-                              y1={slot.anchorY}
-                              x2={edgeX}
-                              y2={edgeY}
-                              stroke="rgba(251, 146, 60, 0.92)"
-                              strokeWidth={leaderStrokeWidth}
-                              strokeLinecap="round"
-                            />
-                            <circle
-                              cx={slot.anchorX}
-                              cy={slot.anchorY}
-                              r={anchorRadius + 1.25}
-                              fill="none"
-                              stroke="rgba(13, 19, 25, 0.72)"
-                              strokeWidth={1.25}
-                            />
-                            <circle
-                              data-testid={`climb-anchor-${slot.id}`}
-                              cx={slot.anchorX}
-                              cy={slot.anchorY}
-                              r={anchorRadius}
-                              fill="#f97316"
-                              stroke="#ffffff"
-                              strokeWidth={1.5}
-                            />
-                          </g>
-                        );
-                      })}
-                    </svg>
-                    {renderedSlots.map((slot) => {
-                      const climb = climbById.get(slot.id)!;
-                      const opacity = climbOpacityById.get(slot.id) ?? 1;
-                      const s = slot.scale;
-                      const fontSizePx = Math.max(7, Math.round(9 * s * 10) / 10);
-                      const iconSizePx = Math.max(8, Math.round(10 * s));
-                      const gapPx = Math.max(2, Math.round(4 * s));
-                      const padXPx = Math.max(4, Math.round(6 * s));
-                      const padYPx = Math.max(2, Math.round(2 * s));
-                      const radiusPx = Math.max(3, Math.round(4 * s));
-                      return (
-                        <div
-                          key={slot.id}
-                          data-testid={`climb-callout-${slot.id}`}
-                          data-callout-scale={s.toFixed(2)}
-                          className="absolute flex items-center"
-                          style={{
-                            left: `${slot.rect.x}px`,
-                            top: `${slot.rect.y}px`,
-                            width: `${slot.rect.width}px`,
-                            height: `${slot.rect.height}px`,
-                            opacity: Number(opacity.toFixed(3)),
-                          }}
-                        >
-                          <div
-                            className="inline-flex h-full w-full items-center overflow-hidden border border-orange-400/60 bg-canvas/92 font-semibold text-ink shadow-md backdrop-blur-sm"
-                            style={{
-                              fontSize: `${fontSizePx}px`,
-                              lineHeight: 1.2,
-                              gap: `${gapPx}px`,
-                              paddingInline: `${padXPx}px`,
-                              paddingBlock: `${padYPx}px`,
-                              borderRadius: `${radiusPx}px`,
-                            }}
-                          >
-                            <Mountain
-                              className="shrink-0 text-orange-400"
-                              style={{ width: `${iconSizePx}px`, height: `${iconSizePx}px` }}
-                              aria-hidden="true"
-                            />
-                            <span className="min-w-0 flex-1 truncate">{climb.summitName}</span>
-                            <span className="tabular-telemetry shrink-0 text-ink-muted">
-                              {formatElevation(climb.summitElevM, spec.units)}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </FrameLayer>
-                );
-              })()
-            : null}
-
-          {climbPinLabels.length > 0 ? (
-            <FrameLayer frame={frameSize} scale={overlayScale} testId="climb-pin-label-layer">
-              {climbPinLabels.map(({ climb, x, y, opacity }) => (
-                <div
-                  key={climb.id}
-                  data-testid={`climb-pin-label-${climb.id}`}
-                  className="absolute -translate-x-1/2 whitespace-nowrap text-[10px] font-bold leading-3 text-amber-100 [text-shadow:0_1px_2px_rgba(0,0,0,0.9)]"
-                  style={{
-                    left: `${x}px`,
-                    top: `${y - PIN_LABEL_RISE_PX}px`,
-                    opacity: Number(opacity.toFixed(3)),
-                  }}
-                >
-                  {truncatePinLabel(climb.summitName!)}
-                </div>
-              ))}
-            </FrameLayer>
-          ) : null}
-
-          {projectedPhotos.map(({ photo, x, y }) => (
-            <div
-              key={photo.id}
-              data-testid={`photo-pin-${photo.id}`}
-              className="absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-sky-accent bg-canvas/90 text-sky-accent shadow-md"
-              style={{ left: `${x}px`, top: `${y}px` }}
-              title={photo.caption ?? "Photo stop"}
-            >
-              <Camera className="h-3 w-3" aria-hidden="true" />
-            </div>
-          ))}
-
-          {projectedMarker && evaluated.activeStage ? (
-            <div
-              className="absolute -translate-x-1/2 -translate-y-1/2"
-              style={{ left: `${projectedMarker.x}px`, top: `${projectedMarker.y}px` }}
-            >
-              <ActivityMarkerBadge
-                type={evaluated.activeStage.activityType}
-                colorHex={evaluated.activeStage.color || spec.track_color}
-                sizePx={renderMode === "deterministic" ? 32 : 28}
-                pulse={renderMode === "interactive"}
-                title={evaluated.activeStage.name}
-              />
-            </div>
-          ) : null}
-        </div>
+        <ProjectedMarkersLayer
+          projectedStops={projectedStops}
+          projectedPhotos={projectedPhotos}
+          projectedMarker={projectedMarker}
+          climbPinLabels={climbPinLabels}
+          activeClimbs={activeClimbs}
+          climbOpacityById={climbOpacityById}
+          renderedCalloutSlots={renderedCalloutSlots}
+          layout={layout}
+          evaluated={evaluated}
+          spec={spec}
+          frameSize={frameSize}
+          overlayScale={overlayScale}
+          renderMode={renderMode}
+        />
       ) : null}
 
       {geometryStatus && (geometryStatus.pendingCount > 0 || geometryStatus.errorCount > 0) ? (
-        <div className="absolute top-3 left-3 z-30 flex flex-col gap-1.5">
-          {geometryStatus.pendingCount > 0 ? (
-            <div
-              data-testid="geometry-loading-pill"
-              className="inline-flex items-center gap-1.5 rounded-md border border-sky-accent/40 bg-canvas/85 px-2.5 py-1 text-[11px] font-medium text-ink shadow-md backdrop-blur-sm"
-            >
-              <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-accent" aria-hidden="true" />
-              <span>
-                Loading {geometryStatus.pendingCount} stage{geometryStatus.pendingCount > 1 ? "s" : ""}…
-              </span>
-            </div>
-          ) : null}
-
-          {geometryStatus.errorCount > 0 ? (
-            <div
-              role="alert"
-              data-testid="geometry-error-banner"
-              className="inline-flex items-center gap-2 rounded-md border border-coral-accent/50 bg-canvas/90 px-2.5 py-1.5 text-[11px] text-ink shadow-md backdrop-blur-sm"
-            >
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-coral-accent" aria-hidden="true" />
-              <span>
-                {geometryStatus.errorCount} stage geometry failed to load.
-              </span>
-              {geometryStatus.onRetryFailed ? (
-                <button
-                  type="button"
-                  onClick={geometryStatus.onRetryFailed}
-                  className="inline-flex items-center gap-1 rounded border border-border bg-elevated px-1.5 py-0.5 text-[10px] font-semibold text-sky-accent hover:border-sky-accent"
-                >
-                  <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                  <span>Retry</span>
-                </button>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
+        <GeometryStatusBanners geometryStatus={geometryStatus} />
       ) : null}
 
       <FrameLayer frame={frameSize} scale={overlayScale} testId="stage-overlay-layer" zClass="z-20">
@@ -2118,229 +1879,37 @@ export function TripStageCanvas({
       evaluated.colorLegendStops &&
       evaluated.colorLegendStops.length > 0 &&
       layout.colorLegend ? (
-        <div
-          data-testid="color-by-legend"
-          className="pointer-events-none absolute z-20 flex flex-wrap items-center gap-1.5 rounded-md border border-white/15 bg-canvas/85 px-2.5 py-1 text-[10px] text-ink shadow-md backdrop-blur-md"
-          style={{
-            left: `${layout.colorLegend.rect.x}px`,
-            top: `${layout.colorLegend.rect.y}px`,
-            maxWidth: `${layout.colorLegend.rect.width}px`,
-          }}
-        >
-          <span className="font-semibold uppercase tracking-wide text-ink-muted">
-            {spec.color_by}
-          </span>
-          <div className="flex flex-wrap items-center gap-1">
-            {evaluated.colorLegendStops.map((stop, idx) => (
-              <span key={`${stop.label}-${idx}`} className="inline-flex items-center gap-1">
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{ backgroundColor: stop.color }}
-                  aria-hidden="true"
-                />
-                <span className="tabular-telemetry text-[9px] text-ink-muted">{stop.label}</span>
-              </span>
-            ))}
-          </div>
-        </div>
+        <ColorLegend colorLegend={layout.colorLegend} stops={evaluated.colorLegendStops} colorBy={spec.color_by} />
       ) : null}
 
-      {spec.photo_card_style !== "cinematic_stop" && activePhoto && layout.photoCard && activePhoto.opacity > 0.01 && activePhoto.photo.src ? (() => {
-        const cardStyle = spec.photo_card_style ?? "corner";
-        const cardRect = layout.photoCard.rect;
-        const cardScale = layout.photoCard.scale;
-        const baseW = cardRect.width / cardScale;
-        const baseH = cardRect.height / cardScale;
-        const left = cardRect.x + (cardRect.width - baseW) / 2;
-        const top = cardRect.y + (cardRect.height - baseH) / 2;
-        const activePinProj = projectedPhotos.find((p) => p.photo.id === activePhoto.photo.id);
-        const cardCenterX = cardRect.x + cardRect.width / 2;
-        const cardCenterY = cardRect.y + cardRect.height / 2;
-        const imgScale =
-          cardStyle === "cinematic" ? activePhoto.kenBurnsScale : 1;
-
-        return (
-          <>
-            {cardStyle === "polaroid" && activePinProj ? (
-              <svg
-                className="pointer-events-none absolute inset-0 z-10 h-full w-full"
-                aria-hidden="true"
-              >
-                <line
-                  data-testid="photo-leader"
-                  x1={activePinProj.x / overlayScale}
-                  y1={activePinProj.y / overlayScale}
-                  x2={cardCenterX}
-                  y2={cardCenterY}
-                  stroke="rgba(248, 250, 252, 0.85)"
-                  strokeWidth="1.5"
-                  strokeDasharray="4 3"
-                />
-              </svg>
-            ) : null}
-            <figure
-              data-testid="photo-stop-card"
-              data-photo-id={activePhoto.photo.id}
-              data-photo-corner={layout.photoCard.corner}
-              data-photo-style={cardStyle}
-              data-photo-position={spec.photo_card_position}
-              data-photo-scale={cardScale}
-              className={`pointer-events-none absolute z-20 flex flex-col overflow-hidden shadow-2xl ${
-                cardStyle === "polaroid"
-                  ? "rounded-sm border border-slate-200 bg-[#f8fafc] p-2 pb-3 text-slate-900"
-                  : cardStyle === "cinematic"
-                    ? "rounded-xl border border-white/25 bg-black/95 text-ink"
-                    : "rounded-lg border border-white/20 bg-canvas/90 text-ink backdrop-blur-md"
-              }`}
-              style={{
-                left: `${left}px`,
-                top: `${top}px`,
-                width: `${baseW}px`,
-                height: `${baseH}px`,
-                opacity: activePhoto.opacity,
-                transform: `scale(${cardScale * activePhoto.scale})${cardStyle === "polaroid" ? " rotate(-1.5deg)" : ""}`,
-                transformOrigin: "center center",
-              }}
-            >
-              <div className="min-h-0 flex-1 overflow-hidden">
-                <img
-                  src={activePhoto.photo.src}
-                  alt={activePhoto.photo.caption ?? "Trip photo stop"}
-                  className="h-full w-full object-cover"
-                  style={{
-                    transform: imgScale !== 1 ? `scale(${imgScale.toFixed(4)})` : undefined,
-                    transformOrigin: "center center",
-                  }}
-                />
-              </div>
-              <figcaption
-                className={`flex shrink-0 flex-col gap-0.5 px-2.5 py-1.5 text-[10px] leading-snug ${
-                  cardStyle === "polaroid" ? "text-slate-900" : "text-ink"
-                }`}
-              >
-                <span className="line-clamp-2 font-medium break-words">
-                  {activePhoto.photo.caption || "Photo stop"}
-                </span>
-                {activePhoto.photo.takenAtUtc ? (
-                  <span
-                    className={`tabular-telemetry text-[9px] ${
-                      cardStyle === "polaroid" ? "text-slate-500" : "text-ink-muted"
-                    }`}
-                  >
-                    {formatDateInTimeZone(activePhoto.photo.takenAtUtc, spec.statistics_panels[0]?.time_zone ?? "UTC")}
-                  </span>
-                ) : null}
-              </figcaption>
-            </figure>
-          </>
-        );
-      })() : null}
+      {spec.photo_card_style !== "cinematic_stop" && activePhoto && layout.photoCard && activePhoto.opacity > 0.01 && activePhoto.photo.src ? (
+        <PhotoStopCard
+          spec={spec}
+          activePhoto={activePhoto}
+          photoCard={layout.photoCard}
+          projectedPhotos={projectedPhotos}
+          overlayScale={overlayScale}
+        />
+      ) : null}
 
       {hasActiveChapterCard && evaluated.chapterCard && layout.chapterCard ? (
-        <div
-          data-testid="chapter-card"
-          className="pointer-events-none absolute z-20 rounded-lg border border-white/20 bg-canvas/90 px-3.5 py-2.5 shadow-2xl backdrop-blur-md"
-          style={{
-            left: `${layout.chapterCard.rect.x}px`,
-            top: `${layout.chapterCard.rect.y}px`,
-            width: `${layout.chapterCard.rect.width / layout.chapterCard.scale}px`,
-            transform: layout.chapterCard.scale === 1 ? undefined : `scale(${layout.chapterCard.scale})`,
-            transformOrigin: layout.chapterCard.scale === 1 ? undefined : "top left",
-            opacity: evaluated.chapterCard.opacity,
-          }}
-        >
-          <div className="flex items-center justify-between gap-2 text-[10px] font-semibold uppercase tracking-wider text-amber-accent">
-            <span className="inline-flex items-center gap-1.5">
-              <ActivityIcon
-                type={evaluated.chapterCard.activityType}
-                size={13}
-                accentColor="#f59e0b"
-              />
-              <span>Day {evaluated.chapterCard.dayIndex}</span>
-            </span>
-            <span className="tabular-telemetry text-ink-muted">
-              {formatDistance(evaluated.chapterCard.distanceM, spec.units)} • +
-              {formatElevation(evaluated.chapterCard.elevationGainM, spec.units)}
-            </span>
-          </div>
-          <div className="mt-1 truncate text-sm font-semibold text-ink">
-            {evaluated.chapterCard.title}
-          </div>
-        </div>
+        <ChapterCard chapterCard={evaluated.chapterCard} placement={layout.chapterCard} units={spec.units} />
       ) : null}
 
-      {hasActiveFinalePoster && layout.finalePoster ? (() => {
-        const summaryDistance =
-          totalStats?.distanceM ??
-          stages.reduce((acc, s) => acc + s.distanceM, 0);
-        const summaryElev =
-          totalStats?.elevationGainM ??
-          stages.reduce((acc, s) => acc + s.elevationGainM, 0);
-        const summaryMoving =
-          totalStats?.movingSeconds ??
-          stages.reduce((acc, s) => acc + s.movingSeconds, 0);
-        const summaryStages = totalStats?.stageCount ?? stages.length;
-
-        return (
-          <div
-            data-testid="finale-poster-card"
-            className="pointer-events-none absolute z-30 flex flex-col justify-between rounded-xl border border-white/25 bg-canvas/92 p-4 shadow-2xl backdrop-blur-md"
-            style={{
-              left: `${layout.finalePoster.rect.x}px`,
-              top: `${layout.finalePoster.rect.y}px`,
-              width: `${layout.finalePoster.rect.width}px`,
-              minHeight: `${layout.finalePoster.rect.height}px`,
-            }}
-          >
-            <div>
-              <div className="text-[10px] font-semibold uppercase tracking-widest text-amber-accent">
-                Expedition Complete
-              </div>
-              <h2 className="mt-1 truncate text-base font-bold text-ink">
-                {projectTitle || "Trip Summary"}
-              </h2>
-            </div>
-            <div className="tabular-telemetry mt-3 grid grid-cols-2 gap-3 border-t border-white/15 pt-3 text-xs">
-              <div>
-                <div className="text-[10px] text-ink-muted">Distance</div>
-                <div className="font-semibold text-ink">
-                  {formatDistance(summaryDistance, spec.units)}
-                </div>
-              </div>
-              <div>
-                <div className="text-[10px] text-ink-muted">Elevation Gain</div>
-                <div className="font-semibold text-teal-accent">
-                  +{formatElevation(summaryElev, spec.units)}
-                </div>
-              </div>
-              <div>
-                <div className="text-[10px] text-ink-muted">Moving Time</div>
-                <div className="font-semibold text-ink">
-                  {formatElapsedTime(summaryMoving)}
-                </div>
-              </div>
-              <div>
-                <div className="text-[10px] text-ink-muted">Stages</div>
-                <div className="font-semibold text-ink">{summaryStages}</div>
-              </div>
-            </div>
-          </div>
-        );
-      })() : null}
+      {hasActiveFinalePoster && layout.finalePoster ? (
+        <FinalePoster
+          placement={layout.finalePoster}
+          stages={stages}
+          totalStats={totalStats}
+          projectTitle={projectTitle}
+          units={spec.units}
+        />
+      ) : null}
 
       </FrameLayer>
       </div>
       {spec.photo_card_style === "cinematic_stop" && activePhoto && (activePhoto.opacity > 0 || activePhoto.outgoingPhoto) ? (
-        <div data-testid="cinematic-photo-stop" className="pointer-events-none absolute inset-0 z-50 overflow-hidden">
-          {(activePhoto.outgoingPhoto ? [activePhoto.outgoingPhoto, activePhoto.photo] : [activePhoto.photo]).map((photo) => (
-            <div key={`${photo.id}:${matchedPhotos.indexOf(photo)}`} className="absolute inset-0 overflow-hidden bg-black" style={{
-              opacity: photo === activePhoto.photo ? activePhoto.opacity : 1,
-            }}>
-              <img aria-hidden="true" alt="" src={photo.src} className="absolute inset-0 h-full w-full scale-110 object-cover blur-2xl" />
-              <img src={photo.src} alt={photo.caption ?? "Trip photo stop"} className="absolute inset-0 h-full w-full object-contain" />
-            </div>
-          ))}
-        </div>
+        <CinematicPhotoStop activePhoto={activePhoto} matchedPhotos={matchedPhotos} />
       ) : null}
       {layout.watermarkRect ? (
         <FrameLayer frame={frameSize} scale={overlayScale} zClass="z-[60]">

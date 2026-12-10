@@ -1,5 +1,5 @@
 /** Camera and projection snapshot shapes shared by the stage canvas. */
-import { type ViewportPadding } from "../../../lib/geo/layout";
+import { type ViewportPadding, type solveStageLayout } from "../../../lib/geo/layout";
 import { type MatchedPhoto } from "../../../lib/geo/photos";
 import { type StopMarker } from "../../../lib/geo/timeline";
 
@@ -41,4 +41,19 @@ export interface ManualCameraState {
   boundsKey: string;
   progressRatio: number;
   camera: ProjectedCameraSnapshot;
+}
+
+export type StageLayout = ReturnType<typeof solveStageLayout>;
+
+export interface CanvasGeometryStatus {
+  pendingCount: number;
+  errorCount: number;
+  onRetryFailed?: () => void;
+}
+
+export interface TripTotals {
+  distanceM: number;
+  elevationGainM: number;
+  movingSeconds: number;
+  stageCount: number;
 }
