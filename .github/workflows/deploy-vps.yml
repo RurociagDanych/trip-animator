@@ -232,10 +232,14 @@ jobs:
           "${compose_cmd[@]}" build airflow
 
           services=()
-          if [[ "$BUILD_WORKER" != "true" ]] && ! docker image inspect "$(image_ref worker local)" >/dev/null 2>&1; then
-            echo "Skipping worker service: build_worker=false and $(image_ref worker local) is not present locally."
-            mapfile -t services < <("${compose_cmd[@]}" config --services | grep -vxE 'worker|editor-probe')
-          fi
+          select_services() {
+            services=()
+            if [[ "$BUILD_WORKER" != "true" ]] && ! docker image inspect "$(image_ref worker local)" >/dev/null 2>&1; then
+              echo "Skipping worker service: build_worker=false and $(image_ref worker local) is not present locally."
+              mapfile -t services < <("${compose_cmd[@]}" config --services | grep -vxE 'worker|editor-probe')
+            fi
+          }
+          select_services
 
           compose_up() {
             "${compose_cmd[@]}" up -d --no-build --remove-orphans ${services[@]+"${services[@]}"}
@@ -293,6 +297,7 @@ jobs:
                 docker tag "$(image_ref "$name" rollback)" "$(image_ref "$name" local)" || return 0
               fi
             done
+            select_services
             compose_up || echo "Warning: rollback 'up' failed." >&2
             echo "==> Verifying health endpoint after rollback: ${VPS_HEALTH_URL}"
             check_health
