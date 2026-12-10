@@ -83,6 +83,7 @@ override.tf.json
 *_override.tf.json
 .terraformrc
 terraform.rc
+backend.hcl
 
 # Local build output (Marked Trails store and work dirs, scratch files)
 .tmp/

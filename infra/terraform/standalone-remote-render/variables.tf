@@ -36,8 +36,13 @@ variable "lambda_ephemeral_storage_mb" {
 
 variable "reserved_concurrent_executions" {
   type        = number
-  default     = -1
-  description = "Optional Lambda reserved concurrency (-1 uses unreserved account concurrency)."
+  default     = 24
+  description = "Lambda reserved concurrency. The default 24 is RENDER_REMOTE_MAX_INFLIGHT (3) x sfn_max_concurrency (8); -1 uses unreserved account concurrency."
+
+  validation {
+    condition     = var.reserved_concurrent_executions >= -1
+    error_message = "reserved_concurrent_executions must be -1 (unreserved) or a non-negative number."
+  }
 }
 
 variable "sfn_max_concurrency" {
@@ -68,7 +73,7 @@ variable "render_callback_secret" {
   type        = string
   default     = ""
   sensitive   = true
-  description = "Optional HMAC-SHA256 shared secret for signed progress and completion callbacks."
+  description = "Optional HMAC-SHA256 shared secret for signed progress and completion callbacks. When non-empty it is stored in an SSM SecureString parameter and the Lambda reads it at cold start; empty creates no parameter and callbacks are skipped."
 }
 
 variable "tags" {
