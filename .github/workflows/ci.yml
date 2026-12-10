@@ -53,9 +53,9 @@ jobs:
       - name: Install Python workspace
         run: uv sync --all-packages --frozen
       - name: Ruff lint
-        run: uv run ruff check apps packages airflow infra/scripts
+        run: uv run ruff check apps packages airflow infra/scripts scripts
       - name: Ruff format check
-        run: uv run ruff format --check apps packages airflow infra/scripts
+        run: uv run ruff format --check apps packages airflow infra/scripts scripts
       - name: Mypy typecheck
         run: uv run mypy apps/api/src apps/worker/src packages/telemetry/src packages/object-store/src packages/marked-trails/src airflow/src
 
@@ -263,6 +263,16 @@ jobs:
       - name: Validate Compose config
         run: |
           docker compose -f infra/compose.yaml --env-file .env.example config --quiet
+      - name: Validate observability overlay
+        run: |
+          docker compose -f infra/compose.yaml -f infra/compose.observability.yaml \
+            --profile observability --env-file .env.example config --quiet
+      - name: Validate GPU worker overlay
+        env:
+          WORKER_GPU_RENDER_GID: "0"
+        run: |
+          docker compose -f infra/compose.yaml -f infra/compose.worker-gpu.yaml \
+            --env-file .env.example config --quiet
       - name: Build required Airflow runtime
         run: docker build -f infra/docker/Dockerfile.airflow -t trip-airflow-ci .
 
@@ -287,3 +297,40 @@ jobs:
         run: |
           terraform init -backend=false
           terraform validate
+      - name: Terraform Validate (standalone-remote-render)
+        working-directory: infra/terraform/standalone-remote-render
+        run: |
+          terraform init -backend=false
+          terraform validate
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+          enable-cache: true
+      - name: Export locked Python requirements
+        run: |
+          uv export --frozen --all-packages --no-hashes --no-emit-local -o "${RUNNER_TEMP}/audit-root.txt"
+          uv export --frozen --project airflow --no-hashes --no-emit-local -o "${RUNNER_TEMP}/audit-airflow.txt"
+      - name: pip-audit (workspace lock)
+        run: uvx pip-audit==2.10.1 -r "${RUNNER_TEMP}/audit-root.txt" --no-deps --disable-pip --strict
+      - name: pip-audit (Airflow lock)
+        # Main has fixable findings in airflow/uv.lock and pnpm-lock.yaml; these two steps stay
+        # non-blocking until the dependency bump card (chore(deps): fix audited vulnerabilities) lands.
+        continue-on-error: true
+        run: |
+          # PYSEC-2026-3989 (CVE-2026-82355, apache-airflow) has no fixed release yet.
+          uvx pip-audit==2.10.1 -r "${RUNNER_TEMP}/audit-airflow.txt" --no-deps --disable-pip --strict \
+            --ignore-vuln PYSEC-2026-3989
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+      - name: pnpm audit
+        continue-on-error: true
+        run: pnpm audit --audit-level high --prod

@@ -161,7 +161,7 @@ Production settings (`APP_ENV=production`, `METRICS_TOKEN` (read by Compose but 
 ```bash
 # Workspace targets
 make help           # list all Makefile targets
-make lint           # ruff check (apps, packages, airflow, infra/scripts) + eslint
+make lint           # ruff check (apps, packages, airflow, infra/scripts, scripts) + eslint
 make format-check   # ruff format --check on the same paths
 make typecheck      # mypy --strict (api, worker, telemetry, object-store, marked-trails, airflow) + tsc --noEmit
 make test           # pytest over the pyproject testpaths (no docker marker) + vitest
