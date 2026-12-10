@@ -2,5 +2,5 @@
 
 import logging
 
-# Keep the historical runner logger name so existing log filters keep matching.
+# Same name as the runner logger, so log filters and caplog by name keep matching.
 logger = logging.getLogger("trip_worker.runner")
