@@ -1,3 +1,5 @@
+"""Render worker entrypoint: run loop and re-exports of the render package API."""
+
 from __future__ import annotations
 
 import inspect
@@ -9,9 +11,7 @@ from contextlib import AbstractContextManager
 from typing import Any
 
 from trip_object_store import ObjectStore, build_object_store
-from trip_telemetry import (
-    summit_names_loader,
-)
+from trip_telemetry import summit_names_loader
 from trip_telemetry.operational_events import (
     record_cost_event,
     record_render_outcome,
@@ -25,9 +25,7 @@ from trip_worker.encoder import (
     verify_mp4_output,
 )
 from trip_worker.logging_setup import configure_logging
-from trip_worker.manifest import (
-    build_render_manifest,
-)
+from trip_worker.manifest import build_render_manifest
 from trip_worker.render.chunks import (
     _process_claimed_chunk,
     process_claimed_chunk,
