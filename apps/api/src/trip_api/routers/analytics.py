@@ -55,17 +55,13 @@ def _query_gold_countries_and_stages(
         con = duckdb.connect(str(gold_db_path), read_only=True)
         if not gold_schema_supported(con, gold_db_path):
             return set(), set()
-        params: list[object] = [project_ids]
-        stage_filter = ""
-        if stage_ids is not None:
-            stage_filter = "AND list_contains(CAST(? AS VARCHAR[]), stage_id) "
-            params.append(stage_ids)
         rows = con.execute(
             "SELECT DISTINCT primary_country FROM mart_stage_geo_context "
             "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-            f"{stage_filter}"
+            "AND (CAST(? AS VARCHAR[]) IS NULL "
+            "OR list_contains(CAST(? AS VARCHAR[]), stage_id)) "
             "AND primary_country IS NOT NULL",
-            params,
+            [project_ids, stage_ids, stage_ids],
         ).fetchall()
         for row in rows:
             val = str(row[0]).strip()
@@ -74,8 +70,9 @@ def _query_gold_countries_and_stages(
         srows = con.execute(
             "SELECT DISTINCT stage_id FROM mart_stage_summary "
             "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-            f"{stage_filter}".rstrip(),
-            params,
+            "AND (CAST(? AS VARCHAR[]) IS NULL "
+            "OR list_contains(CAST(? AS VARCHAR[]), stage_id))",
+            [project_ids, stage_ids, stage_ids],
         ).fetchall()
         for row in srows:
             gold_stage_ids.add(str(row[0]))
@@ -104,14 +101,6 @@ def _query_gold_heatmap_cells(
         con = duckdb.connect(str(gold_db_path), read_only=True)
         if not gold_schema_supported(con, gold_db_path):
             return []
-        params: list[object] = [project_ids]
-        filters = ""
-        if stage_ids is not None:
-            filters += "AND list_contains(CAST(? AS VARCHAR[]), stage_id) "
-            params.append(stage_ids)
-        if year is not None:
-            filters += "AND year = CAST(? AS INTEGER) "
-            params.append(year)
         rows = con.execute(
             "SELECT h3_index, "
             "COALESCE("
@@ -126,9 +115,11 @@ def _query_gold_heatmap_cells(
             "COUNT(DISTINCT stage_id) AS stage_count "
             "FROM mart_spatial_coverage_h3 "
             "WHERE list_contains(CAST(? AS VARCHAR[]), trip_id) "
-            f"{filters}"
+            "AND (CAST(? AS VARCHAR[]) IS NULL "
+            "OR list_contains(CAST(? AS VARCHAR[]), stage_id)) "
+            "AND (CAST(? AS INTEGER) IS NULL OR year = CAST(? AS INTEGER)) "
             "GROUP BY h3_index ORDER BY point_count DESC LIMIT 5000",
-            params,
+            [project_ids, stage_ids, stage_ids, year, year],
         ).fetchall()
         for row in rows:
             cells.append(
