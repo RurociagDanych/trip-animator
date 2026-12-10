@@ -1,8 +1,10 @@
 /** Public type definitions for the stage layout solver. */
-import {
-  type ClimbCategory,
-  type PhotoCardStyle,
-} from "../../api/types";
+import type { ClimbCategory, PhotoCardStyle, RenderSpecV2 } from "../../api/types";
+import type {
+  ClimbProgressMarker,
+  EvaluatedTimelineState,
+  TimelineStage,
+} from "../timeline";
 
 export interface ClimbCalloutTarget {
   id: string;
@@ -83,4 +85,28 @@ export interface StageLayoutSolution {
   mapCreditRect: Rect | null;
   fitPadding: ViewportPadding;
   followPadding: ViewportPadding;
+}
+
+export interface SolveStageLayoutInput {
+  stages: readonly TimelineStage[];
+  spec: RenderSpecV2;
+  evaluated: EvaluatedTimelineState;
+  viewportW: number;
+  viewportH: number;
+  isPreview: boolean;
+  hasActivePhoto: boolean;
+  hasActiveChapterCard?: boolean;
+  hasActiveFinalePoster?: boolean;
+  climbCalloutTargets?: readonly ClimbCalloutTarget[];
+  climbMarkers?: readonly ClimbProgressMarker[];
+  followCamera?: {
+    center: [number, number];
+    zoom: number;
+    pitch: number;
+    bearing: number;
+    opticalScale?: number;
+  };
+  markerScreen?: { x: number; y: number } | null;
+  travelDurationS?: number;
+  mapCredits?: readonly string[];
 }

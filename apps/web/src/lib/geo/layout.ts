@@ -1,16 +1,10 @@
 import {
   type PhotoCardPosition,
   type PhotoCardStyle,
-  type RenderSpecV2,
   resolveClimbCalloutScale,
   resolvePhotoCardPosition,
   resolvePhotoCardScale,
 } from "../api/types";
-import {
-  type ClimbProgressMarker,
-  type EvaluatedTimelineState,
-  type TimelineStage,
-} from "./timeline";
 import {
   CATEGORY_RANK,
   CLIMB_CALLOUT_MIN_W,
@@ -53,15 +47,6 @@ import {
   segmentsProperlyIntersect,
 } from "./layout/geometry";
 import {
-  type ClimbCalloutSlot,
-  type ClimbCalloutTarget,
-  type HudPlacement,
-  type HudSlotId,
-  type Rect,
-  type StageLayoutSolution,
-  type ViewportPadding,
-} from "./layout/types";
-import {
   clampViewportPadding,
   getSlotOrderForPreferred,
   placeWatermark,
@@ -70,6 +55,16 @@ import {
   slotToPanelPosition,
   slotToRect,
 } from "./layout/slots";
+import {
+  type ClimbCalloutSlot,
+  type ClimbCalloutTarget,
+  type HudPlacement,
+  type HudSlotId,
+  type Rect,
+  type SolveStageLayoutInput,
+  type StageLayoutSolution,
+  type ViewportPadding,
+} from "./layout/types";
 
 export type {
   ClimbCalloutSlot,
@@ -79,6 +74,7 @@ export type {
   HudSlotId,
   Rect,
   ScreenProjection,
+  SolveStageLayoutInput,
   StageLayoutSolution,
   ViewportPadding,
 } from "./layout/types";
@@ -123,30 +119,6 @@ export {
 export {
   clampFitTrackPadding,
 } from "./layout/slots";
-
-export interface SolveStageLayoutInput {
-  stages: readonly TimelineStage[];
-  spec: RenderSpecV2;
-  evaluated: EvaluatedTimelineState;
-  viewportW: number;
-  viewportH: number;
-  isPreview: boolean;
-  hasActivePhoto: boolean;
-  hasActiveChapterCard?: boolean;
-  hasActiveFinalePoster?: boolean;
-  climbCalloutTargets?: readonly ClimbCalloutTarget[];
-  climbMarkers?: readonly ClimbProgressMarker[];
-  followCamera?: {
-    center: [number, number];
-    zoom: number;
-    pitch: number;
-    bearing: number;
-    opticalScale?: number;
-  };
-  markerScreen?: { x: number; y: number } | null;
-  travelDurationS?: number;
-  mapCredits?: readonly string[];
-}
 
 export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolution {
   const {
@@ -1442,4 +1414,3 @@ export function solveStageLayout(input: SolveStageLayoutInput): StageLayoutSolut
     followPadding,
   };
 }
-
