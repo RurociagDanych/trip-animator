@@ -387,11 +387,19 @@ def _detect_splits(
     return splits
 
 
-def _suggest_dwell_icon(started_at: datetime | None, duration_s: float) -> TransitionIcon:
+def _solar_hour_offset(lon: float) -> int:
+    """Whole-hour offset of the local solar time at `lon`, rounding half away from zero."""
+    return int(math.copysign(math.floor(abs(lon) / 15.0 + 0.5), lon))
+
+
+def _suggest_dwell_icon(
+    started_at: datetime | None, duration_s: float, lon: float
+) -> TransitionIcon:
+    """Suggest a transition icon for a dwell from its duration and its local solar start hour."""
     if duration_s >= 4.0 * 3600.0:
         return "tent"
     if duration_s >= 1800.0 and started_at is not None:
-        hour = started_at.hour
+        hour = (started_at.hour + _solar_hour_offset(lon)) % 24
         if 11 <= hour <= 14 or 18 <= hour <= 21:
             return "meal"
     return "coffee"
@@ -446,7 +454,7 @@ def _detect_dwell_stops(
                 started_at_utc=started_dt,
                 ended_at_utc=ended_dt,
                 duration_s=round(dur_s, 1),
-                suggested_icon=_suggest_dwell_icon(started_dt, dur_s),
+                suggested_icon=_suggest_dwell_icon(started_dt, dur_s, c_lon),
             )
         )
 
