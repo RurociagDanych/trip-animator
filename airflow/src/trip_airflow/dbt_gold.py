@@ -26,7 +26,7 @@ from trip_telemetry import (
     run_dbt_gold_build,
     summit_names_loader,
 )
-from trip_telemetry.duckdb_queries import _resolve_dbt_project_dir
+from trip_telemetry.duckdb_queries import resolve_dbt_project_dir
 
 from trip_airflow.runtime import resolve_gold_output_dir
 
@@ -272,7 +272,7 @@ def _seeded_db_problem(db_path: Path) -> str | None:
 
 def _dbt_gold_schema_version(dbt_project_dir: Path | None) -> int:
     """Return the `gold_schema_version` var of the dbt project the build runs."""
-    project_file = _resolve_dbt_project_dir(dbt_project_dir) / "dbt_project.yml"
+    project_file = resolve_dbt_project_dir(dbt_project_dir) / "dbt_project.yml"
     match = _SCHEMA_VERSION_VAR.search(project_file.read_text(encoding="utf-8"))
     if match is None:
         raise ValueError(f"{project_file} does not define the gold_schema_version var")
