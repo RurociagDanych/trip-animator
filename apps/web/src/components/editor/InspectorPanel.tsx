@@ -39,9 +39,6 @@ import {
   CLIMB_CALLOUT_SCALE_MIN,
   CLIMB_CALLOUT_SCALE_STEP,
   MAX_STATISTICS_PANELS,
-  OVERLAY_SCALE_MAX,
-  OVERLAY_SCALE_MIN,
-  OVERLAY_SCALE_STEP,
   createDefaultStatisticsPanelConfig,
   isWeatherStatisticMetric,
   panelCanHoldElevationChart,
@@ -52,6 +49,7 @@ import { generateDirectorKeyframes } from "../../lib/geo/director";
 import { type MarkedTrailsAvailability, toggleMarkedTrailType } from "../../lib/geo/marked-trails";
 import type { WeatherSyncViewState } from "../../lib/query/useWeatherSync";
 import type { InspectorSection } from "../../lib/state/editor-store";
+import { OverlayScaleSlider } from "./inspector/OverlayScaleSlider";
 import { ExportPanel } from "./ExportPanel";
 import type { LocalExportSource } from "./LocalExportControls";
 import { WeatherStatusLine } from "./WeatherStatusLine";
@@ -457,38 +455,10 @@ function StatisticsPanelSection({
   );
 }
 
-interface OverlayScaleSliderProps {
-  label: string;
-  caption?: string;
-  value: number;
-  onChange: (value: number) => void;
-}
-
 const CHAPTER_CARD_POSITIONS: { id: ChapterCardPosition; label: string }[] = [
   { id: "top", label: "Top" },
   { id: "bottom", label: "Bottom" },
 ];
-
-function OverlayScaleSlider({ label, caption = "Scale", value, onChange }: OverlayScaleSliderProps) {
-  return (
-    <label className="block space-y-1 rounded-md border border-border/70 bg-canvas/50 p-2.5">
-      <div className="flex justify-between text-ink-muted">
-        <span>{caption}</span>
-        <span className="tabular-telemetry text-ink">{value.toFixed(1)}×</span>
-      </div>
-      <input
-        type="range"
-        aria-label={label}
-        min={OVERLAY_SCALE_MIN}
-        max={OVERLAY_SCALE_MAX}
-        step={OVERLAY_SCALE_STEP}
-        value={value}
-        onChange={(e) => onChange(Number(e.currentTarget.value))}
-        className="w-full accent-sky-accent"
-      />
-    </label>
-  );
-}
 
 export function InspectorPanel({
   projectId,
