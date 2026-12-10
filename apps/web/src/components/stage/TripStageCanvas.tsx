@@ -17,17 +17,8 @@ import {
   usesWeatherMetric,
 } from "../../lib/api/types";
 import {
-  computeCameraFrame,
-  evaluateStageCameraFocus,
   is3dCameraActive,
-  smoothstep01,
 } from "../../lib/geo/camera";
-import {
-  formatElevation,
-  fitResolutionPreset,
-  frameInteriorSize,
-  parseResolutionPreset,
-} from "../../lib/geo/format";
 import { buildElevationProfile } from "../../lib/geo/elevation-profile";
 import {
   clampFitTrackPadding,
@@ -36,7 +27,6 @@ import {
   projectLngLatToScreen,
   solveStageLayout,
   scaleViewportPadding,
-  type ClimbCalloutTarget,
   creditStripRows,
 } from "../../lib/geo/layout";
 import {
@@ -53,7 +43,6 @@ import {
   type PhotoPinDatum,
   buildElevationCurtainData,
   buildMapLibreInitOptions,
-  computeMapPixelRatio,
   mapStyleKey,
   resolveMarkedTrailsOverlay,
   resolveTerrainReliefOverlay,
@@ -72,21 +61,16 @@ import {
 } from "../../lib/geo/marked-trails";
 import {
   computeJourneyDurationS,
-  progressRatioToTimeRatio,
-  progressToJourneyTimeS,
   type ActivePhotoDisplay,
   type MatchedPhoto,
 } from "../../lib/geo/photos";
 import {
   createSettlementLabelController,
-  pickSettlementDetailZoom,
   resolveSettlementLabelMode,
   type SettlementLabelController,
 } from "../../lib/geo/settlement-labels";
 import {
-  computeAdaptiveFollowCamera,
   evaluateTimeline,
-  mapClimbsToTimelineProgress,
   type ClimbProgressMarker,
   type TimelineStage,
   type VisiblePathSegment,
@@ -110,6 +94,11 @@ import { type CanvasGeometryStatus, type TripTotals, type FitCameraSnapshot, typ
 import { readMapCameraSnapshot } from "./canvas/camera-snapshot";
 import { preloadAndDecodeImages } from "./canvas/photo-preload";
 import { FrameLayer } from "./canvas/FrameLayer";
+import { useFitCameraOverlays } from "./canvas/useFitCameraOverlays";
+import { useCameraZoomModel } from "./canvas/useCameraZoomModel";
+import { useClimbCallouts } from "./canvas/useClimbCallouts";
+import { useSettlementDetailZoom } from "./canvas/useSettlementDetailZoom";
+import { useStageViewport } from "./canvas/useStageViewport";
 import { PinModeBanner } from "./canvas/PinModeBanner";
 import { ProjectedMarkersLayer } from "./canvas/ProjectedMarkersLayer";
 import { GeometryStatusBanners } from "./canvas/GeometryStatusBanners";
@@ -185,7 +174,7 @@ export function TripStageCanvas({
   const shellRef = useRef<HTMLDivElement | null>(null);
   const creditStripPxRef = useRef(MAP_CREDIT_STRIP_PX);
   const measureFitRef = useRef<(() => void) | null>(null);
-  const [dockWidth, setDockWidth] = useState<number | null>(null);
+  const { viewportSize, overlayScale, dockWidth, frameSize, containerFit, reserveCreditStrip } = useStageViewport({ spec, renderMode, exactSize, wrapperRef, shellRef, creditStripPxRef, measureFitRef });
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<MapLibreMap | null>(null);
   const overlayRef = useRef<MapboxOverlay | null>(null);
@@ -202,86 +191,6 @@ export function TripStageCanvas({
   const [webglAvailable] = useState<boolean>(() => isWebGlSupported());
   const [fitCamera, setFitCamera] = useState<FitCameraSnapshot | null>(null);
   const [manualCamera, setManualCamera] = useState<ManualCameraState | null>(null);
-  const [observedSize, setObservedSize] = useState<{ width: number; height: number } | null>(null);
-  const [containerFit, setContainerFit] = useState<{ width: number; height: number } | null>(null);
-
-  const fallbackResolution = useMemo(() => parseResolutionPreset(spec.resolution), [spec.resolution]);
-  const viewportSize = useMemo(() => {
-    if (renderMode === "deterministic" && exactSize) {
-      return exactSize;
-    }
-    if (observedSize && observedSize.width > 0 && observedSize.height > 0) {
-      return observedSize;
-    }
-    const aspect = fallbackResolution.width / Math.max(1, fallbackResolution.height);
-    const width = 960;
-    const height = Math.round(width / aspect);
-    return { width, height };
-  }, [renderMode, exactSize, observedSize, fallbackResolution]);
-
-  const frameSize = useMemo(
-    () => (renderMode === "deterministic" && exactSize ? exactSize : fallbackResolution),
-    [renderMode, exactSize, fallbackResolution],
-  );
-  const overlayScale = viewportSize.width / Math.max(1, frameSize.width);
-  const reserveCreditStrip = renderMode === "interactive";
-
-  useLayoutEffect(() => {
-    if (renderMode === "deterministic" && exactSize) {
-      return;
-    }
-    const el = wrapperRef.current;
-    if (!el || typeof ResizeObserver === "undefined") {
-      return;
-    }
-    const measure = () => {
-      const parent = (reserveCreditStrip ? shellRef.current : el)?.parentElement ?? null;
-      const parentStyle = parent ? window.getComputedStyle(parent) : null;
-      const available = parent && parentStyle
-        ? {
-            width: parent.clientWidth - (Number.parseFloat(parentStyle.paddingLeft) || 0) - (Number.parseFloat(parentStyle.paddingRight) || 0),
-            height:
-              parent.clientHeight -
-              (Number.parseFloat(parentStyle.paddingTop) || 0) -
-              (Number.parseFloat(parentStyle.paddingBottom) || 0) -
-              (reserveCreditStrip ? creditStripPxRef.current : 0),
-          }
-        : null;
-      if (available) setDockWidth(available.width);
-      const fit = available ? fitResolutionPreset(spec.resolution, available) : null;
-      setContainerFit((prev) =>
-        fit && (!prev || prev.width !== fit.width || prev.height !== fit.height) ? fit : prev,
-      );
-      if (fit) {
-        const frameStyle = window.getComputedStyle(el);
-        const border = {
-          width: (Number.parseFloat(frameStyle.borderLeftWidth) || 0) + (Number.parseFloat(frameStyle.borderRightWidth) || 0),
-          height: (Number.parseFloat(frameStyle.borderTopWidth) || 0) + (Number.parseFloat(frameStyle.borderBottomWidth) || 0),
-        };
-        const interior = frameInteriorSize(fit, border);
-        setObservedSize((prev) =>
-          prev && prev.width === interior.width && prev.height === interior.height ? prev : interior,
-        );
-      } else if (el.clientWidth > 0 && el.clientHeight > 0) {
-        const next = { width: el.clientWidth, height: el.clientHeight };
-        setObservedSize((prev) =>
-          prev && prev.width === next.width && prev.height === next.height ? prev : next,
-        );
-      }
-    };
-    const observer = new ResizeObserver(measure);
-    observer.observe(el);
-    const dock = (reserveCreditStrip ? shellRef.current : el)?.parentElement;
-    if (dock) {
-      observer.observe(dock);
-    }
-    measureFitRef.current = measure;
-    measure();
-    return () => {
-      measureFitRef.current = null;
-      observer.disconnect();
-    };
-  }, [renderMode, exactSize, spec.resolution, reserveCreditStrip]);
 
   const isCinematicStop = spec.photo_card_style === "cinematic_stop";
   const journeyDurationS = useMemo(
@@ -306,149 +215,9 @@ export function TripStageCanvas({
   const needsUniformLabels =
     spec.settlement_label_mode === "uniform" ||
     stages.some(({ id }) => spec.stage_settlement_label_modes[id] === "uniform");
-  const settlementDetailZoom = useMemo(() => {
-    if (!needsUniformLabels || stages.length === 0) {
-      return pickSettlementDetailZoom();
-    }
-    if (spec.camera_mode === "follow-marker") {
-      const zooms = [0.1, 0.3, 0.5, 0.7, 0.9]
-        .map(
-          (p) =>
-            computeAdaptiveFollowCamera(stages, spec, p, {
-              viewportWidth: viewportSize.width,
-              viewportHeight: viewportSize.height,
-              durationS: journeyDurationS,
-              travelDurationS,
-              isPreview,
-            }).baseZoom,
-        )
-        .filter(Number.isFinite)
-        .sort((a, b) => a - b);
-      const medianZoom = zooms[Math.floor(zooms.length / 2)];
-      return pickSettlementDetailZoom(medianZoom);
-    }
-    let minLon = Infinity;
-    let maxLon = -Infinity;
-    let minLat = Infinity;
-    let maxLat = -Infinity;
-    for (const stage of stages) {
-      for (const point of stage.points) {
-        if (!Number.isFinite(point.lon) || !Number.isFinite(point.lat)) continue;
-        if (point.lon < minLon) minLon = point.lon;
-        if (point.lon > maxLon) maxLon = point.lon;
-        if (point.lat < minLat) minLat = point.lat;
-        if (point.lat > maxLat) maxLat = point.lat;
-      }
-    }
-    if (!Number.isFinite(minLon)) {
-      return pickSettlementDetailZoom();
-    }
-    const maxSpan = Math.max(maxLon - minLon, maxLat - minLat, 0.005);
-    return pickSettlementDetailZoom(Math.log2(360 / maxSpan) - 1);
-  }, [
-    needsUniformLabels,
-    stages,
-    spec,
-    viewportSize.width,
-    viewportSize.height,
-    journeyDurationS,
-    travelDurationS,
-    isPreview,
-  ]);
+  const { settlementDetailZoom } = useSettlementDetailZoom({ needsUniformLabels, stages, spec, viewportSize, journeyDurationS, travelDurationS, isPreview });
 
-  const mappedClimbs = useMemo(
-    () => mapClimbsToTimelineProgress(climbs, stages, spec, evaluated.progressRatio),
-    [climbs, stages, spec, evaluated.progressRatio],
-  );
-
-  const reachedClimbs = useMemo(() => {
-    if (!spec.show_climb_callouts) return [];
-    return mappedClimbs.filter(
-      (c) => spec.visibility_mode === "full" || c.reached,
-    );
-  }, [spec.show_climb_callouts, spec.visibility_mode, mappedClimbs]);
-
-  const { activeClimbs, climbOpacityById, climbFadingOutIds } = useMemo(() => {
-    const opacities = new Map<string, number>();
-    const fadingOut = new Set<string>();
-    if (!spec.show_climb_callouts || reachedClimbs.length === 0) {
-      return {
-        activeClimbs: [] as ClimbProgressMarker[],
-        climbOpacityById: opacities,
-        climbFadingOutIds: fadingOut,
-      };
-    }
-    const dur = Number.isFinite(spec.climb_callout_duration_s)
-      ? spec.climb_callout_duration_s
-      : 4.0;
-    if (dur <= 0) {
-      for (const c of reachedClimbs) {
-        opacities.set(c.id, 1);
-      }
-      return { activeClimbs: reachedClimbs, climbOpacityById: opacities, climbFadingOutIds: fadingOut };
-    }
-
-    const totalDurationS =
-      typeof durationS === "number" && Number.isFinite(durationS) && durationS > 0
-        ? durationS
-        : spec.duration_seconds;
-    const effectivePreview = isPreview || spec.is_preview;
-    const toActiveTimeS = (p: number) => {
-      const clampedP = Math.min(1 - 1e-6, Math.max(1e-6, Number.isFinite(p) ? p : 0));
-      if (isCinematicStop) {
-        return progressToJourneyTimeS(spec, stages, clampedP, effectivePreview);
-      }
-      return (
-        progressRatioToTimeRatio(
-          matchedPhotos,
-          spec,
-          clampedP,
-          totalDurationS,
-          effectivePreview,
-          stages,
-        ) * totalDurationS
-      );
-    };
-
-    const currentTimeS = toActiveTimeS(evaluated.progressRatio);
-    const fadeIn = Math.min(0.25, dur * 0.25);
-    const fadeOut = Math.min(0.45, dur * 0.35);
-    const visible: ClimbProgressMarker[] = [];
-
-    for (const climb of reachedClimbs) {
-      if (!climb.reached) {
-        continue;
-      }
-      const summitTimeS = toActiveTimeS(climb.summitProgress);
-      const elapsed = currentTimeS - summitTimeS;
-      if (elapsed < -1e-6 || elapsed > dur) {
-        continue;
-      }
-      const clampedElapsed = Math.max(0, elapsed);
-      let opacity = 1;
-      if (fadeIn > 1e-6 && clampedElapsed < fadeIn) {
-        opacity = 0.25 + 0.75 * smoothstep01(clampedElapsed / fadeIn);
-      } else if (fadeOut > 1e-6 && clampedElapsed > dur - fadeOut) {
-        opacity = smoothstep01((dur - clampedElapsed) / fadeOut);
-        fadingOut.add(climb.id);
-      }
-      if (opacity > 0.01) {
-        visible.push(climb);
-        opacities.set(climb.id, opacity);
-      }
-    }
-    return { activeClimbs: visible, climbOpacityById: opacities, climbFadingOutIds: fadingOut };
-  }, [
-    spec,
-    reachedClimbs,
-    durationS,
-    isPreview,
-    isCinematicStop,
-    matchedPhotos,
-    stages,
-    evaluated.progressRatio,
-  ]);
-
+  const { activeClimbs, reachedClimbs, climbOpacityById, climbFadingOutIds } = useClimbCallouts({ climbs, stages, spec, evaluated, durationS, isPreview, isCinematicStop, matchedPhotos });
   const hasActiveChapterCard = Boolean(
     spec.show_chapter_cards && evaluated.chapterCard && evaluated.chapterCard.opacity > 0.01,
   );
@@ -456,239 +225,8 @@ export function TripStageCanvas({
     spec.show_finale_poster && evaluated.progressRatio >= 0.999 && stages.length > 0,
   );
 
-  const stageFocus = useMemo(
-    () => evaluateStageCameraFocus(stages, spec, evaluated.progressRatio),
-    [stages, spec, evaluated.progressRatio],
-  );
-
-  const adaptiveFollow = useMemo(
-    () =>
-      spec.camera_mode === "follow-marker" ||
-      (stageFocus.focusWeight > 0 && stageFocus.targetZoom !== null)
-        ? computeAdaptiveFollowCamera(stages, spec, evaluated.progressRatio, {
-            viewportWidth: viewportSize.width,
-            viewportHeight: viewportSize.height,
-            durationS: journeyDurationS,
-            travelDurationS,
-            isPreview,
-            bounds: evaluated.bounds,
-          })
-        : null,
-    [
-      spec,
-      stages,
-      evaluated.progressRatio,
-      evaluated.bounds,
-      stageFocus.focusWeight,
-      stageFocus.targetZoom,
-      viewportSize.width,
-      viewportSize.height,
-      journeyDurationS,
-      travelDurationS,
-      isPreview,
-    ],
-  );
-
-  const cameraFrame = useMemo(
-    () =>
-      computeCameraFrame(
-        spec,
-        evaluated,
-        adaptiveFollow
-          ? {
-              courseBearingDeg: adaptiveFollow.courseBearingDeg,
-              velocityMps: adaptiveFollow.velocityMps,
-            }
-          : undefined,
-      ),
-    [spec, evaluated, adaptiveFollow],
-  );
-
-  const keyframeZoomOffset = Number.isFinite(cameraFrame.zoomOffset) ? cameraFrame.zoomOffset! : 0;
-  const keyframedBaseZoom = adaptiveFollow
-    ? Math.min(18, Math.max(3, adaptiveFollow.baseZoom + keyframeZoomOffset))
-    : null;
-  const hasStageZoomOverride = stageFocus.focusWeight > 0 && stageFocus.targetZoom !== null;
-  const mapFollowZoom =
-    keyframedBaseZoom !== null
-      ? hasStageZoomOverride
-        ? Math.min(
-            18,
-            Math.max(
-              3,
-              keyframedBaseZoom +
-                (stageFocus.targetZoom! - keyframedBaseZoom) * stageFocus.focusWeight,
-            ),
-          )
-        : keyframedBaseZoom
-      : null;
-  const rawOpticalDeltaZ = adaptiveFollow
-    ? Math.log2(Math.max(1, adaptiveFollow.opticalScale))
-    : 0;
-  const attenuatedOpticalDeltaZ = hasStageZoomOverride
-    ? rawOpticalDeltaZ * (1 - stageFocus.focusWeight)
-    : rawOpticalDeltaZ;
-  const followOpticalDeltaZ =
-    spec.camera_mode === "follow-marker" && mapFollowZoom !== null
-      ? Math.min(attenuatedOpticalDeltaZ, Math.max(0, 18 - mapFollowZoom))
-      : 0;
-  const opticalScale = followOpticalDeltaZ > 1e-6 ? Math.pow(2, followOpticalDeltaZ) : 1;
-  const effectiveFollowZoom =
-    mapFollowZoom !== null ? Math.min(18, mapFollowZoom + followOpticalDeltaZ) : null;
-
-  const opticalZoomEnabled =
-    spec.camera_mode === "follow-marker" && spec.follow_zoom_mode === "adaptive";
-  const targetMapPixelRatio = useMemo(
-    () =>
-      computeMapPixelRatio({
-        viewportWidth: viewportSize.width,
-        viewportHeight: viewportSize.height,
-        renderMode,
-        opticalZoomEnabled,
-      }),
-    [viewportSize.width, viewportSize.height, renderMode, opticalZoomEnabled],
-  );
-
-  const effectiveFollowCenter = useMemo<[number, number]>(() => {
-    if (!adaptiveFollow) {
-      return evaluated.markerPosition;
-    }
-    if (
-      stageFocus.focusWeight > 0 &&
-      stageFocus.targetZoom !== null &&
-      Number.isFinite(evaluated.markerPosition[0]) &&
-      Number.isFinite(evaluated.markerPosition[1]) &&
-      Math.abs(evaluated.markerPosition[1]) <= 90
-    ) {
-      const w = stageFocus.focusWeight;
-      return [
-        adaptiveFollow.center[0] + (evaluated.markerPosition[0] - adaptiveFollow.center[0]) * w,
-        adaptiveFollow.center[1] + (evaluated.markerPosition[1] - adaptiveFollow.center[1]) * w,
-      ];
-    }
-    return adaptiveFollow.center;
-  }, [adaptiveFollow, evaluated.markerPosition, stageFocus.focusWeight, stageFocus.targetZoom]);
-
-  const blendedFitCamera = useMemo<ProjectedCameraSnapshot | null>(() => {
-    if (spec.camera_mode !== "fit-track" || !fitCamera) {
-      return null;
-    }
-    if (
-      stageFocus.focusWeight > 1e-4 &&
-      stageFocus.targetZoom !== null &&
-      Number.isFinite(evaluated.markerPosition[0]) &&
-      Number.isFinite(evaluated.markerPosition[1]) &&
-      Math.abs(evaluated.markerPosition[1]) <= 90
-    ) {
-      const w = stageFocus.focusWeight;
-      return {
-        center: [
-          fitCamera.center[0] + (evaluated.markerPosition[0] - fitCamera.center[0]) * w,
-          fitCamera.center[1] + (evaluated.markerPosition[1] - fitCamera.center[1]) * w,
-        ],
-        zoom: Math.min(18, Math.max(2, fitCamera.zoom + (stageFocus.targetZoom - fitCamera.zoom) * w)),
-        pitch: cameraFrame.pitch,
-        bearing: cameraFrame.bearing,
-      };
-    }
-    return {
-      center: fitCamera.center,
-      zoom: fitCamera.zoom,
-      pitch: fitCamera.pitch,
-      bearing: fitCamera.bearing,
-    };
-  }, [
-    spec.camera_mode,
-    fitCamera,
-    stageFocus.focusWeight,
-    stageFocus.targetZoom,
-    evaluated.markerPosition,
-    cameraFrame.pitch,
-    cameraFrame.bearing,
-  ]);
-
-  const fitClimbTargets = useMemo(() => {
-    if (
-      spec.camera_mode !== "fit-track" ||
-      spec.show_climb_callouts === false ||
-      !blendedFitCamera ||
-      activeClimbs.length === 0
-    ) {
-      return undefined;
-    }
-    const targets: ClimbCalloutTarget[] = [];
-    for (const climb of activeClimbs) {
-      if (
-        !climb.summitName ||
-        !Number.isFinite(climb.summitPosition[0]) ||
-        !Number.isFinite(climb.summitPosition[1]) ||
-        Math.abs(climb.summitPosition[1]) > 90
-      ) {
-        continue;
-      }
-      const scr = projectLngLatToScreen(
-        climb.summitPosition,
-        blendedFitCamera.center,
-        blendedFitCamera.zoom,
-        blendedFitCamera.pitch,
-        blendedFitCamera.bearing,
-        viewportSize.width,
-        viewportSize.height,
-      );
-      if (scr.visible) {
-        targets.push({
-          id: climb.id,
-          screenX: scr.x / overlayScale,
-          screenY: scr.y / overlayScale,
-          summitName: climb.summitName,
-          elevLabel: formatElevation(climb.summitElevM, spec.units),
-          category: climb.category,
-        });
-      }
-    }
-    return targets.length > 0 ? targets : undefined;
-  }, [
-    spec.camera_mode,
-    spec.show_climb_callouts,
-    spec.units,
-    blendedFitCamera,
-    activeClimbs,
-    viewportSize.width,
-    viewportSize.height,
-    overlayScale,
-  ]);
-
-  const fitMarkerScreen = useMemo<{ x: number; y: number } | null>(() => {
-    if (
-      spec.camera_mode !== "fit-track" ||
-      !blendedFitCamera ||
-      !evaluated.activeStage ||
-      !Number.isFinite(evaluated.markerPosition[0]) ||
-      !Number.isFinite(evaluated.markerPosition[1]) ||
-      Math.abs(evaluated.markerPosition[1]) > 90
-    ) {
-      return null;
-    }
-    const scr = projectLngLatToScreen(
-      evaluated.markerPosition,
-      blendedFitCamera.center,
-      blendedFitCamera.zoom,
-      blendedFitCamera.pitch,
-      blendedFitCamera.bearing,
-      viewportSize.width,
-      viewportSize.height,
-    );
-    return scr.visible ? { x: scr.x / overlayScale, y: scr.y / overlayScale } : null;
-  }, [
-    spec.camera_mode,
-    blendedFitCamera,
-    evaluated.activeStage,
-    evaluated.markerPosition,
-    viewportSize.width,
-    viewportSize.height,
-    overlayScale,
-  ]);
-
+  const { stageFocus, cameraFrame, adaptiveFollow, effectiveFollowCenter, mapFollowZoom, opticalScale, keyframeZoomOffset, targetMapPixelRatio, effectiveFollowZoom } = useCameraZoomModel({ stages, spec, evaluated, viewportSize, journeyDurationS, travelDurationS, isPreview, renderMode });
+  const { fitClimbTargets, fitMarkerScreen, blendedFitCamera } = useFitCameraOverlays({ spec, fitCamera, stageFocus, evaluated, cameraFrame, activeClimbs, viewportSize, overlayScale });
   const markedTrailTypesKey = (spec.marked_trail_types ?? []).join(",");
   const markedTrailsPmtilesUrl = markedTrailsBuild?.pmtilesUrl ?? null;
   const markedTrailsOverlay = useMemo<MarkedTrailsStyleOverlay>(
