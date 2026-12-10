@@ -154,7 +154,7 @@ Every variable in [`.env.example`](.env.example) belongs to a row below. Copy it
 | Apache Airflow 3 | `AIRFLOW_PORT`, `AIRFLOW_DB`, `AIRFLOW_FERNET_KEY`, `AIRFLOW_API_SECRET_KEY`, `AIRFLOW_JWT_SECRET`, `AIRFLOW_SIMPLE_AUTH_USERS`, `GOLD_OUTPUT_DIR` |
 | Docker Compose and reverse proxy | `DOMAIN`, `COMPOSE_ALLOWED_ORIGINS`, `CADDY_HTTP_PUBLISH`, `CADDY_HTTPS_PUBLISH` |
 
-Production settings (`APP_ENV=production`, `METRICS_TOKEN` (read by Compose but not listed in `.env.example`), secret overrides) are described in [docs/OPERATIONS.md](docs/OPERATIONS.md#docker-compose-deployment).
+Production settings (`APP_ENV=production`, `METRICS_TOKEN`, secret overrides) are described in [docs/OPERATIONS.md](docs/OPERATIONS.md#docker-compose-deployment).
 
 ## Testing
 
