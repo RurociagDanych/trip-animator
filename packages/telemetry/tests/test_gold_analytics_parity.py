@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -605,3 +606,45 @@ def test_dwell_model_handles_a_30k_point_stationary_island(tmp_path: Path, drift
     assert len(python) >= (9 if drifting else 1)
     assert drifting or len(python) == 1
     _assert_rows_close(dbt, python, label="island")
+
+
+def test_dwell_model_is_linear_on_a_jittery_stationary_island(tmp_path: Path) -> None:
+    rng = random.Random(7)  # noqa: S311 - seeded test data
+    pts = [
+        Pt(
+            0.0,
+            None,
+            ts_s=i * 200.0,
+            north_m=rng.uniform(-40.0, 40.0),
+            east_m=rng.uniform(-40.0, 40.0),
+            speed=0.1,
+            moving=False,
+        )
+        for i in range(10_000)
+    ]
+    paths = _write([Stage("jitter", pts)], tmp_path / "silver")
+
+    started = time.perf_counter()
+    result = run_dbt_gold_build(
+        tmp_path / "silver" / "*.parquet", tmp_path / "gold", timeout_seconds=600.0
+    )
+    build_s = time.perf_counter() - started
+
+    run_results = json.loads(
+        (Path(result["duckdb_path"]).parent / ".dbt_target" / "run_results.json").read_text()
+    )
+    model_s = next(
+        r["execution_time"]
+        for r in run_results["results"]
+        if r["unique_id"].endswith(".fct_dwell_stops")
+    )
+    print(f"jitter island: fct_dwell_stops {model_s:.2f}s, whole build {build_s:.2f}s")
+    assert model_s < 30.0
+
+    python = [
+        _dwell_key(d)
+        for d in extract_stage_highlights(paths["jitter"], stage_id="jitter").dwell_stops
+    ]
+    dbt = _dbt_dwells(Path(result["duckdb_path"])).get("jitter", [])
+    assert len(python) > 1000
+    _assert_rows_close(dbt, python, label="jitter")

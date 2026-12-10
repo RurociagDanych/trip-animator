@@ -40,62 +40,66 @@ dwell_points AS (
     FROM islands
     WHERE is_dwell
 ),
-anchors AS (
+walk AS (
     SELECT
-        trip_id,
-        stage_id,
-        island_grp,
-        MIN(rn) AS anchor_rn,
-        ARG_MIN(lat, rn) AS anchor_lat,
-        ARG_MIN(lon, rn) AS anchor_lon
-    FROM dwell_points
-    GROUP BY trip_id, stage_id, island_grp
+        p.trip_id,
+        p.stage_id,
+        p.island_grp,
+        p.rn,
+        p.rn AS anchor_rn,
+        p.lat AS anchor_lat,
+        p.lon AS anchor_lon,
+        p.lat,
+        p.lon,
+        p.ts_utc
+    FROM dwell_points AS p
+    QUALIFY ROW_NUMBER() OVER (
+        PARTITION BY p.trip_id, p.stage_id, p.island_grp ORDER BY p.rn
+    ) = 1
 
     UNION ALL
 
     SELECT
-        a.trip_id,
-        a.stage_id,
-        a.island_grp,
+        p.trip_id,
+        p.stage_id,
+        p.island_grp,
         p.rn,
+        CASE WHEN moved.is_far THEN p.rn ELSE w.anchor_rn END,
+        CASE WHEN moved.is_far THEN p.lat ELSE w.anchor_lat END,
+        CASE WHEN moved.is_far THEN p.lon ELSE w.anchor_lon END,
         p.lat,
-        p.lon
-    FROM anchors AS a
+        p.lon,
+        p.ts_utc
+    FROM walk AS w
     JOIN dwell_points AS p
-      ON p.trip_id = a.trip_id
-     AND p.stage_id = a.stage_id
-     AND p.island_grp = a.island_grp
-     AND p.rn > a.anchor_rn
-    WHERE 2.0 * {{ var("earth_radius_m") }} * ASIN(SQRT(LEAST(
-            POWER(SIN(RADIANS(p.lat - a.anchor_lat) / 2.0), 2)
-            + COS(RADIANS(a.anchor_lat)) * COS(RADIANS(p.lat))
-              * POWER(SIN(RADIANS(p.lon - a.anchor_lon) / 2.0), 2),
+      ON p.trip_id = w.trip_id
+     AND p.stage_id = w.stage_id
+     AND p.island_grp = w.island_grp
+     AND p.rn = w.rn + 1
+    CROSS JOIN LATERAL (
+        SELECT 2.0 * {{ var("earth_radius_m") }} * ASIN(SQRT(LEAST(
+            POWER(SIN(RADIANS(p.lat - w.anchor_lat) / 2.0), 2)
+            + COS(RADIANS(w.anchor_lat)) * COS(RADIANS(p.lat))
+              * POWER(SIN(RADIANS(p.lon - w.anchor_lon) / 2.0), 2),
             1.0
-        ))) > 30.0
-    QUALIFY ROW_NUMBER() OVER (
-        PARTITION BY a.trip_id, a.stage_id, a.island_grp ORDER BY p.rn
-    ) = 1
+        ))) > 30.0 AS is_far
+    ) AS moved
 ),
 clusters AS (
     SELECT
-        p.trip_id,
-        p.stage_id,
-        a.anchor_rn,
+        trip_id,
+        stage_id,
+        anchor_rn,
         COUNT(*) AS point_count,
-        AVG(p.lat)::DOUBLE AS lat,
-        AVG(p.lon)::DOUBLE AS lon,
-        ARG_MIN(p.ts_utc, p.rn) AS started_at_utc,
-        ARG_MAX(p.ts_utc, p.rn) AS ended_at_utc,
-        (EPOCH_US(ARG_MAX(p.ts_utc, p.rn)) - EPOCH_US(ARG_MIN(p.ts_utc, p.rn))) / 1000000.0 AS duration_s
-    FROM dwell_points AS p
-    ASOF JOIN anchors AS a
-      ON p.trip_id = a.trip_id
-     AND p.stage_id = a.stage_id
-     AND p.island_grp = a.island_grp
-     AND p.rn >= a.anchor_rn
-    GROUP BY p.trip_id, p.stage_id, a.island_grp, a.anchor_rn
+        AVG(lat)::DOUBLE AS lat,
+        AVG(lon)::DOUBLE AS lon,
+        ARG_MIN(ts_utc, rn) AS started_at_utc,
+        ARG_MAX(ts_utc, rn) AS ended_at_utc,
+        (EPOCH_US(ARG_MAX(ts_utc, rn)) - EPOCH_US(ARG_MIN(ts_utc, rn))) / 1000000.0 AS duration_s
+    FROM walk
+    GROUP BY trip_id, stage_id, island_grp, anchor_rn
     HAVING COUNT(*) >= 2
-       AND (EPOCH_US(ARG_MAX(p.ts_utc, p.rn)) - EPOCH_US(ARG_MIN(p.ts_utc, p.rn))) / 1000000.0 >= 180.0
+       AND (EPOCH_US(ARG_MAX(ts_utc, rn)) - EPOCH_US(ARG_MIN(ts_utc, rn))) / 1000000.0 >= 180.0
 ),
 local_hours AS (
     SELECT
