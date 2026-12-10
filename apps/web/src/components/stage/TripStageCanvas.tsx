@@ -1,20 +1,14 @@
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import {
   AlertTriangle,
-  BedDouble,
   Camera,
-  Coffee,
   Loader2,
   MapPin,
   Mountain,
   RefreshCw,
-  Tent,
-  TrainFront,
-  Utensils,
   X,
 } from "lucide-react";
 import maplibregl, { type Map as MapLibreMap } from "maplibre-gl";
-import { Protocol } from "pmtiles";
 import {
   useEffect,
   useImperativeHandle,
@@ -22,7 +16,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type ReactNode,
   type RefObject,
 } from "react";
 import {
@@ -30,7 +23,6 @@ import {
   type ClimbHighlightOut,
   type ManifestClimb,
   type RenderSpecV2,
-  type TransitionIcon,
   usesWeatherMetric,
 } from "../../lib/api/types";
 import {
@@ -58,7 +50,6 @@ import {
   solveStageLayout,
   scaleViewportPadding,
   type ClimbCalloutTarget,
-  type ViewportPadding,
   creditStripRows,
 } from "../../lib/geo/layout";
 import {
@@ -69,9 +60,6 @@ import {
   truncatePinLabel,
 } from "../../lib/geo/climb-names";
 import {
-  CONTOUR_SOURCE_ID,
-  HILLSHADE_SOURCE_ID,
-  TERRAIN_SOURCE_ID,
   type MarkedTrailsStyleOverlay,
   type TerrainReliefOverlay,
   buildDeckOverlayProps,
@@ -83,18 +71,15 @@ import {
   mapStyleKey,
   resolveMarkedTrailsOverlay,
   resolveTerrainReliefOverlay,
-  buildTerrariumDemSourceSpec,
   resolveMapStyleUrl,
   sanitizeMapStyle,
 } from "../../lib/geo/map-config";
 import {
-  CONTOUR_PROTOCOL_ID,
   buildContourTileUrl,
   buildSharedDemTileUrl,
   ensureTerrainContourProtocol,
 } from "../../lib/geo/contour-protocol";
 import {
-  MARKED_TRAILS_PMTILES_PROTOCOL,
   type MarkedTrailsBuild,
   isMarkedTrailsSourceError,
   markedTrailsDataDate,
@@ -117,51 +102,33 @@ import {
   evaluateTimeline,
   mapClimbsToTimelineProgress,
   type ClimbProgressMarker,
-  type EvaluatedTimelineState,
-  type StopMarker,
   type TimelineStage,
   type VisiblePathSegment,
 } from "../../lib/geo/timeline";
-import { ActivityIcon, ActivityMarkerBadge, ActivitySvgGroup } from "../icons";
+import { ActivityIcon, ActivityMarkerBadge } from "../icons";
 import { buildMapAttributionCredits } from "../../lib/geo/map-attribution";
 import { MapAttribution } from "./MapAttribution";
 import { MAP_CREDIT_STRIP_PX, MapCreditCaption } from "./MapCreditCaption";
 import { StatisticsHud } from "./StatisticsHud";
 import {
   addDeckOverlayControl,
-  asSkyCapable,
-  asTerrainCapable,
-  getInterleavedDeck,
   isMapPlacementSettled,
   markTerrainDepthDirty,
+  readLooseMapCenter,
   removeDeckOverlayControl,
 } from "./canvas/maplibre-internals";
+import { ensureMarkedTrailsProtocol, isOptionalTerrainSourceError, isWebGlSupported } from "./canvas/map-sources";
+import { TransitionGlyph } from "./canvas/TransitionGlyph";
+import { awaitNextAnimationFrames, isInterleavedDeckInitialized, syncInterleavedDeck, syncInterleavedDeckDrawingBuffer } from "./canvas/deck-sync";
+import { raceWithAbort, sync3dBuildingsAndSky, waitForAbortableTimeout, waitForMapEvent } from "./canvas/map-sync";
+import { SvgFallbackLayer } from "./canvas/SvgFallbackLayer";
+import { type FitCameraSnapshot, type ManualCameraState, type ProjectedCameraSnapshot, type ProjectedPhoto, type ProjectedPoint, type ProjectedStop } from "./canvas/types";
+import { readMapCameraSnapshot } from "./canvas/camera-snapshot";
+import { preloadAndDecodeImages } from "./canvas/photo-preload";
+import { FrameLayer } from "./canvas/FrameLayer";
 
-const BUILDINGS_LAYER_ID = "trip-3d-buildings";
 const EMPTY_MATCHED_PHOTOS: readonly MatchedPhoto[] = [];
 const EMPTY_CLIMBS: readonly (ClimbHighlightOut | ManifestClimb)[] = [];
-const OPTIONAL_TERRAIN_SOURCE_IDS = new Set<string>([
-  TERRAIN_SOURCE_ID,
-  HILLSHADE_SOURCE_ID,
-  CONTOUR_SOURCE_ID,
-]);
-
-function isOptionalTerrainSourceError(event: object): boolean {
-  const record = event as {
-    sourceId?: unknown;
-    error?: { message?: unknown; url?: unknown };
-  };
-  if (typeof record.sourceId === "string" && OPTIONAL_TERRAIN_SOURCE_IDS.has(record.sourceId)) {
-    return true;
-  }
-  const url = typeof record.error?.url === "string" ? record.error.url : "";
-  const message = typeof record.error?.message === "string" ? record.error.message : "";
-  const combined = `${url} ${message}`;
-  return (
-    combined.includes("elevation-tiles-prod/terrarium") ||
-    combined.includes(CONTOUR_PROTOCOL_ID)
-  );
-}
 
 export interface TripStageCanvasHandle {
   waitForReady: () => Promise<void>;
@@ -204,670 +171,6 @@ export interface TripStageCanvasProps {
   };
   markedTrailsBuild?: MarkedTrailsBuild | null;
   weather?: ActivityWeatherOut | null;
-}
-
-let markedTrailsProtocolRegistered = false;
-
-function ensureMarkedTrailsProtocol(): void {
-  if (markedTrailsProtocolRegistered) {
-    return;
-  }
-  maplibregl.addProtocol(MARKED_TRAILS_PMTILES_PROTOCOL, new Protocol().tile);
-  markedTrailsProtocolRegistered = true;
-}
-
-function TransitionGlyph({ icon }: { icon: TransitionIcon }) {
-  switch (icon) {
-    case "bed":
-      return <BedDouble className="h-3.5 w-3.5" aria-hidden="true" />;
-    case "meal":
-      return <Utensils className="h-3.5 w-3.5" aria-hidden="true" />;
-    case "coffee":
-      return <Coffee className="h-3.5 w-3.5" aria-hidden="true" />;
-    case "tent":
-      return <Tent className="h-3.5 w-3.5" aria-hidden="true" />;
-    case "transport":
-      return <TrainFront className="h-3.5 w-3.5" aria-hidden="true" />;
-    default:
-      return <MapPin className="h-3.5 w-3.5" aria-hidden="true" />;
-  }
-}
-
-function isWebGlSupported(): boolean {
-  if (
-    typeof window === "undefined" ||
-    typeof document === "undefined" ||
-    (typeof WebGL2RenderingContext === "undefined" && typeof WebGLRenderingContext === "undefined")
-  ) {
-    return false;
-  }
-  try {
-    const canvas = document.createElement("canvas");
-    return Boolean(
-      canvas.getContext("webgl2") ||
-        canvas.getContext("webgl") ||
-        canvas.getContext("experimental-webgl"),
-    );
-  } catch {
-    return false;
-  }
-}
-
-function awaitNextAnimationFrames(count = 2): Promise<void> {
-  return new Promise((resolve) => {
-    let remaining = Math.max(1, count);
-    const step = () => {
-      remaining -= 1;
-      if (remaining <= 0) {
-        resolve();
-      } else {
-        window.requestAnimationFrame(step);
-      }
-    };
-    window.requestAnimationFrame(step);
-  });
-}
-
-function isInterleavedDeckInitialized(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
-  const deck = getInterleavedDeck(map, overlay);
-  return !deck || deck.isInitialized !== false;
-}
-
-function syncInterleavedDeckDrawingBuffer(
-  map: MapLibreMap,
-  overlay: MapboxOverlay | null,
-): boolean {
-  try {
-    const deck = getInterleavedDeck(map, overlay);
-    const canvasContext = deck?.device?.canvasContext;
-    const canvas = typeof map.getCanvas === "function" ? map.getCanvas() : null;
-    if (
-      !deck ||
-      !canvasContext ||
-      typeof canvasContext.setDrawingBufferSize !== "function" ||
-      !canvas ||
-      canvas.width <= 0 ||
-      canvas.height <= 0
-    ) {
-      return false;
-    }
-    const current = canvasContext.getDrawingBufferSize?.();
-    if (current && current[0] === canvas.width && current[1] === canvas.height) {
-      return false;
-    }
-    canvasContext.setDrawingBufferSize(canvas.width, canvas.height);
-    deck.redraw?.("Canvas resized");
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function syncInterleavedDeck(map: MapLibreMap, overlay: MapboxOverlay | null): boolean {
-  try {
-    const deck = getInterleavedDeck(map, overlay);
-    if (!deck) {
-      return true;
-    }
-    if (deck.isInitialized === false) {
-      return false;
-    }
-    syncInterleavedDeckDrawingBuffer(map, overlay);
-    deck.layerManager?.updateLayers?.();
-    deck.needsRedraw?.({ clearRedrawFlags: true });
-    return true;
-  } catch {
-    return true;
-  }
-}
-
-function waitForAbortableTimeout(ms: number, signal: AbortSignal): Promise<void> {
-  if (signal.aborted) {
-    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-  }
-  return new Promise<void>((resolve, reject) => {
-    const onAbort = () => {
-      window.clearTimeout(timer);
-      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    };
-    const timer = window.setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function raceWithAbort<T>(promise: Promise<T> | undefined, signal: AbortSignal): Promise<T | undefined> {
-  if (!promise) {
-    return Promise.resolve(undefined);
-  }
-  if (signal.aborted) {
-    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (value) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(value);
-      },
-      (error) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(error);
-      },
-    );
-  });
-}
-
-function waitForMapEvent(
-  map: MapLibreMap,
-  event: "render" | "idle",
-  timeoutMs: number,
-  trigger?: () => void,
-): Promise<boolean> {
-  return new Promise<boolean>((resolve, reject) => {
-    let settled = false;
-    const onEvent = () => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      window.clearTimeout(timeout);
-      resolve(true);
-    };
-    const timeout = window.setTimeout(() => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      map.off(event, onEvent);
-      resolve(false);
-    }, timeoutMs);
-    map.once(event, onEvent);
-    if (trigger) {
-      try {
-        trigger();
-      } catch (error) {
-        if (!settled) {
-          settled = true;
-          window.clearTimeout(timeout);
-          map.off(event, onEvent);
-        }
-        reject(error);
-      }
-    }
-  });
-}
-
-function sync3dBuildingsAndSky(
-  map: MapLibreMap,
-  enable3d: boolean,
-  terrainExaggeration = 1.4,
-): void {
-  try {
-    if (!map.isStyleLoaded()) {
-      return;
-    }
-    const style = map.getStyle();
-    if (!style || !style.sources) {
-      return;
-    }
-
-    const wantTerrain = enable3d;
-    const terrainCapable = asTerrainCapable(map);
-    if (wantTerrain) {
-      try {
-        if (
-          typeof terrainCapable.getSource === "function" &&
-          typeof terrainCapable.addSource === "function" &&
-          !terrainCapable.getSource(TERRAIN_SOURCE_ID)
-        ) {
-          terrainCapable.addSource(TERRAIN_SOURCE_ID, buildTerrariumDemSourceSpec());
-        }
-        if (typeof terrainCapable.setTerrain === "function") {
-          terrainCapable.setTerrain({
-            source: TERRAIN_SOURCE_ID,
-            exaggeration: Math.min(3, Math.max(0.5, terrainExaggeration)),
-          });
-        }
-      } catch {
-      }
-    } else if (typeof terrainCapable.setTerrain === "function") {
-      try {
-        terrainCapable.setTerrain(null);
-      } catch {
-      }
-    }
-
-    let buildingSourceId: string | null = null;
-    if ("openmaptiles" in style.sources) {
-      buildingSourceId = "openmaptiles";
-    } else {
-      for (const layer of style.layers ?? []) {
-        const candidate = layer as { source?: string; "source-layer"?: string };
-        if (candidate["source-layer"] === "building" && typeof candidate.source === "string") {
-          buildingSourceId = candidate.source;
-          break;
-        }
-      }
-    }
-
-    if (buildingSourceId) {
-      if (!map.getLayer(BUILDINGS_LAYER_ID)) {
-        map.addLayer({
-          id: BUILDINGS_LAYER_ID,
-          source: buildingSourceId,
-          "source-layer": "building",
-          type: "fill-extrusion",
-          minzoom: 13,
-          layout: {
-            visibility: enable3d ? "visible" : "none",
-          },
-          paint: {
-            "fill-extrusion-color": "#334155",
-            "fill-extrusion-height": [
-              "case",
-              ["==", ["typeof", ["get", "render_height"]], "number"],
-              ["get", "render_height"],
-              ["==", ["typeof", ["get", "height"]], "number"],
-              ["get", "height"],
-              12,
-            ],
-            "fill-extrusion-base": [
-              "case",
-              ["==", ["typeof", ["get", "render_min_height"]], "number"],
-              ["get", "render_min_height"],
-              ["==", ["typeof", ["get", "min_height"]], "number"],
-              ["get", "min_height"],
-              0,
-            ],
-            "fill-extrusion-opacity": 0.55,
-          },
-        });
-      } else {
-        map.setLayoutProperty(
-          BUILDINGS_LAYER_ID,
-          "visibility",
-          enable3d ? "visible" : "none",
-        );
-      }
-    }
-
-    const skyCapable = asSkyCapable(map);
-    if (typeof skyCapable.setSky === "function") {
-      if (enable3d) {
-        skyCapable.setSky({
-          "sky-color": "#0d1b2a",
-          "sky-horizon-blend": 0.45,
-          "horizon-color": "#1e293b",
-          "horizon-fog-blend": 0.55,
-          "fog-color": "#0f172a",
-          "fog-ground-blend": 0.45,
-        });
-      } else {
-        skyCapable.setSky(undefined);
-      }
-    }
-  } catch {
-  }
-}
-
-function SvgFallbackLayer({
-  stages,
-  evaluated,
-  spec,
-  reachedPhotos = [],
-  reachedClimbs = [],
-  pinModeActive = false,
-  onMapPinClick,
-}: {
-  stages: readonly TimelineStage[];
-  evaluated: EvaluatedTimelineState;
-  spec: RenderSpecV2;
-  reachedPhotos?: readonly MatchedPhoto[];
-  reachedClimbs?: readonly ClimbProgressMarker[];
-  pinModeActive?: boolean;
-  onMapPinClick?: (lngLat: [number, number]) => void;
-}) {
-  const [minLon, minLat, maxLon, maxLat] = evaluated.bounds;
-  const lonSpan = Math.max(maxLon - minLon, 0.001);
-  const latSpan = Math.max(maxLat - minLat, 0.001);
-
-  const project = (lon: number, lat: number): [number, number] => {
-    const x = 32 + ((lon - minLon) / lonSpan) * 336;
-    const y = 195 - ((lat - minLat) / latSpan) * 165;
-    return [x, y];
-  };
-
-  const namedPins = reachedClimbs
-    .filter((climb) => Boolean(climb.summitName))
-    .map((climb) => {
-      const [cx, cy] = project(climb.summitPosition[0], climb.summitPosition[1]);
-      return { climb, cx, cy };
-    });
-  const labelledPinIds = resolveClimbPinLabels(
-    namedPins.map(({ climb, cx, cy }) => ({
-      id: climb.id,
-      category: climb.category,
-      x: cx,
-      y: cy,
-      label: truncatePinLabel(climb.summitName!),
-    })),
-  );
-
-  const toPolyline = (coords: [number, number][]) =>
-    coords
-      .map((c, idx) => {
-        const [x, y] = project(c[0], c[1]);
-        return `${idx === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`;
-      })
-      .join(" ");
-
-  const [mx, my] = project(evaluated.markerPosition[0], evaluated.markerPosition[1]);
-  const activeStage = evaluated.activeStage;
-  const markerAccent = activeStage?.color ?? spec.track_color;
-
-  function handleSvgClick(e: React.MouseEvent<SVGSVGElement>) {
-    if (!pinModeActive || !onMapPinClick) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return;
-    const vx = ((e.clientX - rect.left) / rect.width) * 400;
-    const vy = ((e.clientY - rect.top) / rect.height) * 225;
-    const lon = minLon + ((vx - 32) / 336) * lonSpan;
-    const lat = minLat + ((195 - vy) / 165) * latSpan;
-    onMapPinClick([lon, Math.min(89.9, Math.max(-89.9, lat))]);
-  }
-
-  return (
-    <div className="absolute inset-0 bg-[#0b1117]">
-      <div className="topo-grid-surface absolute inset-0" aria-hidden="true" />
-      <svg
-        viewBox="0 0 400 225"
-        preserveAspectRatio="xMidYMid meet"
-        onClick={handleSvgClick}
-        className={`relative h-full w-full select-none ${pinModeActive ? "cursor-crosshair" : ""}`}
-        role="img"
-        aria-label="Route preview canvas"
-      >
-        {stages.length === 0 ? (
-          <path
-            d="M 68 175 C 122 145, 148 92, 206 105 C 254 116, 286 72, 332 69"
-            fill="none"
-            stroke="#38bdf8"
-            strokeOpacity={0.22}
-            strokeWidth={spec.track_width_px}
-            strokeLinecap="round"
-          />
-        ) : null}
-
-        {evaluated.visiblePaths.map((seg) => (
-          <path
-            key={seg.id}
-            d={toPolyline(seg.path)}
-            fill="none"
-            stroke={`rgb(${seg.color[0]}, ${seg.color[1]}, ${seg.color[2]})`}
-            strokeWidth={spec.track_width_px}
-            strokeLinecap="round"
-            strokeLinejoin="round"
-          />
-        ))}
-
-        {spec.show_transfer_arcs !== false &&
-          (evaluated.transferArcs ?? [])
-            .filter((arc) => arc.reached && arc.waypoints.length >= 2)
-            .map((arc) => (
-              <path
-                key={arc.id}
-                data-testid={`svg-transfer-arc-${arc.id}`}
-                d={toPolyline(arc.waypoints)}
-                fill="none"
-                stroke="#f59e0b"
-                strokeOpacity={0.75}
-                strokeWidth={2}
-                strokeDasharray="4 3"
-              />
-            ))}
-
-        {evaluated.overnightStops
-          .filter((s) => s.reached)
-          .map((stop) => {
-            const [sx, sy] = project(stop.position[0], stop.position[1]);
-            return (
-              <circle
-                key={stop.stageId}
-                cx={sx}
-                cy={sy}
-                r="5"
-                fill="#141c24"
-                stroke="#f59e0b"
-                strokeWidth="2"
-              />
-            );
-          })}
-
-        {spec.show_climb_callouts !== false &&
-          namedPins.map(({ climb, cx, cy }) => (
-            <g key={climb.id} data-testid={`svg-climb-pin-${climb.id}`}>
-              <circle cx={cx} cy={cy} r="5.5" fill="#f97316" stroke="#ffffff" strokeWidth="1.5" />
-              {labelledPinIds.has(climb.id) ? (
-                <text
-                  x={cx}
-                  y={cy - 8}
-                  textAnchor="middle"
-                  fill="#fef3c7"
-                  fontSize="7"
-                  fontWeight="700"
-                >
-                  {truncatePinLabel(climb.summitName!)}
-                </text>
-              ) : null}
-            </g>
-          ))}
-
-        {reachedPhotos
-          .filter((p) => p.pinPosition !== null)
-          .map((photo) => {
-            const [px, py] = project(photo.pinPosition![0], photo.pinPosition![1]);
-            return (
-              <circle
-                key={photo.id}
-                data-testid={`svg-photo-pin-${photo.id}`}
-                cx={px}
-                cy={py}
-                r="5"
-                fill="#0f172a"
-                stroke="#38bdf8"
-                strokeWidth="2"
-              />
-            );
-          })}
-
-        {stages.length > 0 && activeStage ? (
-          <g
-            data-testid={`svg-activity-marker-${activeStage.activityType}`}
-            transform={`translate(${mx}, ${my})`}
-          >
-            <circle cx={0} cy={0} r={14} fill="#0d1319" stroke={markerAccent} strokeWidth={2} />
-            <g
-              transform="translate(-9, -9) scale(0.75)"
-              fill="none"
-              stroke="#eef2f6"
-              strokeWidth={1.75}
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            >
-              <ActivitySvgGroup
-                type={activeStage.activityType}
-                accentColor={markerAccent}
-                duotoneOpacity={0.28}
-              />
-            </g>
-          </g>
-        ) : stages.length > 0 ? (
-          <circle
-            cx={mx}
-            cy={my}
-            r={Math.max(5, spec.track_width_px * 1.1)}
-            fill={spec.marker_color}
-            stroke="#0d1319"
-            strokeWidth="2"
-          />
-        ) : null}
-      </svg>
-    </div>
-  );
-}
-
-interface ProjectedStop {
-  stop: StopMarker;
-  x: number;
-  y: number;
-}
-
-interface ProjectedPhoto {
-  photo: MatchedPhoto;
-  x: number;
-  y: number;
-}
-
-interface FitCameraSnapshot {
-  boundsKey: string;
-  center: [number, number];
-  zoom: number;
-  pitch: number;
-  bearing: number;
-}
-
-interface ProjectedPoint {
-  x: number;
-  y: number;
-}
-
-interface ProjectedCameraSnapshot {
-  center: [number, number];
-  zoom: number;
-  pitch: number;
-  bearing: number;
-  padding?: ViewportPadding;
-  opticalScale?: number;
-}
-
-interface ManualCameraState {
-  boundsKey: string;
-  progressRatio: number;
-  camera: ProjectedCameraSnapshot;
-}
-
-function readMapCameraSnapshot(map: MapLibreMap): ProjectedCameraSnapshot | null {
-  const rawCenter =
-    typeof map.getCenter === "function"
-      ? (map.getCenter() as unknown as { lng?: number; lat?: number } | [number, number] | null)
-      : null;
-  const center: [number, number] | null = Array.isArray(rawCenter)
-    ? rawCenter.length >= 2 && Number.isFinite(rawCenter[0]) && Number.isFinite(rawCenter[1])
-      ? [rawCenter[0], rawCenter[1]]
-      : null
-    : rawCenter &&
-        typeof rawCenter === "object" &&
-        typeof rawCenter.lng === "number" &&
-        typeof rawCenter.lat === "number" &&
-        Number.isFinite(rawCenter.lng) &&
-        Number.isFinite(rawCenter.lat)
-      ? [rawCenter.lng, rawCenter.lat]
-      : null;
-  const zoom = typeof map.getZoom === "function" ? map.getZoom() : null;
-  const pitch = typeof map.getPitch === "function" ? map.getPitch() : 0;
-  const bearing = typeof map.getBearing === "function" ? map.getBearing() : 0;
-  const rawPadding = typeof map.getPadding === "function" ? map.getPadding() : undefined;
-  const padding: ViewportPadding | undefined =
-    rawPadding &&
-    typeof rawPadding === "object" &&
-    Number.isFinite(rawPadding.top) &&
-    Number.isFinite(rawPadding.bottom) &&
-    Number.isFinite(rawPadding.left) &&
-    Number.isFinite(rawPadding.right)
-      ? {
-          top: rawPadding.top ?? 0,
-          bottom: rawPadding.bottom ?? 0,
-          left: rawPadding.left ?? 0,
-          right: rawPadding.right ?? 0,
-        }
-      : undefined;
-  if (!center || typeof zoom !== "number" || !Number.isFinite(zoom)) {
-    return null;
-  }
-  return {
-    center,
-    zoom,
-    pitch: typeof pitch === "number" && Number.isFinite(pitch) ? pitch : 0,
-    bearing: typeof bearing === "number" && Number.isFinite(bearing) ? bearing : 0,
-    padding,
-  };
-}
-
-async function preloadAndDecodeImages(urls: readonly string[]): Promise<void> {
-  const uniqueUrls = Array.from(new Set(urls.filter((u) => u.length > 0)));
-  if (
-    uniqueUrls.length === 0 ||
-    typeof Image === "undefined" ||
-    (typeof navigator !== "undefined" && /jsdom/i.test(navigator.userAgent))
-  ) {
-    return;
-  }
-  await Promise.all(
-    uniqueUrls.map(
-      (src) =>
-        new Promise<void>((resolve) => {
-          const img = new Image();
-          const timer = window.setTimeout(resolve, 3000);
-          const finish = () => {
-            window.clearTimeout(timer);
-            resolve();
-          };
-          img.onload = () => {
-            if (typeof img.decode === "function") {
-              void img.decode().then(finish, finish);
-            } else {
-              finish();
-            }
-          };
-          img.onerror = finish;
-          img.src = src;
-        }),
-    ),
-  );
-}
-
-interface FrameLayerProps {
-  frame: { width: number; height: number };
-  scale: number;
-  zClass?: string;
-  testId?: string;
-  children: ReactNode;
-}
-
-function FrameLayer({ frame, scale, zClass, testId, children }: FrameLayerProps) {
-  if (scale === 1) {
-    return <>{children}</>;
-  }
-  return (
-    <div
-      data-testid={testId}
-      className={`pointer-events-none absolute left-0 top-0 ${zClass ?? ""}`}
-      style={{
-        width: `${frame.width}px`,
-        height: `${frame.height}px`,
-        transform: `scale(${scale})`,
-        transformOrigin: "top left",
-      }}
-    >
-      {children}
-    </div>
-  );
 }
 
 export function TripStageCanvas({
@@ -2149,10 +1452,7 @@ export function TripStageCanvas({
             }
           }
 
-          const rawCenter =
-            typeof map.getCenter === "function"
-              ? (map.getCenter() as unknown as { lng?: number; lat?: number } | [number, number] | null)
-              : null;
+          const rawCenter = readLooseMapCenter(map);
           const mapCenter: [number, number] | null = Array.isArray(rawCenter)
             ? rawCenter.length >= 2 && Number.isFinite(rawCenter[0]) && Number.isFinite(rawCenter[1])
               ? [rawCenter[0], rawCenter[1]]

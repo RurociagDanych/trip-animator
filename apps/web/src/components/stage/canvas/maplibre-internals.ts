@@ -128,3 +128,17 @@ export function addDeckOverlayControl(map: MapLibreMap, overlay: MapboxOverlay):
 export function removeDeckOverlayControl(map: MapLibreMap, overlay: MapboxOverlay): void {
   map.removeControl(overlay as unknown as maplibregl.IControl);
 }
+
+/**
+ * Reads the map center without trusting its runtime shape.
+ *
+ * `getCenter()` is typed as `LngLat`, but test doubles and some wrappers return
+ * a bare `[lng, lat]` tuple or omit the method, so callers must validate it.
+ */
+export function readLooseMapCenter(
+  map: MapLibreMap,
+): { lng?: number; lat?: number } | [number, number] | null {
+  return typeof map.getCenter === "function"
+    ? (map.getCenter() as unknown as { lng?: number; lat?: number } | [number, number] | null)
+    : null;
+}
