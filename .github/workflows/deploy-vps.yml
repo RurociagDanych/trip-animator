@@ -270,7 +270,9 @@ jobs:
               echo "  1. Decide whether the database must be downgraded (alembic downgrade) or restored from backup." >&2
               echo "  2. git checkout -f --detach ${prev_commit}" >&2
               echo "  3. Retag the previous images: docker tag trip-animator-v2-<name>:rollback trip-animator-v2-<name>:local" >&2
-              echo "  4. Re-run: docker compose --env-file .env -f infra/compose.yaml up -d --no-build --remove-orphans" >&2
+              printf '  4. Re-run: ' >&2
+              printf '%q ' "${compose_cmd[@]}" >&2
+              echo "up -d --no-build --remove-orphans" >&2
               return 0
             fi
 
