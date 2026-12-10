@@ -21,6 +21,7 @@ from airflow.exceptions import AirflowTaskTerminated, AirflowTaskTimeout
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from trip_airflow.dbt_gold import (
+    GOLD_FULL_REFRESH_TIMEOUT_SECONDS,
     _dbt_gold_schema_version,
     _validate_gold_db,
     discover_silver_parquets,
@@ -850,6 +851,28 @@ def test_dbt_gold_task_forces_a_full_refresh_when_the_seeded_schema_version_diff
         monkeypatch, tmp_path, loader, seeded=_seeded_bytes(tmp_path, version)
     )
     assert [bool(call.get("full_refresh")) for call in calls] == [True]
+
+
+def test_dbt_gold_task_gives_a_forced_full_refresh_the_long_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _materialize_with_failing_incremental(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path), seeded=_seeded_bytes(tmp_path, None)
+    )
+    assert [call.get("timeout_seconds") for call in calls] == [GOLD_FULL_REFRESH_TIMEOUT_SECONDS]
+
+
+def test_dbt_gold_task_gives_the_drift_fallback_full_refresh_the_long_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    drift = DbtNodeFailure("model.trip_telemetry_gold.fct_splits", "error", "Binder Error: x")
+    calls = _materialize_with_failing_incremental(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path), (drift,)
+    )
+    assert [call.get("timeout_seconds") for call in calls] == [
+        120.0,
+        GOLD_FULL_REFRESH_TIMEOUT_SECONDS,
+    ]
 
 
 def test_dbt_gold_task_keeps_the_incremental_run_when_the_seeded_version_matches(

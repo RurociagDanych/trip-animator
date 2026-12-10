@@ -291,6 +291,11 @@ def _gold_schema_version(db_path: Path) -> int | None:
     return int(row[0]) if row is not None and row[0] is not None else None
 
 
+# A full build covers every stage, unlike the hourly delta, and must not time out forever
+# while the API serves the Gold-unavailable result for a stale schema version.
+GOLD_FULL_REFRESH_TIMEOUT_SECONDS = 1800.0
+
+
 def materialize_gold_marts(
     db: Session,
     store: ObjectStore,
@@ -401,7 +406,11 @@ def materialize_gold_marts(
                 summit_names_build_id=summit_names_build_id,
                 summit_names_keep_stored=names.pending,
                 full_refresh=full_refresh,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=(
+                    max(timeout_seconds, GOLD_FULL_REFRESH_TIMEOUT_SECONDS)
+                    if full_refresh or not seeded_existing
+                    else timeout_seconds
+                ),
             )
         except DbtBuildError as exc:
             # Only drift between the seeded DB and the models is worth a rebuild; a failed data
@@ -422,7 +431,7 @@ def materialize_gold_marts(
                 summit_names_build_id=summit_names_build_id,
                 summit_names_keep_stored=names.pending,
                 full_refresh=True,
-                timeout_seconds=timeout_seconds,
+                timeout_seconds=max(timeout_seconds, GOLD_FULL_REFRESH_TIMEOUT_SECONDS),
             )
 
         built_db = tmp_gold_dir / "trip_analytics.duckdb"
