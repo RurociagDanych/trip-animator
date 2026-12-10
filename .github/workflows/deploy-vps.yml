@@ -14,7 +14,7 @@ on:
         default: true
         type: boolean
       prune_builder_cache:
-        description: "Prune Docker BuildKit cache before/between builds to save VPS disk space"
+        description: "Prune Docker BuildKit cache older than 168h once, after a successful health check"
         required: false
         default: true
         type: boolean
@@ -170,6 +170,8 @@ jobs:
           command -v docker >/dev/null 2>&1 || { echo "Error: docker is not installed on remote host." >&2; exit 1; }
           command -v curl >/dev/null 2>&1 || { echo "Error: curl is not installed on remote host." >&2; exit 1; }
 
+          prev_commit="$(git rev-parse --verify HEAD)"
+
           echo "==> Fetching origin and checking out '${DEPLOY_REF}'"
           git fetch --prune --tags origin
           if git show-ref --verify --quiet "refs/remotes/origin/${DEPLOY_REF}"; then
@@ -190,70 +192,135 @@ jobs:
             compose_cmd+=(-f infra/compose.observability.yaml)
           fi
 
-          prune_cache() {
-            if [[ "$PRUNE_BUILDER_CACHE" == "true" ]]; then
-              echo "==> Pruning Docker BuildKit cache"
-              docker builder prune -f
-            fi
+          rollback_images=(api web airflow)
+          if [[ "$BUILD_WORKER" == "true" ]]; then
+            rollback_images+=(worker)
+          fi
+          image_ref() {
+            printf 'trip-animator-v2-%s:%s' "$1" "$2"
           }
 
+          rollback_available=false
+          if docker image inspect "$(image_ref api local)" >/dev/null 2>&1; then
+            rollback_available=true
+            for name in "${rollback_images[@]}"; do
+              docker rmi "$(image_ref "$name" rollback)" >/dev/null 2>&1 || true
+              if docker image inspect "$(image_ref "$name" local)" >/dev/null 2>&1; then
+                docker tag "$(image_ref "$name" local)" "$(image_ref "$name" rollback)"
+              fi
+            done
+            echo "Recorded rollback point: ${prev_commit:0:12}"
+          else
+            echo "No previous api image found (first deploy); automatic rollback is disabled."
+          fi
+
           # Sequential image builds to keep peak RAM and disk usage low on small VPS hosts.
-          prune_cache
           echo "==> Building api image (shared by api, ingest, migrate, minio-init)"
           "${compose_cmd[@]}" build api
 
-          prune_cache
           echo "==> Building web image"
           "${compose_cmd[@]}" build web
 
           if [[ "$BUILD_WORKER" == "true" ]]; then
-            prune_cache
             echo "==> Building worker image"
             "${compose_cmd[@]}" build worker
           else
             echo "==> Skipping worker image build (build_worker=false)"
           fi
 
-          prune_cache
           echo "==> Building airflow image (shared by airflow, airflow-init)"
           "${compose_cmd[@]}" build airflow
 
-          prune_cache
-
-          echo "==> Starting services"
-          if [[ "$BUILD_WORKER" == "true" ]] || docker image inspect trip-animator-v2-worker:local >/dev/null 2>&1; then
-            "${compose_cmd[@]}" up -d --no-build --remove-orphans
-          else
-            echo "Skipping worker service: build_worker=false and trip-animator-v2-worker:local is not present locally."
-            services=(postgres minio minio-init migrate api ingest web caddy airflow-init airflow)
-            "${compose_cmd[@]}" up -d --no-build --remove-orphans "${services[@]}"
+          services=()
+          if [[ "$BUILD_WORKER" != "true" ]] && ! docker image inspect "$(image_ref worker local)" >/dev/null 2>&1; then
+            echo "Skipping worker service: build_worker=false and $(image_ref worker local) is not present locally."
+            mapfile -t services < <("${compose_cmd[@]}" config --services | grep -vxE 'worker|editor-probe')
           fi
 
+          compose_up() {
+            "${compose_cmd[@]}" up -d --no-build --remove-orphans ${services[@]+"${services[@]}"}
+          }
+
+          check_health() {
+            health_ok=false
+            last_http_code="000"
+            for attempt in $(seq 1 30); do
+              http_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "$VPS_HEALTH_URL" || true)"
+              last_http_code="${http_code:-000}"
+              if [[ "$last_http_code" == "200" ]]; then
+                health_ok=true
+                echo "Health check passed (HTTP 200) on attempt ${attempt}."
+                break
+              fi
+              sleep 3
+            done
+          }
+
+          rollback_deploy() {
+            if [[ "$rollback_available" != "true" ]]; then
+              echo "Rollback skipped: no previous api image existed before this deploy." >&2
+              return 0
+            fi
+            local migrations
+            migrations="$(git diff --name-only "$prev_commit" HEAD -- apps/api/alembic/versions)"
+            if [[ -n "$migrations" ]]; then
+              echo "Automatic rollback skipped: database migrations changed between ${prev_commit:0:12} and $(git rev-parse --short HEAD):" >&2
+              printf '  %s\n' "$migrations" >&2
+              echo "Manual steps:" >&2
+              echo "  1. Decide whether the database must be downgraded (alembic downgrade) or restored from backup." >&2
+              echo "  2. git checkout -f --detach ${prev_commit}" >&2
+              echo "  3. Retag the previous images: docker tag trip-animator-v2-<name>:rollback trip-animator-v2-<name>:local" >&2
+              echo "  4. Re-run: docker compose --env-file .env -f infra/compose.yaml up -d --no-build --remove-orphans" >&2
+              return 0
+            fi
+
+            echo "==> Rolling back to ${prev_commit:0:12}"
+            git checkout -f --detach "$prev_commit" || return 0
+            for name in "${rollback_images[@]}"; do
+              if docker image inspect "$(image_ref "$name" rollback)" >/dev/null 2>&1; then
+                docker tag "$(image_ref "$name" rollback)" "$(image_ref "$name" local)" || return 0
+              fi
+            done
+            compose_up || echo "Warning: rollback 'up' failed." >&2
+            echo "==> Verifying health endpoint after rollback: ${VPS_HEALTH_URL}"
+            check_health
+            if [[ "$health_ok" == "true" ]]; then
+              echo "Rollback restored a healthy service."
+            else
+              echo "Error: health check still failing after rollback (last HTTP status: ${last_http_code})" >&2
+            fi
+          }
+
+          fail_deploy() {
+            echo "Error: $1" >&2
+            "${compose_cmd[@]}" ps || true
+            "${compose_cmd[@]}" logs --tail=50 api caddy web || true
+            rollback_deploy || true
+            "${compose_cmd[@]}" logs --tail=50 api caddy web || true
+            echo "Deploy failed (a rolled-back deploy is still a failed deploy)." >&2
+            exit 1
+          }
+
+          echo "==> Starting services"
+          compose_up || fail_deploy "'docker compose up' failed."
+
           echo "==> Waiting for the required Airflow runtime"
-          "${compose_cmd[@]}" up -d --no-build --wait --wait-timeout 240 airflow
+          "${compose_cmd[@]}" up -d --no-build --wait --wait-timeout 240 airflow || fail_deploy "Airflow did not become healthy."
 
           echo "==> Verifying health endpoint: ${VPS_HEALTH_URL}"
-          health_ok=false
-          last_http_code="000"
-          for attempt in $(seq 1 30); do
-            http_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 5 "$VPS_HEALTH_URL" || true)"
-            last_http_code="${http_code:-000}"
-            if [[ "$last_http_code" == "200" ]]; then
-              health_ok=true
-              echo "Health check passed (HTTP 200) on attempt ${attempt}."
-              break
-            fi
-            sleep 3
-          done
+          check_health
+          if [[ "$health_ok" != "true" ]]; then
+            fail_deploy "Health check failed after 30 attempts for ${VPS_HEALTH_URL} (last HTTP status: ${last_http_code})"
+          fi
+
+          if [[ "$PRUNE_BUILDER_CACHE" == "true" ]]; then
+            echo "==> Pruning Docker BuildKit cache older than 168h"
+            docker builder prune -f --filter until=168h || echo "Warning: builder cache prune failed." >&2
+          fi
 
           echo "==> Compose service status"
           "${compose_cmd[@]}" ps
 
-          if [[ "$health_ok" != "true" ]]; then
-            echo "Error: Health check failed after 30 attempts for ${VPS_HEALTH_URL} (last HTTP status: ${last_http_code})" >&2
-            "${compose_cmd[@]}" logs --tail=50 api caddy web || true
-            exit 1
-          fi
           if [[ -x infra/scripts/apply-observability.sh ]]; then
             infra/scripts/apply-observability.sh || echo 'Warning: could not apply observability settings.' >&2
           fi

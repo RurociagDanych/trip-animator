@@ -2,7 +2,7 @@
 
 > Purpose: Explain how to deploy to a VPS with the manual GitHub Actions workflow.
 > Audience: operators
-> Last reviewed: 2026-11-24
+> Last reviewed: 2026-12-10
 
 Sections:
 
@@ -10,9 +10,10 @@ Sections:
 - SSH Deploy Key Setup
 - GitHub Secrets and Variables
 - Workflow Inputs
+- Rollback Behavior
 - Triggering a Deployment
 
-Trip Animator v2 includes a manual GitHub Actions workflow ([`.github/workflows/deploy-vps.yml`](../.github/workflows/deploy-vps.yml)) triggered via `workflow_dispatch`. It connects to a VPS over SSH, checks out the requested Git ref, builds Docker images sequentially (with optional BuildKit cache pruning for low-disk VPS hosts such as Mikr.us), starts the Compose stack with `infra/compose.yaml`, and verifies the health endpoint.
+Trip Animator v2 includes a manual GitHub Actions workflow ([`.github/workflows/deploy-vps.yml`](../.github/workflows/deploy-vps.yml)) triggered via `workflow_dispatch`. It connects to a VPS over SSH, checks out the requested Git ref, builds Docker images sequentially (with optional BuildKit cache pruning after a healthy deploy for low-disk VPS hosts such as Mikr.us), starts the Compose stack with `infra/compose.yaml`, and verifies the health endpoint.
 
 The workflow does not pass a GPU through to the worker. Keep `WORKER_GPU_ENABLED=false` for this workflow; see [worker GPU rendering](OPERATIONS.md#worker-gpu-rendering) for a manual Compose setup on a compatible host.
 
@@ -81,13 +82,26 @@ Configure these in **Repository Settings -> Secrets and variables -> Actions**. 
 | --- | --- | --- | --- |
 | `ref` | string | `main` | Git branch, tag, or commit SHA to deploy (`[A-Za-z0-9._/-]+`). |
 | `build_worker` | boolean | `true` | Rebuild the Playwright MP4 render worker image (`worker`). Set `false` to skip rebuilding it on quick API/Web deploys. |
-| `prune_builder_cache` | boolean | `true` | Run `docker builder prune -f` before and between sequential image builds to reduce peak VPS disk usage. |
+| `prune_builder_cache` | boolean | `true` | Run `docker builder prune -f --filter until=168h` once, after the health check passes, to reclaim VPS disk space while keeping recent build cache. |
 
 Airflow is always built and started for Strava Vault synchronization. The workflow
 waits for metadata database, scheduler, and DAG processor health. Library browsing
 and GPX import do not depend on Airflow; sync requests remain queued during an
 orchestrator outage. Only the Strava sync DAG is automatically unpaused; other
 maintenance and analytics schedules remain opt-in.
+
+## Rollback Behavior
+
+Before building, the workflow records the currently checked out commit and tags each existing `trip-animator-v2-<name>:local` image it rebuilds (`api`, `web`, `airflow`, plus `worker` when `build_worker` is `true`) as `:rollback`.
+
+Any failure after the first `docker compose up` (the `up` itself, the Airflow `--wait`, or the health check) triggers a rollback: the recorded commit is checked out (detached), the `:rollback` images are retagged to `:local`, the same services are started with `up -d --no-build --remove-orphans`, the health check runs once more, and service logs are printed. The workflow exits with status 1 either way, because a rolled-back deploy is still a failed deploy.
+
+Automatic rollback is skipped, with a message in the log, in two cases:
+
+- There was no previous `trip-animator-v2-api:local` image (first deploy).
+- Files under `apps/api/alembic/versions` differ between the recorded commit and the deployed commit. The log prints manual steps; decide on a database downgrade or backup restore before reverting the code.
+
+The BuildKit cache prune runs at most once per deploy, only after the health check passes. When `build_worker` is `false` and no worker image exists locally, every service from `docker compose config --services` is started except `worker` and `editor-probe`, so observability services are included.
 
 ## Triggering a Deployment
 
