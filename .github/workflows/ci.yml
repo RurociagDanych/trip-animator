@@ -305,9 +305,6 @@ jobs:
 
   dependency-audit:
     runs-on: ubuntu-latest
-    # Main has fixable findings in airflow/uv.lock and pnpm-lock.yaml; non-blocking until the
-    # dependency bump card (chore(deps): fix audited vulnerabilities) lands and removes this.
-    continue-on-error: true
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -322,6 +319,9 @@ jobs:
       - name: pip-audit (workspace lock)
         run: uvx pip-audit==2.10.1 -r "${RUNNER_TEMP}/audit-root.txt" --no-deps --disable-pip --strict
       - name: pip-audit (Airflow lock)
+        # Main has fixable findings in airflow/uv.lock and pnpm-lock.yaml; these two steps stay
+        # non-blocking until the dependency bump card (chore(deps): fix audited vulnerabilities) lands.
+        continue-on-error: true
         run: |
           # PYSEC-2026-3989 (CVE-2026-82355, apache-airflow) has no fixed release yet.
           uvx pip-audit==2.10.1 -r "${RUNNER_TEMP}/audit-airflow.txt" --no-deps --disable-pip --strict \
@@ -332,4 +332,5 @@ jobs:
           node-version: "24"
           cache: pnpm
       - name: pnpm audit
+        continue-on-error: true
         run: pnpm audit --audit-level high --prod
