@@ -17,10 +17,13 @@ _lock = threading.Lock()
 _cached: dict[str, str] = {}
 
 
-def _default_client() -> Any:
+def default_client() -> Any:
+    """Build the SSM client with short timeouts so a stall cannot eat the invocation."""
     import boto3
+    from botocore.config import Config
 
-    return boto3.client("ssm")
+    config = Config(connect_timeout=2, read_timeout=3, retries={"max_attempts": 2})
+    return boto3.client("ssm", config=config)
 
 
 def reset_callback_secret_cache() -> None:
@@ -29,7 +32,7 @@ def reset_callback_secret_cache() -> None:
         _cached.clear()
 
 
-def resolve_callback_secret(*, client_factory: Callable[[], Any] = _default_client) -> str:
+def resolve_callback_secret(*, client_factory: Callable[[], Any] = default_client) -> str:
     """Return the callback secret, or an empty string when unavailable.
 
     A plain env value wins. Otherwise the SSM parameter is read once and cached; failures

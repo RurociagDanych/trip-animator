@@ -24,8 +24,7 @@ from trip_worker.encoder import (
     extract_thumbnail,
     verify_mp4_output,
 )
-from trip_worker.lambda_secret import _default_client as _ssm_client_factory
-from trip_worker.lambda_secret import resolve_callback_secret
+from trip_worker.lambda_secret import default_client, resolve_callback_secret
 from trip_worker.local_spa import LocalSpaServer
 from trip_worker.logging_setup import configure_logging
 from trip_worker.renderer import probe_manifest_frame_count, render_manifest_to_mp4
@@ -95,7 +94,7 @@ def _send_callback_best_effort(
     secret = (
         callback_secret
         if callback_secret is not None
-        else resolve_callback_secret(client_factory=_ssm_client_factory)
+        else resolve_callback_secret(client_factory=default_client)
     ).strip()
     if not url or not secret:
         return

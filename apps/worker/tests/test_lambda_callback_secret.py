@@ -11,6 +11,7 @@ from trip_worker import lambda_handler
 from trip_worker.lambda_secret import (
     PARAMETER_ENV,
     PLAIN_ENV,
+    default_client,
     reset_callback_secret_cache,
     resolve_callback_secret,
 )
@@ -105,7 +106,7 @@ def test_callback_signed_with_secret_from_ssm(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv(PARAMETER_ENV, PARAM)
     client = _ssm()
     sent: list[dict[str, str]] = []
-    monkeypatch.setattr(lambda_handler, "_ssm_client_factory", lambda: client)
+    monkeypatch.setattr(lambda_handler, "default_client", lambda: client)
     with Stubber(client) as stub:
         stub.add_response("get_parameter", _ok("from-ssm"))
         lambda_handler._send_callback_best_effort(
@@ -122,7 +123,7 @@ def test_callback_skipped_when_ssm_read_fails(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv(PARAMETER_ENV, PARAM)
     client = _ssm()
     sent: list[dict[str, str]] = []
-    monkeypatch.setattr(lambda_handler, "_ssm_client_factory", lambda: client)
+    monkeypatch.setattr(lambda_handler, "default_client", lambda: client)
     with Stubber(client) as stub:
         stub.add_client_error("get_parameter", service_error_code="ThrottlingException")
         lambda_handler._send_callback_best_effort(
@@ -132,3 +133,22 @@ def test_callback_skipped_when_ssm_read_fails(monkeypatch: pytest.MonkeyPatch) -
             post_fn=lambda _u, headers, _b: sent.append(headers),
         )
     assert sent == []
+
+
+def test_default_client_uses_short_timeouts_and_limited_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def fake_client(service: str, **kwargs: Any) -> object:
+        captured["service"] = service
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(boto3, "client", fake_client)
+    default_client()
+    config = captured["config"]
+    assert captured["service"] == "ssm"
+    assert config.connect_timeout == 2
+    assert config.read_timeout == 3
+    assert config.retries == {"max_attempts": 2}
