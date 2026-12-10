@@ -11,11 +11,10 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
-from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 import psycopg
 from pydantic import ValidationError
@@ -23,7 +22,6 @@ from trip_object_store import ObjectStore, build_object_store
 from trip_telemetry import (
     DEFAULT_ACTIVITY_TYPE,
     RenderSpecV2,
-    SummitNamesUnavailable,
     normalize_activity_type,
     summit_names_loader,
 )
@@ -35,7 +33,6 @@ from trip_telemetry.operational_events import (
 
 from trip_worker.config import WorkerSettings
 from trip_worker.encoder import (
-    EncoderError,
     ProbeResult,
     concat_mp4_chunks,
     extract_thumbnail,
@@ -49,6 +46,17 @@ from trip_worker.manifest import (
     build_render_manifest,
     chunk_manifest_key,
     load_photo_asset,
+)
+from trip_worker.render.models import (
+    ClaimedChunk,
+    ClaimedJob,
+    DbConnection,
+    DbCursor,
+    FrameCountCallable,
+    RenderCallable,
+    _parse_spec_json,
+    _parse_uuid,
+    _sanitize_error_message,
 )
 from trip_worker.render.sql import (
     CANCEL_REMAINING_CHUNKS_SQL,
@@ -83,7 +91,6 @@ from trip_worker.render.sql import (
 )
 from trip_worker.renderer import (
     RenderCancelledError,
-    RenderError,
     WarmPlaywrightHost,
     probe_manifest_frame_count,
     render_manifest_to_mp4,
@@ -101,7 +108,10 @@ __all__ = [
     "CLAIM_SPECIFIC_FINALIZE_SQL",
     "ClaimedChunk",
     "ClaimedJob",
+    "DbConnection",
+    "DbCursor",
     "FAIL_CHUNKED_JOB_SQL",
+    "FrameCountCallable",
     "HEARTBEAT_SQL",
     "INSERT_AUDIT_EVENT_SQL",
     "INSERT_CHUNK_SQL",
@@ -120,7 +130,11 @@ __all__ = [
     "REAP_EXHAUSTED_CHUNKS_SQL",
     "REAP_EXHAUSTED_SQL",
     "REFUND_JOB_CREDITS_SQL",
+    "RenderCallable",
     "UPDATE_CHUNKED_PROGRESS_SQL",
+    "_parse_spec_json",
+    "_parse_uuid",
+    "_sanitize_error_message",
     "build_render_manifest",
     "concat_mp4_chunks",
     "extract_thumbnail",
@@ -133,93 +147,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-
-
-class DbCursor(Protocol):
-    @property
-    def rowcount(self) -> int: ...
-
-    def fetchone(self) -> tuple[Any, ...] | None: ...
-    def fetchall(self) -> list[tuple[Any, ...]]: ...
-
-
-class DbConnection(Protocol):
-    def execute(
-        self,
-        query: Any,
-        params: Mapping[str, Any] | None = None,
-    ) -> DbCursor: ...
-    def commit(self) -> None: ...
-    def rollback(self) -> None: ...
-
-
-class RenderCallable(Protocol):
-    async def __call__(
-        self,
-        manifest: RenderManifest,
-        output_mp4_path: Path,
-        settings: WorkerSettings,
-        *,
-        on_progress: Callable[[int, int], bool] | None = None,
-        is_cancelled: Callable[[], bool] | None = None,
-    ) -> Path: ...
-
-
-@dataclass(frozen=True)
-class ClaimedJob:
-    id: uuid.UUID
-    project_id: uuid.UUID
-    owner_user_id: uuid.UUID
-    spec_json: dict[str, object]
-    attempt_count: int
-
-
-@dataclass(frozen=True)
-class ClaimedChunk:
-    id: uuid.UUID
-    render_job_id: uuid.UUID
-    chunk_index: int
-    start_frame: int
-    end_frame: int
-    preroll_frames: int
-    attempt_count: int
-
-
-def _parse_uuid(value: Any) -> uuid.UUID:
-    return value if isinstance(value, uuid.UUID) else uuid.UUID(str(value))
-
-
-def _parse_spec_json(value: Any) -> dict[str, object]:
-    if isinstance(value, dict):
-        return dict(value)
-    if isinstance(value, str):
-        loaded = json.loads(value)
-        if isinstance(loaded, dict):
-            return dict(loaded)
-    raise ValueError("render_jobs.spec_json must be a JSON object")
-
-
-def _sanitize_error_message(exc: BaseException) -> str:
-    if isinstance(exc, ValidationError):
-        return "Invalid render specification"
-    if isinstance(exc, SummitNamesUnavailable):
-        return SummitNamesUnavailable.MESSAGE
-    if isinstance(exc, ValueError):
-        detail = str(exc).lower()
-        if "zero stages" in detail:
-            return "Cannot render a project with zero stages"
-        if "zero active telemetry points" in detail or "trim" in detail:
-            return "Stage trim window is invalid or excludes all telemetry points"
-        if "not found" in detail:
-            return "Project or stage data could not be found"
-        return "Invalid render job parameters"
-    if isinstance(exc, FileNotFoundError):
-        return "Required track telemetry artifact is missing"
-    if isinstance(exc, EncoderError):
-        return "Video encoding or verification failed"
-    if isinstance(exc, RenderError):
-        return "Map rendering failed in headless browser"
-    return "Render worker encountered an internal error"
 
 
 def notify_render_job_event(
@@ -1081,9 +1008,6 @@ def _compute_spec_total_frames(spec_json: dict[str, object]) -> int:
         min(float(spec.duration_seconds), 5.0) if spec.is_preview else float(spec.duration_seconds)
     )
     return max(1, round(duration_s * fps))
-
-
-FrameCountCallable = Callable[[RenderManifest, WorkerSettings, WarmPlaywrightHost | None], int]
 
 
 def probe_film_frame_count(
