@@ -47,14 +47,14 @@ bootstrap:
 	./scripts/bootstrap-local.sh
 
 lint:
-	uv run ruff check apps packages airflow infra/scripts
+	uv run ruff check apps packages airflow infra/scripts scripts
 	pnpm lint:web
 
 format:
-	uv run ruff format apps packages airflow infra/scripts
+	uv run ruff format apps packages airflow infra/scripts scripts
 
 format-check:
-	uv run ruff format --check apps packages airflow infra/scripts
+	uv run ruff format --check apps packages airflow infra/scripts scripts
 
 typecheck:
 	uv run mypy apps/api/src apps/worker/src packages/telemetry/src packages/object-store/src packages/marked-trails/src airflow/src

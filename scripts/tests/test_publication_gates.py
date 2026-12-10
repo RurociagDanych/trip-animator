@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -32,9 +32,11 @@ class BootstrapPreflightTests(unittest.TestCase):
             with self.subTest(settings=settings):
                 environment = {k: v for k, v in os.environ.items() if not k.startswith("PG")}
                 environment.update({"APP_ENV": "local", **settings})
-                result = subprocess.run(
-                    [sys.executable, "-c", code], env=environment,
-                    capture_output=True, text=True,
+                result = subprocess.run(  # noqa: S603 - fixed interpreter and test-controlled code
+                    [sys.executable, "-c", code],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
                 )
                 self.assertEqual(result.returncode, expected, result.stderr)
 
@@ -50,16 +52,34 @@ class PublicationScannerTests(unittest.TestCase):
         shutil.copy2(ROOT / ".gitleaks.toml", self.repo)
         self.git("init", "--quiet")
         self.git("add", ".")
-        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                 "commit", "--quiet", "--no-gpg-sign", "-m", "Synthetic scanner fixture")
+        self.git(
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "-m",
+            "Synthetic scanner fixture",
+        )
 
     def git(self, *arguments):
-        return subprocess.run(["git", *arguments], cwd=self.repo, check=True,
-                              capture_output=True, text=True)
+        return subprocess.run(  # noqa: S603 - fixed git executable, test-controlled args
+            ["git", *arguments],  # noqa: S607
+            cwd=self.repo,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
 
     def scan(self):
-        return subprocess.run(["bash", "scripts/check-publication-secrets.sh"], cwd=self.repo,
-                              capture_output=True, text=True)
+        return subprocess.run(
+            ["bash", "scripts/check-publication-secrets.sh"],  # noqa: S607
+            cwd=self.repo,
+            capture_output=True,
+            text=True,
+        )
 
     def test_clean_source_and_history_pass(self):
         result = self.scan()
@@ -123,8 +143,17 @@ class PublicationScannerTests(unittest.TestCase):
         self.git("checkout", "--quiet", "-b", "synthetic-history")
         (self.repo / "example.py").write_text(f'token = "{canary}"\n')
         self.git("add", "example.py")
-        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
-                 "commit", "--quiet", "--no-gpg-sign", "-m", "Synthetic history canary")
+        self.git(
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "--quiet",
+            "--no-gpg-sign",
+            "-m",
+            "Synthetic history canary",
+        )
         self.git("checkout", "--quiet", original)
         result = self.scan()
         self.assertNotEqual(result.returncode, 0)
