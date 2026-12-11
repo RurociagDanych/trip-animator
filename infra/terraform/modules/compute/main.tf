@@ -1061,7 +1061,7 @@ resource "aws_ecs_task_definition" "dbt" {
           "        except Exception as exc:",
           "            failed += 1",
           "            print(f'Gold build failed for user {user_id}: {type(exc).__name__}')",
-          "    if user_ids and not failed:",
+          "    if not failed:",
           "        remove_legacy_shared_gold(rt.store)",
           "sys.exit(1 if failed else 0)",
         ]),

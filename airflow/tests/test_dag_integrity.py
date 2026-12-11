@@ -72,7 +72,7 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     assert build_task.max_active_tis_per_dagrun == 2
     assert build_task.is_mapped
     legacy_task = gold_dag.get_task("remove_legacy_shared_gold_files")
-    assert legacy_task.trigger_rule == "all_success"
+    assert legacy_task.trigger_rule == "none_failed"
 
     strava_dag = dagbag.dags["trip_strava_incremental_sync"]
     assert str(strava_dag.schedule) == "* * * * *"

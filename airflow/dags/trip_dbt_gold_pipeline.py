@@ -49,7 +49,7 @@ def trip_dbt_gold_pipeline() -> None:
         with open_runtime() as rt:
             return build_user_gold(rt, uuid.UUID(user_id))
 
-    @task(trigger_rule="all_success")
+    @task(trigger_rule="none_failed")
     def remove_legacy_shared_gold_files() -> dict[str, Any]:
         with open_runtime() as rt:
             return remove_legacy_shared_gold(rt.store)
