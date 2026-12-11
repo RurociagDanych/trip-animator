@@ -251,6 +251,7 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
         "vault_gears",
         "vault_manual_sync_charges",
         "library_views",
+        "gold_build_state",
     }
 
     command.upgrade(cfg, "head")
@@ -321,7 +322,7 @@ def test_postgres_alembic_upgrade_downgrade_upgrade_roundtrip(pg_temp_db_url: st
         }
         with engine_reup.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0021_reuse_verification"
+            assert ver == "0022_gold_build_state"
     finally:
         engine_reup.dispose()
 

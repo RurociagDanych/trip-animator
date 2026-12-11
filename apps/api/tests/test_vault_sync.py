@@ -156,6 +156,7 @@ def test_alembic_vault_sqlite_upgrade_downgrade_roundtrip(
     try:
         insp = inspect(engine)
         assert vault_tables <= set(insp.get_table_names())
+        assert "gold_build_state" in set(insp.get_table_names())
         stage_cols = {c["name"] for c in insp.get_columns("stages")}
         assert "vault_activity_id" in stage_cols
         assert {"retry_count", "last_completed_at", "last_failed_at"} <= {
@@ -180,7 +181,7 @@ def test_alembic_vault_sqlite_upgrade_downgrade_roundtrip(
         } <= set(insp.get_table_names())
         with engine.connect() as conn:
             ver = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-            assert ver == "0021_reuse_verification"
+            assert ver == "0022_gold_build_state"
     finally:
         engine.dispose()
 
