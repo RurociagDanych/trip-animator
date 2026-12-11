@@ -29,7 +29,9 @@ def _list_silver_object_tokens(
     active_keys: set[str],
 ) -> dict[str, str]:
     tokens: dict[str, str] = {}
-    for info in store.iter_objects("silver/"):
+    # Listing the whole Silver prefix per user build would cost O(users x all objects).
+    prefixes = sorted({key.rsplit("/", 1)[0] + "/" for key in active_keys if "/" in key})
+    for info in (info for prefix in prefixes for info in store.iter_objects(prefix)):
         key = info.key
         if key not in active_keys:
             continue
