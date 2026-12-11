@@ -48,8 +48,8 @@ def stage_chart_cache_key(project_id: uuid.UUID, stage_id: uuid.UUID) -> str:
 def delete_objects_by_prefix(store: ObjectStore, prefix: str) -> None:
     """Delete every object whose key starts with `prefix`, logging instead of raising.
 
-    Sweeps Silver files that a failed best-effort delete or a crash left behind, which the
-    database no longer references.
+    Sweeps objects that a failed best-effort delete or a crash left behind and that the
+    database no longer references: Silver files of a project and the Gold prefix of a user.
     """
     try:
         keys = [info.key for info in store.iter_objects(prefix)]
