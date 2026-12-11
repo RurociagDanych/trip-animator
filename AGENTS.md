@@ -45,6 +45,16 @@ Repository guide for AI coding agents working on Trip Animator: a GPX/TCX and St
   - A changed decision is edited in place with a dated "Revised YYYY-MM-DD" bullet. The glossary lives at `docs/GLOSSARY.md`.
 - Test locations: `apps/api/tests`, `apps/worker/tests`, `packages/telemetry/tests`, `packages/object-store/tests`, `packages/marked-trails/tests`, `airflow/tests`, `scripts/tests`, `infra/scripts/tests`, `dbt/tests`, and Vitest tests in `apps/web/src/test`.
 
+### Module structure
+
+- One module per responsibility, not one file per feature or service. A feature is a package or directory of focused modules, as in `apps/api/src/trip_api/vault/` (Strava client, queue drain, backfill, enrichment).
+- Keep source files under about 600 lines (tests excluded). Split before a change pushes a file over the cap, in a separate `refactor` commit before the feature commit.
+- A file already over the cap gets no new responsibility: extract the part you touch first, or add a new module and name the oversized file in the PR under Open risks.
+- No catch-all modules (`utils`, `helpers`, `common`) that collect unrelated domains; name modules after what they do.
+- React: one component per file once it has its own state or exceeds about 150 lines; hooks with logic go to `useX.ts` next to the component.
+- Reads of private MapLibre or Deck.gl internals (`as unknown as`, `_private` fields) belong in one typed accessor module with a why-docstring per field.
+- When splitting a module that tests patch (`monkeypatch.setattr`, `vi.mock`), keep the patched lookup path valid or re-export from the original module.
+
 ### Code invariants
 
 - DB locking and async boundaries: never hold Postgres `FOR UPDATE` row locks across network/S3 I/O or `asyncio.to_thread` boundaries. Perform upload reads, image/track parsing and S3 writes first, then acquire `SELECT ... FROM projects ... FOR UPDATE` on the request session thread for quota/order checks and commit.
