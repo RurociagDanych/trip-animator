@@ -9,6 +9,7 @@ REMOTE_RENDER_TF_DIR ?= infra/terraform/standalone-remote-render
 REMOTE_RENDER_AWS_REGION ?= $(or $(AWS_REGION),us-east-1)
 REMOTE_RENDER_IMAGE_TAG ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo latest)
 REMOTE_RENDER_TF_ARGS ?=
+REMOTE_RENDER_BACKEND_CONFIG ?= backend.hcl
 
 help:
 	@printf '%-26s %s\n' \
@@ -173,7 +174,7 @@ remote-render-push:
 		.
 
 remote-render-deploy:
-	terraform -chdir="$(REMOTE_RENDER_TF_DIR)" init
+	terraform -chdir="$(REMOTE_RENDER_TF_DIR)" init -backend-config=$(REMOTE_RENDER_BACKEND_CONFIG)
 	terraform -chdir="$(REMOTE_RENDER_TF_DIR)" apply \
 		-target=aws_ecr_repository.worker \
 		-var="aws_region=$(REMOTE_RENDER_AWS_REGION)" \

@@ -192,12 +192,31 @@ data "aws_iam_policy_document" "lambda_worker" {
       values   = ["staging/*"]
     }
   }
+
+  dynamic "statement" {
+    for_each = aws_ssm_parameter.render_callback_secret
+    content {
+      sid       = "ReadCallbackSecret"
+      effect    = "Allow"
+      actions   = ["ssm:GetParameter"]
+      resources = [statement.value.arn]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "lambda_worker" {
   name   = "${var.name_prefix}-lambda-policy"
   role   = aws_iam_role.lambda_worker.id
   policy = data.aws_iam_policy_document.lambda_worker.json
+}
+
+resource "aws_ssm_parameter" "render_callback_secret" {
+  count = var.render_callback_secret != "" ? 1 : 0
+
+  name  = "/${var.name_prefix}/render-callback-secret"
+  type  = "SecureString"
+  tier  = "Standard"
+  value = var.render_callback_secret
 }
 
 resource "aws_lambda_function" "worker" {
@@ -214,15 +233,20 @@ resource "aws_lambda_function" "worker" {
   }
 
   environment {
-    variables = {
-      LOG_LEVEL              = "INFO"
-      MAP_TILE_ALLOWLIST     = var.map_tile_allowlist
-      RENDER_CALLBACK_SECRET = var.render_callback_secret
-      WORKER_GPU_ENABLED     = "false"
-      WORKER_CPU_RENDERER    = "lavapipe"
-      CHROMIUM_NO_SANDBOX    = "true"
-      WORKER_LOCAL_SPA_DIR   = "/app/web-dist"
-    }
+    variables = merge(
+      {
+        LOG_LEVEL            = "INFO"
+        MAP_TILE_ALLOWLIST   = var.map_tile_allowlist
+        WORKER_GPU_ENABLED   = "false"
+        WORKER_CPU_RENDERER  = "lavapipe"
+        CHROMIUM_NO_SANDBOX  = "true"
+        WORKER_LOCAL_SPA_DIR = "/app/web-dist"
+      },
+      [for p in aws_ssm_parameter.render_callback_secret : {
+        RENDER_CALLBACK_SECRET_PARAMETER = p.name
+        RENDER_CALLBACK_SECRET_VERSION   = tostring(p.version)
+      }]...
+    )
   }
 
   depends_on = [
@@ -426,6 +450,26 @@ resource "aws_sfn_state_machine" "render" {
           "callback_url.$" = "$.callback_url"
           "error_detail.$" = "$.error_detail"
         }
+        Retry = [
+          {
+            ErrorEquals = [
+              "Lambda.ServiceException",
+              "Lambda.AWSLambdaException",
+              "Lambda.SdkClientException",
+              "Lambda.TooManyRequestsException",
+              "States.TaskFailed",
+            ]
+            IntervalSeconds = 2
+            BackoffRate     = 2.0
+            MaxAttempts     = 3
+          }
+        ]
+        Catch = [
+          {
+            ErrorEquals = ["States.ALL"]
+            Next        = "FailExecution"
+          }
+        ]
         Next = "FailExecution"
       }
       FailExecution = {

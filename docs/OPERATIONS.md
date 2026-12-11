@@ -95,6 +95,20 @@ Climb labels come from `summit_names.parquet`, published next to the PMTiles fil
 
 - **Without data.** Without a base URL, a published build, summit fields in the pointer or a file in the build, Climbs have no Summit Name and nothing fails.
 
+### Remote render on AWS (Lambda and Step Functions)
+
+`infra/terraform/standalone-remote-render` keeps its state in S3 (`backend "s3" {}`, partial configuration, native locking, Terraform 1.10 or newer).
+
+1. One time, create the state bucket with versioning enabled (and default encryption and public access block). There is no lock table; `use_lockfile = true` locks with an S3 object.
+2. Copy `backend.hcl.example` to `backend.hcl` in that root (it is gitignored) and set the bucket, key and region.
+3. Move the existing local state once: `terraform -chdir=infra/terraform/standalone-remote-render init -migrate-state -backend-config=backend.hcl`. Later `make remote-render-deploy` runs `init -backend-config=$(REMOTE_RENDER_BACKEND_CONFIG)`, which defaults to `backend.hcl`.
+
+Callback secret: when `render_callback_secret` is non-empty, Terraform stores it in an SSM Parameter Store SecureString (AWS-managed `aws/ssm` key, standard tier). The Lambda gets only `RENDER_CALLBACK_SECRET_PARAMETER` (the parameter name) and `RENDER_CALLBACK_SECRET_VERSION` (the parameter version, so a rotation starts new cold starts), and its role may call `ssm:GetParameter` on that one parameter ARN; decryption with the AWS-managed key needs no extra KMS permission. The Lambda reads the secret once per cold start. If the read fails it logs an error and skips the callback without caching the failure; the API still learns the result by polling `describe_execution`. An empty secret creates no parameter, no policy statement and no env var. Set the same value as `RENDER_CALLBACK_SECRET` on the API.
+
+Apply only through `make remote-render-deploy`. A manual `terraform apply` can run the old image code with the new env, and then callbacks are skipped silently.
+
+Step Functions retries `ReportFailure` up to 3 times (2 s, backoff 2.0) on Lambda service errors and `States.TaskFailed`, then fails the execution.
+
 ### Marked Trails on AWS
 
 Production serves the trail store from a private S3 bucket behind CloudFront. Both come from `infra/terraform/standalone-remote-render`, the root that deploys the render Lambdas. The bucket must be in `us-east-1` and the root rejects another region, and the Makefile `REMOTE_RENDER_AWS_REGION` defaults to `AWS_REGION` when it is set, otherwise `us-east-1` (`terraform.tfvars.example` and the Terraform default are `us-east-1` too); override it with `make remote-render-deploy REMOTE_RENDER_AWS_REGION=<region>`. The Marked Trails resources are created only when `marked_trails_app_origins` is not empty; without it the deploy is the render stack alone. A cloud build needs these steps, in order:
@@ -262,6 +276,7 @@ Weather Sync fills a shared hourly weather cache for a project's stages from the
 - **Per-user quotas** (configured in `.env`): `MAX_PROJECTS_PER_USER=25`, `MAX_STAGES_PER_PROJECT=30`, `MAX_ACTIVE_RENDERS_PER_USER=1` (alongside `MAX_PHOTOS_PER_PROJECT=100`).
 - **Server Render caps**: `SERVER_RENDER_MAX_DURATION_S=120.0`, `SERVER_RENDER_MAX_FPS_LOCAL=30`, and `SERVER_RENDER_MAX_FPS_REMOTE=60`. Local browser export remains uncapped by these server limits.
 - **AWS Lambda concurrency ceiling**: `RENDER_REMOTE_MAX_INFLIGHT=3` throttles the remote outbox dispatcher across API workers. Pair this with `reserved_concurrent_executions = 24` (`3 x 8`) in `infra/terraform/standalone-remote-render/terraform.tfvars`.
+  Accounts with a low Lambda concurrency quota must set `reserved_concurrent_executions = -1` or request a quota increase, because AWS keeps at least 100 unreserved executions.
 - **Multi-worker API & SSE scaling**: `UVICORN_WORKERS=2` (default in `infra/compose.yaml`) runs multiple FastAPI workers safely behind Caddy. Open render SSE streams share one in-process PostgreSQL `LISTEN render_job_events` connection per API worker.
 - **PostgreSQL backups**: Schedule `scripts/backup-vps.sh` via host cron or systemd timer to capture `pg_dump --format=custom` archives, prune local files older than `BACKUP_RETENTION_DAYS` (default `14`), and optionally sync to S3/R2/B2 via `BACKUP_S3_URI` (and optional `BACKUP_S3_ENDPOINT_URL`):
 
