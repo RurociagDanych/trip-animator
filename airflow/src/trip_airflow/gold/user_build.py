@@ -40,6 +40,21 @@ def _has_silver(session_factory: sessionmaker[Session], user_id: uuid.UUID) -> b
     return found
 
 
+def _remove_gold_if_user_gone(
+    runtime: AirflowRuntime, user_id: uuid.UUID, gold_dir: Path | str | None
+) -> None:
+    """Delete the user's Gold after a failed build when the account is gone; never raises."""
+    try:
+        if _user_exists(runtime.session_factory, user_id):
+            return
+        logger.info(
+            "Removing Gold of user %s: the build failed after the account was deleted", user_id
+        )
+        delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
+    except Exception as exc:
+        logger.warning("Could not clean up Gold of user %s: %s", user_id, type(exc).__name__)
+
+
 def build_user_gold(
     runtime: AirflowRuntime,
     user_id: uuid.UUID,
@@ -61,33 +76,41 @@ def build_user_gold(
             return _skipped(user_id, "build_in_progress")
         if not _user_exists(runtime.session_factory, user_id):
             logger.info("Skipping Gold build for user %s: the account no longer exists", user_id)
+            # A retry after a failed build may find files published after the account sweep.
+            delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
             return _skipped(user_id, "user_missing")
         if not _has_silver(runtime.session_factory, user_id):
             logger.info("Skipping Gold build for user %s: no Silver Parquet objects", user_id)
             return _skipped(user_id, "no_silver")
 
-        with runtime.session_factory() as db:
-            materialized = materialize_gold_marts(
-                db,
-                runtime.store,
-                user_id,
-                gold_dir=gold_dir,
-                dbt_project_dir=dbt_project_dir,
-                timeout_seconds=timeout_seconds,
-                summit_names=summit_names,
+        try:
+            with runtime.session_factory() as db:
+                materialized = materialize_gold_marts(
+                    db,
+                    runtime.store,
+                    user_id,
+                    gold_dir=gold_dir,
+                    dbt_project_dir=dbt_project_dir,
+                    timeout_seconds=timeout_seconds,
+                    summit_names=summit_names,
+                )
+            stage_count = int(materialized["silver_count"])
+            validate_gold_marts(
+                user_id=user_id, gold_dir=gold_dir, expected_stage_count=stage_count
             )
-        stage_count = int(materialized["silver_count"])
-        validate_gold_marts(user_id=user_id, gold_dir=gold_dir, expected_stage_count=stage_count)
-        published = publish_gold_duckdb(
-            runtime.store, user_id, gold_dir=gold_dir, dbt_project_dir=dbt_project_dir
-        )
+            published = publish_gold_duckdb(
+                runtime.store, user_id, gold_dir=gold_dir, dbt_project_dir=dbt_project_dir
+            )
 
-        if not _user_exists(runtime.session_factory, user_id):
-            logger.info(
-                "Removing Gold of user %s: the account was deleted during the build", user_id
-            )
-            delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
-            return _skipped(user_id, "user_deleted")
+            if not _user_exists(runtime.session_factory, user_id):
+                logger.info(
+                    "Removing Gold of user %s: the account was deleted during the build", user_id
+                )
+                delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
+                return _skipped(user_id, "user_deleted")
+        except Exception:
+            _remove_gold_if_user_gone(runtime, user_id, gold_dir)
+            raise
 
     return {
         "status": "success",
