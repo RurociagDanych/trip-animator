@@ -8,13 +8,16 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 from trip_api.db import User
 from trip_telemetry import SummitNamesLoader
 
 from trip_airflow.dbt_gold import materialize_gold_marts
+from trip_airflow.gold import build_state
 from trip_airflow.gold.build_lock import user_build_lock
 from trip_airflow.gold.cleanup import delete_user_gold
+from trip_airflow.gold.input_fingerprint import user_gold_input_fingerprint
 from trip_airflow.gold.publish import publish_gold_duckdb
 from trip_airflow.gold.refs import _list_active_stage_silver_refs
 from trip_airflow.gold.validate import validate_gold_marts
@@ -80,8 +83,16 @@ def build_user_gold(
             delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
             return _skipped(user_id, "user_missing")
         if not _has_silver(runtime.session_factory, user_id):
-            logger.info("Skipping Gold build for user %s: no Silver Parquet objects", user_id)
-            return _skipped(user_id, "no_silver")
+            logger.info("Removing Gold of user %s: no Silver Parquet objects remain", user_id)
+            delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
+            build_state.delete_build_state(runtime.session_factory, user_id)
+            return {**_skipped(user_id, "no_silver"), "gold_removed": True}
+
+        # Read before the refs: a write in between only costs one extra build, never a missed one.
+        with runtime.session_factory() as db:
+            fingerprint = user_gold_input_fingerprint(db, user_id, dbt_project_dir)
+        attempt_at = build_state.utcnow()
+        build_state.record_attempt_start(runtime.session_factory, user_id, attempt_at)
 
         try:
             with runtime.session_factory() as db:
@@ -108,7 +119,16 @@ def build_user_gold(
                 )
                 delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
                 return _skipped(user_id, "user_deleted")
-        except Exception:
+            try:
+                build_state.record_build_success(
+                    runtime.session_factory, user_id, fingerprint, build_state.utcnow()
+                )
+            except IntegrityError:
+                logger.info("Removing Gold of user %s: the account was deleted", user_id)
+                delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
+                return _skipped(user_id, "user_deleted")
+        except Exception as exc:
+            build_state.record_error_class(runtime.session_factory, user_id, type(exc).__name__)
             _remove_gold_if_user_gone(runtime, user_id, gold_dir)
             raise
 
