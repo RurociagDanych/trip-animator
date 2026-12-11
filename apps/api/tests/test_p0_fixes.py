@@ -26,7 +26,7 @@ from trip_api.services import (
     stage_chart_cache_key,
     stage_events_cache_key,
 )
-from trip_object_store import LocalObjectStore, ObjectStream, S3ObjectStore
+from trip_object_store import LocalObjectStore, ObjectStream, S3ObjectStore, gold_user_key
 
 if TYPE_CHECKING:
     from conftest import HarnessFactory
@@ -121,6 +121,7 @@ class _FakeS3Client:
 
 def test_gold_sync_s3_etag_atomic_swap_and_404_fallback(tmp_path: Path) -> None:
     reset_gold_sync_cache()
+    user_id = uuid.uuid4()
     gold_dir = tmp_path / "ecs_gold"
     cfg = Settings(
         app_env="test",
@@ -141,8 +142,8 @@ def test_gold_sync_s3_etag_atomic_swap_and_404_fallback(tmp_path: Path) -> None:
     fake_client = _FakeS3Client()
     store.client = fake_client
 
-    path0 = ensure_local_gold_duckdb(store, cfg)
-    assert path0 == gold_dir / "trip_analytics.duckdb"
+    path0 = ensure_local_gold_duckdb(store, cfg, user_id)
+    assert path0 == gold_dir / "users" / str(user_id) / "trip_analytics.duckdb"
     assert not path0.exists()
     assert fake_client.head_calls == 1
     assert fake_client.get_calls == 0
@@ -150,8 +151,8 @@ def test_gold_sync_s3_etag_atomic_swap_and_404_fallback(tmp_path: Path) -> None:
     v1_bytes = _build_duckdb_bytes(
         tmp_path, "CREATE TABLE t_ver (v INTEGER); INSERT INTO t_ver VALUES (1);"
     )
-    fake_client.objects[cfg.gold_s3_key] = (v1_bytes, '"etag-v1"')
-    path1 = ensure_local_gold_duckdb(store, cfg)
+    fake_client.objects[gold_user_key(user_id)] = (v1_bytes, '"etag-v1"')
+    path1 = ensure_local_gold_duckdb(store, cfg, user_id)
     assert path1.is_file()
     assert fake_client.head_calls == 2
     assert fake_client.get_calls == 1
@@ -161,21 +162,21 @@ def test_gold_sync_s3_etag_atomic_swap_and_404_fallback(tmp_path: Path) -> None:
     finally:
         con.close()
 
-    path_cached = ensure_local_gold_duckdb(store, cfg)
+    path_cached = ensure_local_gold_duckdb(store, cfg, user_id)
     assert path_cached == path1
     assert fake_client.head_calls == 2
     assert fake_client.get_calls == 1
 
     cfg_no_ttl = cfg.model_copy(update={"gold_sync_interval_s": 0.0})
-    ensure_local_gold_duckdb(store, cfg_no_ttl)
+    ensure_local_gold_duckdb(store, cfg_no_ttl, user_id)
     assert fake_client.head_calls == 3
     assert fake_client.get_calls == 1
 
     v2_bytes = _build_duckdb_bytes(
         tmp_path, "CREATE TABLE t_ver (v INTEGER); INSERT INTO t_ver VALUES (2);"
     )
-    fake_client.objects[cfg.gold_s3_key] = (v2_bytes, '"etag-v2"')
-    path2 = ensure_local_gold_duckdb(store, cfg_no_ttl)
+    fake_client.objects[gold_user_key(user_id)] = (v2_bytes, '"etag-v2"')
+    path2 = ensure_local_gold_duckdb(store, cfg_no_ttl, user_id)
     assert fake_client.head_calls == 4
     assert fake_client.get_calls == 2
     con = duckdb.connect(str(path2), read_only=True)
@@ -185,8 +186,8 @@ def test_gold_sync_s3_etag_atomic_swap_and_404_fallback(tmp_path: Path) -> None:
         con.close()
 
     # Corrupt payload or transient S3 error preserves stale valid local file
-    fake_client.objects[cfg.gold_s3_key] = (b"NOT_A_DUCKDB_FILE", '"etag-bad"')
-    ensure_local_gold_duckdb(store, cfg_no_ttl)
+    fake_client.objects[gold_user_key(user_id)] = (b"NOT_A_DUCKDB_FILE", '"etag-bad"')
+    ensure_local_gold_duckdb(store, cfg_no_ttl, user_id)
     con = duckdb.connect(str(path2), read_only=True)
     try:
         assert con.execute("SELECT v FROM t_ver").fetchone() == (2,)
@@ -194,13 +195,13 @@ def test_gold_sync_s3_etag_atomic_swap_and_404_fallback(tmp_path: Path) -> None:
         con.close()
 
     fake_client.head_error = RuntimeError("S3 unavailable")
-    ensure_local_gold_duckdb(store, cfg_no_ttl)
+    ensure_local_gold_duckdb(store, cfg_no_ttl, user_id)
     con = duckdb.connect(str(path2), read_only=True)
     try:
         assert con.execute("SELECT v FROM t_ver").fetchone() == (2,)
     finally:
         con.close()
-    assert not list(gold_dir.glob(".trip_analytics.duckdb.tmp.*"))
+    assert not list(gold_dir.rglob(".trip_analytics.duckdb.tmp.*"))
 
 
 def test_heatmap_and_career_year_activity_filters_and_mutated_activity_type(
@@ -210,7 +211,7 @@ def test_heatmap_and_career_year_activity_filters_and_mutated_activity_type(
     gold_dir = tmp_path / "gold_data"
     gold_dir.mkdir(parents=True, exist_ok=True)
     h = make_harness(gold_output_dir=str(gold_dir), rate_limit_gpx_max=30)
-    h.create_user("alice@example.com")
+    alice_id = h.create_user("alice@example.com").id
     alice, csrf = h.login_client("alice@example.com")
 
     proj1 = alice.post(
@@ -253,7 +254,9 @@ def test_heatmap_and_career_year_activity_filters_and_mutated_activity_type(
         headers={"X-CSRF-Token": csrf},
     ).json()["id"]
 
-    con = duckdb.connect(str(gold_dir / "trip_analytics.duckdb"))
+    user_gold_dir = gold_dir / "users" / str(alice_id)
+    user_gold_dir.mkdir(parents=True)
+    con = duckdb.connect(str(user_gold_dir / "trip_analytics.duckdb"))
     try:
         con.execute(
             "CREATE TABLE mart_stage_geo_context "

@@ -230,7 +230,7 @@ def get_career_analytics(
         ab["elev"] += elev
         ab["moving"] += mov
 
-    gold_db_path = ensure_local_gold_duckdb(store, settings)
+    gold_db_path = ensure_local_gold_duckdb(store, settings, auth.user.id)
     countries_visited, _ = _query_gold_countries_and_stages(
         gold_db_path,
         owned_ids_str,
@@ -384,7 +384,7 @@ def get_analytics_heatmap(
             )
         )
 
-    gold_db_path = ensure_local_gold_duckdb(store, settings)
+    gold_db_path = ensure_local_gold_duckdb(store, settings, auth.user.id)
     hex_cells = _query_gold_heatmap_cells(
         gold_db_path,
         owned_ids_str,

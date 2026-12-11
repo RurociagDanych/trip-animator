@@ -37,6 +37,7 @@ from trip_api.services import (
     stage_lod_cache_key,
     stage_timeline_cache_key,
 )
+from trip_object_store import gold_user_candidate_key, gold_user_key
 
 if TYPE_CHECKING:
     from conftest import HarnessFactory
@@ -561,6 +562,12 @@ def test_delete_account_with_password_purges_db_objects_and_deauthorizes_strava(
     object_keys: list[str] = []
     other_key = "bronze/other-user/keep.gpx"
     harness.store.put_bytes(other_key, b"keep")
+    gold_keys = [
+        gold_user_key(user.id),
+        gold_user_candidate_key(user.id, uuid.uuid4()),
+    ]
+    other_gold_key = gold_user_key(other_user.id)
+    harness.store.put_bytes(other_gold_key, b"keep-gold")
 
     with harness.session_factory() as db:
         proj = Project(owner_user_id=user.id, title="Delete Trip", settings_json={})
@@ -664,7 +671,7 @@ def test_delete_account_with_password_purges_db_objects_and_deauthorizes_strava(
             ]
         )
 
-    for obj_key in object_keys:
+    for obj_key in [*object_keys, *gold_keys]:
         harness.store.put_bytes(obj_key, b"payload")
 
     client, csrf = harness.login_client("delete-me@example.com", "correct-horse-battery-staple")
@@ -696,10 +703,11 @@ def test_delete_account_with_password_purges_db_objects_and_deauthorizes_strava(
         client.close()
 
     assert deauth_tokens == ["strava-live-access-token"]
-    for obj_key in object_keys:
+    for obj_key in [*object_keys, *gold_keys]:
         with pytest.raises(FileNotFoundError):
             harness.store.get_bytes(obj_key)
     assert harness.store.get_bytes(other_key) == b"keep"
+    assert harness.store.get_bytes(other_gold_key) == b"keep-gold"
 
     with harness.session_factory() as db:
         assert db.get(User, user.id) is None

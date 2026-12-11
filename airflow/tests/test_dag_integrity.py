@@ -60,22 +60,19 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     assert str(gold_dag.schedule) == "0 * * * *"
     assert set(gold_dag.tags) == {"trip-animator", "medallion", "dbt", "gold"}
     assert set(gold_dag.task_ids) == {
-        "discover_silver_parquets",
-        "has_silver_parquets",
-        "materialize_gold_marts",
-        "validate_gold_marts",
-        "publish_gold_duckdb",
+        "sweep_orphan_gold_dirs",
+        "list_gold_users",
+        "build_gold_for_user",
+        "remove_legacy_shared_gold_files",
     }
-    assert gold_dag.get_task("discover_silver_parquets").downstream_task_ids == {
-        "has_silver_parquets"
-    }
-    assert gold_dag.get_task("has_silver_parquets").downstream_task_ids == {
-        "materialize_gold_marts"
-    }
-    assert gold_dag.get_task("materialize_gold_marts").downstream_task_ids == {
-        "validate_gold_marts"
-    }
-    assert gold_dag.get_task("validate_gold_marts").downstream_task_ids == {"publish_gold_duckdb"}
+    assert gold_dag.get_task("sweep_orphan_gold_dirs").downstream_task_ids == {"list_gold_users"}
+    assert gold_dag.get_task("list_gold_users").downstream_task_ids == {"build_gold_for_user"}
+    build_task = gold_dag.get_task("build_gold_for_user")
+    assert build_task.downstream_task_ids == {"remove_legacy_shared_gold_files"}
+    assert build_task.max_active_tis_per_dagrun == 2
+    assert build_task.is_mapped
+    legacy_task = gold_dag.get_task("remove_legacy_shared_gold_files")
+    assert legacy_task.trigger_rule == "none_failed"
 
     strava_dag = dagbag.dags["trip_strava_incremental_sync"]
     assert str(strava_dag.schedule) == "* * * * *"
