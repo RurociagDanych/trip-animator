@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import statistics
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -49,7 +50,12 @@ EVENTS_SIDECAR_VERSION = 2
 
 
 def _connect_duckdb_with_spatial() -> duckdb.DuckDBPyConnection:
-    con = duckdb.connect(database=":memory:")
+    # Containers whose HOME is a noexec tmpfs load the extensions baked into the image instead.
+    extension_dir = os.environ.get("TRIP_DUCKDB_EXTENSION_DIRECTORY", "").strip()
+    if extension_dir:
+        con = duckdb.connect(database=":memory:", config={"extension_directory": extension_dir})
+    else:
+        con = duckdb.connect(database=":memory:")
     try:
         con.execute("LOAD spatial;")
     except duckdb.Error:

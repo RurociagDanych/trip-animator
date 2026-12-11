@@ -5,6 +5,8 @@ trip_telemetry_duckdb:
       type: duckdb
       path: "{{ env_var('DBT_DUCKDB_PATH', '../data/gold/trip_analytics.duckdb') }}"
       threads: 4
+      config_options:
+        extension_directory: "{{ env_var('TRIP_DUCKDB_EXTENSION_DIRECTORY', '~/.duckdb/extensions') }}"
       extensions:
         - parquet
         - spatial

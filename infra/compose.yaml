@@ -448,6 +448,8 @@ services:
       <<: *app-env
       HOME: /tmp
       AIRFLOW_HOME: /opt/airflow
+      # /tmp is a noexec tmpfs, so DuckDB loads the extensions the image installed.
+      TRIP_DUCKDB_EXTENSION_DIRECTORY: /home/appuser/.duckdb/extensions
       GOLD_OUTPUT_DIR: /data/gold
       MARKED_TRAILS_WORK_DIR: /work/marked-trails
       TRIP_SUMMIT_NAMES_CACHE_DIR: /data/summit-names/airflow
