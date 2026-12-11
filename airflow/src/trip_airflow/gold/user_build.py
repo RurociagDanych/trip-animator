@@ -101,11 +101,12 @@ def build_user_gold(
             # A retry after a failed build may find files published after the account sweep.
             delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
             return _skipped(user_id, "user_missing")
+        # Read before the refs: a write in between only costs one extra build, never a missed one.
+        with runtime.session_factory() as db:
+            fingerprint = user_gold_input_fingerprint(db, user_id, dbt_project_dir)
         if not _has_silver(runtime.session_factory, user_id):
             logger.info("Removing Gold of user %s: no Silver Parquet objects remain", user_id)
             delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
-            with runtime.session_factory() as db:
-                fingerprint = user_gold_input_fingerprint(db, user_id, dbt_project_dir)
             if fingerprint is None:
                 build_state.delete_build_state(runtime.session_factory, user_id)
             else:
@@ -119,9 +120,6 @@ def build_user_gold(
                     return _skip_deleted_user_or_raise(runtime, user_id, gold_dir, exc)
             return {**_skipped(user_id, "no_silver"), "gold_removed": True}
 
-        # Read before the refs: a write in between only costs one extra build, never a missed one.
-        with runtime.session_factory() as db:
-            fingerprint = user_gold_input_fingerprint(db, user_id, dbt_project_dir)
         attempt_at = build_state.utcnow()
         try:
             build_state.record_attempt_start(runtime.session_factory, user_id, attempt_at)
