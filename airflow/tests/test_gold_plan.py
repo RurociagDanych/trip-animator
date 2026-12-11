@@ -270,3 +270,33 @@ def test_a_failing_housekeeping_step_never_blocks_planning(
     monkeypatch.setattr(plan, "remove_orphan_user_dirs", _boom)
     monkeypatch.setattr(plan, "remove_legacy_shared_gold", _boom)
     assert env.plan() == [alice]
+
+
+def test_a_real_silver_change_goes_before_a_schema_bump_wave(env: _Env, tmp_path: Path) -> None:
+    new_dir = _dbt_dir(tmp_path, 2)
+    wave = [env.user() for _ in range(5)]
+    for index, user in enumerate(wave):
+        env.built(
+            user,
+            last_attempt_at=NOW - timedelta(hours=2, minutes=index),
+            built_at=NOW - timedelta(hours=2, minutes=index),
+        )
+    changer = env.user()
+    with env.h.session_factory() as db:
+        built_fp = all_gold_input_fingerprints(db, new_dir)[changer]
+    env.state(
+        changer,
+        built_input_fingerprint=built_fp,
+        built_at=NOW - timedelta(minutes=1),
+        last_attempt_at=NOW - timedelta(minutes=1),
+    )
+    env.h.ingest_sample_stage(env.h.create_project(changer))
+
+    with env.h.session_factory() as db:
+        planned = plan_gold_builds(
+            db, env.h.store, now=NOW, gold_dir=env.h.gold_dir, dbt_project_dir=new_dir
+        )
+
+    assert planned[0] == changer
+    assert len(planned) == 4
+    assert set(planned[1:]) <= set(wave)
