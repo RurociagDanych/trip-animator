@@ -91,7 +91,7 @@ Status: shipped.
 - Failures back off per user by `min(2^n, 60)` minutes, recorded when an attempt starts so a killed build counts as failed. A Silver change during backoff does not bypass it.
 - A user left with no stage Silver has their Gold and state row removed within about a minute. The legacy shared Gold file is removed once every user with Silver has a completed build.
 - Only stage Silver counts. A Strava import that only adds Vault (Library) activities changes no Gold input and triggers no build.
-- Deviations from the card wording, accepted by the owner: change detection instead of an Asset or an explicit trigger, and the hourly safety net became the 24 h per-user staleness rule.
+- The owner asked for Gold rebuilds right after new Silver. The change-detection mechanism (a fingerprint instead of an Asset or an explicit trigger), the 24 h per-user staleness rule in place of the hourly safety net, and the decoupling of overlapping DAG runs are controller decisions taken after a heavy review, not owner decisions.
 
 ## Marked Trails
 
