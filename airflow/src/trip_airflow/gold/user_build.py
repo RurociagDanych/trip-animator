@@ -85,7 +85,16 @@ def build_user_gold(
         if not _has_silver(runtime.session_factory, user_id):
             logger.info("Removing Gold of user %s: no Silver Parquet objects remain", user_id)
             delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
-            build_state.delete_build_state(runtime.session_factory, user_id)
+            with runtime.session_factory() as db:
+                fingerprint = user_gold_input_fingerprint(db, user_id, dbt_project_dir)
+            if fingerprint is None:
+                build_state.delete_build_state(runtime.session_factory, user_id)
+            else:
+                # The fingerprint counts keys the build ignores (such as blank ones); recording
+                # it as built stops the planner from cleaning up this user every minute.
+                build_state.record_build_success(
+                    runtime.session_factory, user_id, fingerprint, build_state.utcnow()
+                )
             return {**_skipped(user_id, "no_silver"), "gold_removed": True}
 
         # Read before the refs: a write in between only costs one extra build, never a missed one.

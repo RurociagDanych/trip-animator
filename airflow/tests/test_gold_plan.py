@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from conftest import AirflowTaskHarness
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from test_airflow_tasks import _write_minimal_marts
 from test_gold_input_fingerprint import _dbt_dir
 from test_gold_per_user_build import _runtime
@@ -306,3 +306,22 @@ def test_the_legacy_shared_file_stays_when_no_user_has_stage_silver(env: _Env) -
     env.h.store.put_bytes(LEGACY_SHARED_GOLD_KEY, b"legacy")
     assert env.plan() == []
     assert env.h.store.exists(LEGACY_SHARED_GOLD_KEY)
+
+
+def test_a_whitespace_only_silver_key_is_cleaned_up_once_not_every_minute(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(build_state, "utcnow", lambda: NOW)
+    alice = env.user()
+    with env.h.session_factory() as db:
+        db.execute(update(Stage).values(silver_object_key="   "))
+        db.commit()
+    assert env.plan() == [alice]
+
+    result = build_user_gold(
+        _runtime(env.h), alice, gold_dir=env.h.gold_dir, dbt_project_dir=env.dbt_dir
+    )
+
+    assert result["reason"] == "no_silver"
+    assert env.plan(NOW + timedelta(minutes=1)) == []
+    assert env.plan(NOW + timedelta(minutes=2)) == []
