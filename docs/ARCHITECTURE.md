@@ -130,6 +130,7 @@ flowchart LR
 3. **Gold (`dbt/` via `dbt-duckdb` + DuckDB `spatial`)**:
    - Declarative SQL models transforming Silver GeoParquet into trip and stage KPI marts (`total_distance_m`, `elevation_gain_m`, `elevation_loss_m`, `moving_seconds`, `elapsed_seconds`, `avg_moving_speed_mps`, `max_speed_mps`, `vam_m_per_h`, `max_grade_pct`, `avg_hr_bpm`, `avg_watts`).
    - Enforces dbt data quality tests (`not_null`, valid coordinate bounds, monotonic `cum_dist_m` per stage).
+   - One DuckDB file per user (`gold/users/{user_id}/trip_analytics.duckdb`); the API opens only the authenticated user's file, so no mart needs a user id column.
    - Serves low-latency LTTB-downsampled telemetry series for synchronized `uPlot` elevation/speed scrubbing in the Editor.
 
 ---
@@ -277,7 +278,7 @@ All services derive runtime configuration from the repository root `.env` contra
 | Security | `SESSION_SECRET` (min 32 bytes), `SESSION_COOKIE_NAME`, `SESSION_TTL_HOURS`, `TOKEN_ENCRYPTION_KEY` (base64 32-byte AES-256-GCM key), `ALLOWED_ORIGINS` (`COMPOSE_ALLOWED_ORIGINS` in Compose), `FORWARDED_ALLOW_IPS`, `METRICS_TOKEN` | `api`, `compose` |
 | Rate limits | `RATE_LIMIT_<ACTION>_MAX` and `RATE_LIMIT_<ACTION>_WINDOW_S` for `LOGIN`, `REGISTER`, `VERIFY_EMAIL`, `RESEND_VERIFICATION`, `FORGOT_PASSWORD`, `RESET_PASSWORD`, `GOOGLE_AUTH`, `GPX`, `PHOTO`, `STRAVA_IMPORT`, `STRAVA_WEBHOOK`, `SHARE`, `RENDER`, `VOUCHER_REDEEM`, `WEATHER_SYNC` (plus `*_ACCOUNT_MAX` for `LOGIN`, `REGISTER`, `RESEND_VERIFICATION`, `FORGOT_PASSWORD`), `RATE_LIMIT_RETENTION_HOURS` | `api` |
 | Quotas & retention | `MAX_PROJECTS_PER_USER`, `MAX_STAGES_PER_PROJECT`, `MAX_ACTIVE_RENDERS_PER_USER`, `SERVER_RENDER_MAX_DURATION_S`, `SERVER_RENDER_MAX_FPS_LOCAL`, `SERVER_RENDER_MAX_FPS_REMOTE`, `RENDER_RETENTION_DAYS` | `api`, `compose` |
-| Object storage | `OBJECT_STORE_BACKEND` (`local` or `s3`), `LOCAL_OBJECT_STORE_DIR`, `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_REGION`, `COMPOSE_OBJECT_STORE_BACKEND`, `COMPOSE_S3_ENDPOINT_URL`, `GOLD_OUTPUT_DIR`, `GOLD_S3_KEY`, `GOLD_SYNC_INTERVAL_S` | `api`, `worker`, `compose`, `airflow` (`GOLD_OUTPUT_DIR`) |
+| Object storage | `OBJECT_STORE_BACKEND` (`local` or `s3`), `LOCAL_OBJECT_STORE_DIR`, `S3_ENDPOINT_URL`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_BUCKET`, `S3_REGION`, `COMPOSE_OBJECT_STORE_BACKEND`, `COMPOSE_S3_ENDPOINT_URL`, `GOLD_OUTPUT_DIR`, `GOLD_SYNC_INTERVAL_S` | `api`, `worker`, `compose`, `airflow` (`GOLD_OUTPUT_DIR`) |
 | Strava | `STRAVA_CLIENT_ID`, `STRAVA_CLIENT_SECRET`, `STRAVA_REDIRECT_URI`, `STRAVA_VERIFY_TOKEN`, `STRAVA_WEBHOOK_SUBSCRIPTION_ID`, `STRAVA_API_BASE_URL`, `STRAVA_DAILY_SYNC_INTERVAL_S`, `STRAVA_LOGIN_SYNC_COOLDOWN_S`, `STRAVA_MANUAL_SYNC_LIMIT`, `STRAVA_MANUAL_SYNC_WINDOW_S` | `api` |
 | Activity Library reuse readiness | `REUSE_STATUS_BUDGET_S` (time budget of one reuse-status request, default 5), `REUSE_BACKFILL_BATCH_SIZE` (rows the minute Airflow DAG verifies per run, default 100), `REUSE_BACKFILL_BUDGET_S` (its time budget per run, default 20) | `api` |
 | Google sign-in | `GOOGLE_AUTH_CLIENT_ID`, `GOOGLE_AUTH_CLIENT_SECRET` (both or neither), `GOOGLE_AUTH_REDIRECT_URI` (https in production) | `api` |

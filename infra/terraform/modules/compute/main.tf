@@ -658,7 +658,7 @@ data "aws_iam_policy_document" "dbt_task_s3" {
   statement {
     sid       = "WriteGoldObjects"
     effect    = "Allow"
-    actions   = ["s3:PutObject", "s3:GetObject"]
+    actions   = ["s3:PutObject", "s3:GetObject", "s3:DeleteObject"]
     resources = ["${local.objects_bucket_arn}/gold/*"]
   }
 
@@ -1048,15 +1048,22 @@ resource "aws_ecs_task_definition" "dbt" {
         "python",
         "-c",
         join("\n", [
-          "from trip_airflow.dbt_gold import discover_silver_parquets, materialize_gold_marts, publish_gold_duckdb, validate_gold_marts",
+          "import sys",
+          "from trip_airflow import build_user_gold, list_users_with_silver, remove_legacy_shared_gold",
           "from trip_airflow.runtime import open_runtime",
+          "failed = 0",
           "with open_runtime() as rt:",
           "    with rt.session_factory() as db:",
-          "        disc = discover_silver_parquets(db)",
-          "        res = materialize_gold_marts(db, rt.store, gold_key=rt.settings.gold_s3_key) if disc.get('silver_count', 0) > 0 else None",
-          "    if res:",
-          "        validate_gold_marts(expected_stage_count=res['silver_count'])",
-          "        publish_gold_duckdb(rt.store, key=rt.settings.gold_s3_key)",
+          "        user_ids = list_users_with_silver(db)",
+          "    for user_id in user_ids:",
+          "        try:",
+          "            print(build_user_gold(rt, user_id))",
+          "        except Exception as exc:",
+          "            failed += 1",
+          "            print(f'Gold build failed for user {user_id}: {type(exc).__name__}')",
+          "    if user_ids and not failed:",
+          "        remove_legacy_shared_gold(rt.store)",
+          "sys.exit(1 if failed else 0)",
         ]),
       ]
 
