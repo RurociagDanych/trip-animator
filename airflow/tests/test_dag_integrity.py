@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from airflow.task.priority_strategy import _AbsolutePriorityWeightStrategy
 
 pytest.importorskip("airflow")
 
@@ -79,10 +78,6 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     assert str(strava_dag.schedule) == "* * * * *"
     assert strava_dag.is_paused_upon_creation is False
     assert strava_dag.get_task("schedule_and_process_vault_syncs").priority_weight == 10
-    assert isinstance(
-        strava_dag.get_task("schedule_and_process_vault_syncs").weight_rule,
-        _AbsolutePriorityWeightStrategy,
-    )
     assert set(strava_dag.tags) == {"trip-animator", "strava", "vault"}
     assert set(strava_dag.task_ids) == {"schedule_and_process_vault_syncs"}
     serialized = SerializedDAG.to_dict(strava_dag)
@@ -90,6 +85,8 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     serialized_task = serialized["dag"]["tasks"][0][Encoding.VAR]
     assert serialized_task["task_id"] == "schedule_and_process_vault_syncs"
     assert serialized_task["task_type"] == "_PythonDecoratedOperator"
+    assert serialized_task["weight_rule"] == "absolute"
+    assert serialized_task["priority_weight"] == 10
 
     maint_dag = dagbag.dags["trip_platform_maintenance_and_audit"]
     assert str(maint_dag.schedule) == "0 3 * * *"
