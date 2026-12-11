@@ -74,6 +74,11 @@ def remove_legacy_shared_gold(
         if path.is_file() or path.is_symlink():
             path.unlink()
             local_removed = True
+    # Interrupted legacy builds and API syncs leave temp files at the root of the Gold directory.
+    for leftover in root.glob(f".{GOLD_DB_FILE}.tmp.*"):
+        if leftover.is_file() or leftover.is_symlink():
+            leftover.unlink()
+            local_removed = True
     cache = root / SILVER_CACHE_DIR
     if cache.is_dir():
         shutil.rmtree(cache)
