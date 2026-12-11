@@ -74,9 +74,9 @@ def plan_gold_builds(
 
     changed: list[tuple[datetime, uuid.UUID]] = []
     stale: list[tuple[datetime, uuid.UUID]] = []
-    for user_id, state in states.items():
+    for user_id, existing in states.items():
         if user_id not in fingerprints:
-            changed.append((_as_utc(state.last_attempt_at) or _EPOCH, user_id))
+            changed.append((_as_utc(existing.last_attempt_at) or _EPOCH, user_id))
     for user_id, fingerprint in fingerprints.items():
         state = states.get(user_id)
         built_at = _as_utc(state.built_at) if state is not None else None
