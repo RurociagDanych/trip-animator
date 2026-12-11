@@ -42,11 +42,6 @@ def _require_uuid(value: object, name: str) -> uuid.UUID:
     return value
 
 
-def gold_users_prefix() -> str:
-    """Return the prefix that holds every per-user Gold folder."""
-    return _GOLD_USERS_PREFIX
-
-
 def gold_user_prefix(user_id: uuid.UUID) -> str:
     """Return the slash-terminated Gold prefix of one user; it cannot match another user."""
     return f"{_GOLD_USERS_PREFIX}{_require_uuid(user_id, 'user_id')}/"

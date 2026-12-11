@@ -8,7 +8,6 @@ from trip_object_store.keys import (
     gold_user_candidate_key,
     gold_user_key,
     gold_user_prefix,
-    gold_users_prefix,
 )
 from trip_object_store.local import LocalObjectStore
 from trip_object_store.ranges import InvalidRangeError, ObjectStream, parse_byte_range
@@ -29,7 +28,6 @@ __all__ = [
     "gold_user_candidate_key",
     "gold_user_key",
     "gold_user_prefix",
-    "gold_users_prefix",
     "is_not_found_error",
     "materialize",
     "parse_byte_range",
