@@ -7,16 +7,33 @@ from typing import Any
 import pytest
 from conftest import AirflowTaskHarness
 from sqlalchemy import delete, select
+from test_airflow_tasks import _write_minimal_marts
 from test_gold_per_user_build import _runtime
 from test_gold_plan import NOW, _Env
 from trip_airflow.gold import build_state, user_build
 from trip_airflow.gold.user_build import build_user_gold
 from trip_api.db import Project, Stage
+from trip_api.gold_build_state import GoldBuildState
+from trip_object_store import LEGACY_SHARED_GOLD_KEY
 
 
 @pytest.fixture
 def env(airflow_harness: AirflowTaskHarness, tmp_path: Path) -> _Env:
     return _Env(airflow_harness, tmp_path)
+
+
+@pytest.fixture
+def fake_dbt(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    calls: list[int] = []
+
+    def _fake(silver_glob: str, out_dir: Path, **_: Any) -> dict[str, Any]:
+        calls.append(1)
+        files = sorted(Path(silver_glob).parent.parent.rglob("*.parquet"))
+        _write_minimal_marts(out_dir / "trip_analytics.duckdb", stages=len(files))
+        return {}
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _fake)
+    return calls
 
 
 def _build(env: _Env, user_id: Any) -> dict[str, Any]:
@@ -47,3 +64,23 @@ def test_silver_arriving_during_the_no_silver_cleanup_is_planned_again(
     result = _build(env, alice)
     assert result["reason"] == "no_silver"
     assert env.plan(NOW + timedelta(minutes=1)) == [alice]
+
+
+def test_a_first_partial_build_opens_the_legacy_gate(
+    env: _Env, fake_dbt: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(build_state, "utcnow", lambda: NOW)
+    h = env.h
+    alice = h.create_user("partial@example.com")
+    project = h.create_project(alice.id)
+    for name in ("a", "b", "c"):
+        h.ingest_sample_stage(project, name=name)
+    missing = h.ingest_sample_stage(project, name="missing")
+    h.store.delete(missing.silver_object_key)
+    h.store.put_bytes(LEGACY_SHARED_GOLD_KEY, b"legacy")
+    assert _build(env, alice.id)["status"] == "success"
+    with h.session_factory() as db:
+        state = db.get(GoldBuildState, alice.id)
+        assert state is not None and state.built_at is not None
+    assert env.plan(NOW + timedelta(hours=1)) == [alice.id]
+    assert not h.store.exists(LEGACY_SHARED_GOLD_KEY)

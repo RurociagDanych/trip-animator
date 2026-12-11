@@ -85,12 +85,14 @@ def record_build_partial(
     """Keep the stored fingerprint and the failure count of a build that skipped Silver.
 
     The Gold was published, but a stage it should contain is missing, so the user must stay
-    planned (after the backoff) instead of waiting for the staleness rule.
+    planned (after the backoff) instead of waiting for the staleness rule. built_at is set
+    because a Gold exists now; planning still follows the fingerprint mismatch.
     """
     with session_factory() as db:
         state = db.get(GoldBuildState, user_id)
         if state is None:
             return
+        state.built_at = now
         _end_lease(state, error_class, now)
         db.commit()
 
