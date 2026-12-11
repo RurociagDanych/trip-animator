@@ -12,6 +12,7 @@ from conftest import AirflowTaskHarness
 from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.exc import StaleDataError
 from test_airflow_tasks import _write_minimal_marts
 from test_gold_per_user_build import _runtime, _two_users, _write_marker_db
 from trip_airflow.gold import build_state, user_build
@@ -19,7 +20,7 @@ from trip_airflow.gold.input_fingerprint import user_gold_input_fingerprint
 from trip_airflow.gold.layout import user_gold_db_path, user_gold_dir
 from trip_airflow.gold.plan import plan_gold_builds
 from trip_airflow.gold.user_build import build_user_gold
-from trip_api.db import Project, Stage
+from trip_api.db import Project, Stage, User
 from trip_api.gold_build_state import GoldBuildState
 
 T0 = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
@@ -207,6 +208,7 @@ def test_an_account_deleted_before_the_state_commit_removes_the_gold(
     alice, _ = _two_users(airflow_harness)
 
     def _fk_violation(*_: Any, **__: Any) -> None:
+        _delete_account(airflow_harness, alice.id)
         raise IntegrityError("insert", {}, Exception("fk"))
 
     monkeypatch.setattr(user_build.build_state, "record_build_success", _fk_violation)
@@ -276,3 +278,92 @@ def test_a_stage_missing_under_an_unchanged_key_keeps_the_user_in_retry(
     with h.session_factory() as db:
         assert plan_gold_builds(db, h.store, now=T0 + timedelta(minutes=1)) == []
         assert plan_gold_builds(db, h.store, now=T0 + timedelta(minutes=3)) == [user.id]
+
+
+def _db_error(kind: type[Exception]) -> Exception:
+    if kind is IntegrityError:
+        return IntegrityError("write", {}, Exception("fk"))
+    return StaleDataError("row vanished")
+
+
+def _delete_account(h: AirflowTaskHarness, user_id: uuid.UUID) -> None:
+    with h.session_factory() as db:
+        db.execute(delete(GoldBuildState).where(GoldBuildState.user_id == user_id))
+        db.execute(delete(Stage).where(Stage.project_id.in_(_project_ids(db, user_id))))
+        db.execute(delete(Project).where(Project.owner_user_id == user_id))
+        db.execute(delete(User).where(User.id == user_id))
+        db.commit()
+
+
+@pytest.mark.parametrize("kind", [IntegrityError, StaleDataError])
+def test_a_state_write_error_with_the_user_still_present_is_raised_and_keeps_the_gold(
+    airflow_harness: AirflowTaskHarness,
+    clock: list[datetime],
+    fake_dbt: None,
+    monkeypatch: pytest.MonkeyPatch,
+    kind: type[Exception],
+) -> None:
+    alice, _ = _two_users(airflow_harness)
+
+    def _fail(*_: Any, **__: Any) -> None:
+        raise _db_error(kind)
+
+    monkeypatch.setattr(user_build.build_state, "record_build_success", _fail)
+    with pytest.raises(kind):
+        build_user_gold(_runtime(airflow_harness), alice.id, gold_dir=airflow_harness.gold_dir)
+    assert user_gold_db_path(airflow_harness.gold_dir, alice.id).is_file()
+
+
+def test_a_stale_state_row_after_an_account_deletion_removes_the_gold(
+    airflow_harness: AirflowTaskHarness,
+    clock: list[datetime],
+    fake_dbt: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice, _ = _two_users(airflow_harness)
+
+    def _deleted_meanwhile(*_: Any, **__: Any) -> None:
+        _delete_account(airflow_harness, alice.id)
+        raise StaleDataError("row vanished")
+
+    monkeypatch.setattr(user_build.build_state, "record_build_success", _deleted_meanwhile)
+    result = build_user_gold(_runtime(airflow_harness), alice.id, gold_dir=airflow_harness.gold_dir)
+    assert result["reason"] == "user_deleted"
+    assert not user_gold_dir(airflow_harness.gold_dir, alice.id).exists()
+
+
+@pytest.mark.parametrize("kind", [IntegrityError, StaleDataError])
+def test_an_attempt_start_error_after_an_account_deletion_skips_the_user(
+    airflow_harness: AirflowTaskHarness,
+    clock: list[datetime],
+    monkeypatch: pytest.MonkeyPatch,
+    kind: type[Exception],
+) -> None:
+    alice, _ = _two_users(airflow_harness)
+    _write_marker_db(user_gold_db_path(airflow_harness.gold_dir, alice.id), stages=1)
+
+    def _deleted_meanwhile(*_: Any, **__: Any) -> None:
+        _delete_account(airflow_harness, alice.id)
+        raise _db_error(kind)
+
+    monkeypatch.setattr(user_build.build_state, "record_attempt_start", _deleted_meanwhile)
+    result = build_user_gold(_runtime(airflow_harness), alice.id, gold_dir=airflow_harness.gold_dir)
+    assert result["reason"] == "user_deleted"
+    assert not user_gold_dir(airflow_harness.gold_dir, alice.id).exists()
+
+
+def test_an_attempt_start_error_with_the_user_present_is_raised(
+    airflow_harness: AirflowTaskHarness,
+    clock: list[datetime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice, _ = _two_users(airflow_harness)
+    kept = _write_marker_db(user_gold_db_path(airflow_harness.gold_dir, alice.id), stages=1)
+
+    def _fail(*_: Any, **__: Any) -> None:
+        raise _db_error(IntegrityError)
+
+    monkeypatch.setattr(user_build.build_state, "record_attempt_start", _fail)
+    with pytest.raises(IntegrityError):
+        build_user_gold(_runtime(airflow_harness), alice.id, gold_dir=airflow_harness.gold_dir)
+    assert user_gold_db_path(airflow_harness.gold_dir, alice.id).read_bytes() == kept

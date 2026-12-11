@@ -10,6 +10,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm.exc import StaleDataError
 from trip_api.db import User
 from trip_telemetry import SummitNamesLoader
 
@@ -58,6 +59,24 @@ def _remove_gold_if_user_gone(
         logger.warning("Could not clean up Gold of user %s: %s", user_id, type(exc).__name__)
 
 
+def _skip_deleted_user_or_raise(
+    runtime: AirflowRuntime,
+    user_id: uuid.UUID,
+    gold_dir: Path | str | None,
+    error: Exception,
+) -> dict[str, Any]:
+    """Turn a state write error caused by a concurrent account deletion into a skip.
+
+    The write loses its row (StaleDataError) or its foreign key (IntegrityError) only when the
+    account is deleted meanwhile; any other cause is re-raised and leaves the Gold alone.
+    """
+    if _user_exists(runtime.session_factory, user_id):
+        raise error
+    logger.info("Removing Gold of user %s: the account was deleted", user_id)
+    delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
+    return _skipped(user_id, "user_deleted")
+
+
 def build_user_gold(
     runtime: AirflowRuntime,
     user_id: uuid.UUID,
@@ -92,16 +111,22 @@ def build_user_gold(
             else:
                 # The fingerprint counts keys the build ignores (such as blank ones); recording
                 # it as built stops the planner from cleaning up this user every minute.
-                build_state.record_build_success(
-                    runtime.session_factory, user_id, fingerprint, build_state.utcnow()
-                )
+                try:
+                    build_state.record_build_success(
+                        runtime.session_factory, user_id, fingerprint, build_state.utcnow()
+                    )
+                except (IntegrityError, StaleDataError) as exc:
+                    return _skip_deleted_user_or_raise(runtime, user_id, gold_dir, exc)
             return {**_skipped(user_id, "no_silver"), "gold_removed": True}
 
         # Read before the refs: a write in between only costs one extra build, never a missed one.
         with runtime.session_factory() as db:
             fingerprint = user_gold_input_fingerprint(db, user_id, dbt_project_dir)
         attempt_at = build_state.utcnow()
-        build_state.record_attempt_start(runtime.session_factory, user_id, attempt_at)
+        try:
+            build_state.record_attempt_start(runtime.session_factory, user_id, attempt_at)
+        except (IntegrityError, StaleDataError) as exc:
+            return _skip_deleted_user_or_raise(runtime, user_id, gold_dir, exc)
 
         try:
             with runtime.session_factory() as db:
@@ -140,10 +165,8 @@ def build_user_gold(
                     build_state.record_build_success(
                         runtime.session_factory, user_id, fingerprint, build_state.utcnow()
                     )
-            except IntegrityError:
-                logger.info("Removing Gold of user %s: the account was deleted", user_id)
-                delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
-                return _skipped(user_id, "user_deleted")
+            except (IntegrityError, StaleDataError) as exc:
+                return _skip_deleted_user_or_raise(runtime, user_id, gold_dir, exc)
         except Exception as exc:
             build_state.record_error_class(
                 runtime.session_factory, user_id, type(exc).__name__, build_state.utcnow()
