@@ -180,8 +180,18 @@ def test_a_killed_build_is_excluded_until_its_backoff_then_retried(
         build_user_gold(
             _runtime(env.h), alice, gold_dir=env.h.gold_dir, dbt_project_dir=env.dbt_dir
         )
-    assert env.plan(NOW + timedelta(minutes=1)) == []
-    assert env.plan(NOW + timedelta(minutes=2, seconds=1)) == [alice]
+    lease_end = NOW + build_state.GOLD_BUILD_TIMEOUT + timedelta(minutes=2)
+    assert env.plan(NOW + timedelta(minutes=2, seconds=1)) == []
+    assert env.plan(lease_end - timedelta(seconds=1)) == []
+    assert env.plan(lease_end + timedelta(seconds=1)) == [alice]
+
+
+def test_a_build_in_flight_holds_its_lease_while_a_later_run_plans_other_users(env: _Env) -> None:
+    running = env.user()
+    other = env.user()
+    build_state.record_attempt_start(env.h.session_factory, running, NOW)
+    later = NOW + build_state.GOLD_BUILD_TIMEOUT - timedelta(minutes=1)
+    assert env.plan(later) == [other]
 
 
 def test_a_burst_during_a_build_yields_exactly_one_follow_up(

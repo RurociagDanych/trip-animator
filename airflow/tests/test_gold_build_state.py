@@ -132,8 +132,29 @@ def test_a_killed_build_leaves_the_pessimistic_attempt_record(
     assert state is not None
     assert state.consecutive_failures == 1
     assert state.last_error_class == "Interrupted"
-    assert _aware(state.next_attempt_at) == T0 + timedelta(minutes=2)
+    assert _aware(state.next_attempt_at) == T0 + build_state.GOLD_BUILD_TIMEOUT + timedelta(
+        minutes=2
+    )
     assert state.built_input_fingerprint is None
+
+
+def test_a_caught_failure_replaces_the_lease_with_the_backoff_from_the_failure_time(
+    airflow_harness: AirflowTaskHarness,
+    clock: list[datetime],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    alice, _ = _two_users(airflow_harness)
+
+    def _slow_failure(*_: Any, **__: Any) -> dict[str, Any]:
+        clock[0] += timedelta(minutes=10)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _slow_failure)
+    with pytest.raises(RuntimeError):
+        build_user_gold(_runtime(airflow_harness), alice.id, gold_dir=airflow_harness.gold_dir)
+    state = _state(airflow_harness, alice.id)
+    assert state is not None
+    assert _aware(state.next_attempt_at) == T0 + timedelta(minutes=12)
 
 
 def test_a_change_during_the_build_leaves_the_stored_fingerprint_behind(

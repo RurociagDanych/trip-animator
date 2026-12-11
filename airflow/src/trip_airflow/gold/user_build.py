@@ -125,6 +125,7 @@ def build_user_gold(
                         runtime.session_factory,
                         user_id,
                         build_state.SILVER_MISSING_ERROR_CLASS,
+                        build_state.utcnow(),
                     )
                 else:
                     build_state.record_build_success(
@@ -135,7 +136,9 @@ def build_user_gold(
                 delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
                 return _skipped(user_id, "user_deleted")
         except Exception as exc:
-            build_state.record_error_class(runtime.session_factory, user_id, type(exc).__name__)
+            build_state.record_error_class(
+                runtime.session_factory, user_id, type(exc).__name__, build_state.utcnow()
+            )
             _remove_gold_if_user_gone(runtime, user_id, gold_dir)
             raise
 

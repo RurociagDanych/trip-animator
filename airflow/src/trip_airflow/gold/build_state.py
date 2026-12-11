@@ -13,6 +13,8 @@ from trip_api.gold_build_state import GoldBuildState
 logger = logging.getLogger(__name__)
 
 GOLD_BACKOFF_MAX = timedelta(minutes=60)
+# Execution timeout of the build task: the lease an attempt holds before its backoff starts.
+GOLD_BUILD_TIMEOUT = timedelta(minutes=45)
 INTERRUPTED_ERROR_CLASS = "Interrupted"
 SILVER_MISSING_ERROR_CLASS = "SilverMissing"
 
@@ -38,12 +40,16 @@ def _get_or_create(db: Session, user_id: uuid.UUID) -> GoldBuildState:
 def record_attempt_start(
     session_factory: sessionmaker[Session], user_id: uuid.UUID, now: datetime
 ) -> None:
-    """Count the attempt as failed up front, so a killed build needs no cleanup write."""
+    """Count the attempt as failed up front, so a killed build needs no cleanup write.
+
+    The attempt holds a lease of the build timeout before the backoff starts, so a build that
+    is still running (or was killed at the timeout) is not planned again meanwhile.
+    """
     with session_factory() as db:
         state = _get_or_create(db, user_id)
         state.consecutive_failures = (state.consecutive_failures or 0) + 1
         state.last_attempt_at = now
-        state.next_attempt_at = now + backoff_delay(state.consecutive_failures)
+        state.next_attempt_at = now + GOLD_BUILD_TIMEOUT + backoff_delay(state.consecutive_failures)
         state.last_error_class = INTERRUPTED_ERROR_CLASS
         db.commit()
 
@@ -68,10 +74,15 @@ def record_build_success(
         db.commit()
 
 
+def _end_lease(state: GoldBuildState, error_class: str, now: datetime) -> None:
+    state.last_error_class = error_class[:200]
+    state.next_attempt_at = now + backoff_delay(state.consecutive_failures)
+
+
 def record_build_partial(
-    session_factory: sessionmaker[Session], user_id: uuid.UUID, error_class: str
+    session_factory: sessionmaker[Session], user_id: uuid.UUID, error_class: str, now: datetime
 ) -> None:
-    """Keep the stored fingerprint and the attempt-start backoff of a build that skipped Silver.
+    """Keep the stored fingerprint and the failure count of a build that skipped Silver.
 
     The Gold was published, but a stage it should contain is missing, so the user must stay
     planned (after the backoff) instead of waiting for the staleness rule.
@@ -80,19 +91,19 @@ def record_build_partial(
         state = db.get(GoldBuildState, user_id)
         if state is None:
             return
-        state.last_error_class = error_class[:200]
+        _end_lease(state, error_class, now)
         db.commit()
 
 
 def record_error_class(
-    session_factory: sessionmaker[Session], user_id: uuid.UUID, error_class: str
+    session_factory: sessionmaker[Session], user_id: uuid.UUID, error_class: str, now: datetime
 ) -> None:
-    """Best effort: keep the class name of a caught failure; never raises."""
+    """Best effort: keep the class name of a caught failure and start its backoff at `now`."""
     try:
         with session_factory() as db:
             state = db.get(GoldBuildState, user_id)
             if state is not None:
-                state.last_error_class = error_class[:200]
+                _end_lease(state, error_class, now)
                 db.commit()
     except Exception as exc:
         logger.warning("Could not record the Gold build error of user %s: %s", user_id, exc)

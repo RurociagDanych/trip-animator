@@ -42,7 +42,7 @@ def test_all_three_dags_load_without_errors_or_cycles(tmp_path: Path, monkeypatc
     for dag_id in expected_ids:
         dag = dagbag.dags[dag_id]
         assert dag.catchup is False
-        assert dag.max_active_runs == 1
+        assert dag.max_active_runs == (2 if dag_id == "trip_dbt_gold_pipeline" else 1)
         assert "trip-animator" in dag.tags
         # Topological sort raises AirflowDagCycleException if any cycle exists
         sorted_tasks = dag.topological_sort()
@@ -60,7 +60,7 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     gold_dag = dagbag.dags["trip_dbt_gold_pipeline"]
     assert str(gold_dag.schedule) == "* * * * *"
     assert gold_dag.is_paused_upon_creation is False
-    assert gold_dag.max_active_runs == 1
+    assert gold_dag.max_active_runs == 2
     assert set(gold_dag.tags) == {"trip-animator", "medallion", "dbt", "gold"}
     assert set(gold_dag.task_ids) == {"plan_gold_builds", "build_gold_for_user"}
     plan_task = gold_dag.get_task("plan_gold_builds")
@@ -69,7 +69,8 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     assert plan_task.retries == 0
     build_task = gold_dag.get_task("build_gold_for_user")
     assert build_task.downstream_task_ids == set()
-    assert build_task.max_active_tis_per_dagrun == 2
+    assert build_task.max_active_tis_per_dag == 2
+    assert build_task.max_active_tis_per_dagrun is None
     assert build_task.execution_timeout == timedelta(minutes=45)
     assert build_task.retries == 0
     assert build_task.is_mapped
