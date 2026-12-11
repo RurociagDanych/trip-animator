@@ -57,6 +57,7 @@ from trip_api.email import (
     send_password_reset_email,
     send_verification_email,
 )
+from trip_api.gold_sync import forget_local_gold
 from trip_api.google_oidc import (
     GOOGLE_OIDC_COOKIE_NAME,
     GOOGLE_OIDC_COOKIE_PATH,
@@ -1478,6 +1479,7 @@ async def delete_account(
     for project_id in cleanup.silver_project_ids:
         await asyncio.to_thread(delete_objects_by_prefix, store, f"silver/{project_id}/")
     await asyncio.to_thread(delete_objects_by_prefix, store, gold_user_prefix(user_id))
+    await asyncio.to_thread(forget_local_gold, settings, user_id)
 
     resp = Response(status_code=204)
     resp.delete_cookie(

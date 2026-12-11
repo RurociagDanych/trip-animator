@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import threading
 import time
 import uuid
@@ -77,6 +78,31 @@ def _write_stream_to_file(body_stream: Any, dest_path: Path) -> None:
             data = body_stream.read()
             if data:
                 fh.write(data)
+
+
+def forget_local_gold(settings: Settings, user_id: uuid.UUID) -> None:
+    """Remove this process's local Gold copy of a deleted user; best effort, never raises.
+
+    Only an S3 backend with a writable Gold directory is touched, so the read-only volume that
+    Airflow writes in Compose is left alone. Other API replicas keep their own copies.
+    """
+    try:
+        if settings.object_store_backend != "s3":
+            return
+        user_dir = gold_local_path(settings, user_id).parent
+        existing_dir = _nearest_existing_dir(user_dir)
+        if existing_dir is None or not os.access(existing_dir, os.W_OK):
+            return
+        with _user_lock(user_id):
+            shutil.rmtree(user_dir, ignore_errors=False)
+        with _registry_lock:
+            for state_key in [key for key in _sync_states if key[1] == user_id]:
+                del _sync_states[state_key]
+            _user_locks.pop(user_id, None)
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        logger.warning("Could not remove a deleted user's local Gold copy (%s)", type(exc).__name__)
 
 
 def ensure_local_gold_duckdb(store: ObjectStore, settings: Settings, user_id: uuid.UUID) -> Path:
