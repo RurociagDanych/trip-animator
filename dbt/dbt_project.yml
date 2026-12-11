@@ -23,6 +23,8 @@ models:
       +materialized: table
 
 vars:
+  # Bump when a mart changes shape; apps/api/src/trip_api/gold_schema.py names the minimum it reads.
+  gold_schema_version: 1
   silver_parquet_glob: "../data/silver/**/*.parquet"
   ref_data_dir: "../data/ref"
   summit_names_path: ""

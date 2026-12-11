@@ -400,16 +400,16 @@ def test_analytics_career_heatmap_highlights_and_bola(
 
     gpx_a = _make_gpx_with_start("Sample Climb", "2001-01-01T08:00:00Z")
     gpx_b = _make_gpx_with_start("Second Sample", "2001-01-02T08:00:00Z", lat0=0.3, lon0=0.4)
-    alice.post(
+    stage_a = alice.post(
         f"/api/v1/projects/{proj_a}/gpx",
         files={"file": ("a.gpx", gpx_a, "application/gpx+xml")},
         headers={"X-CSRF-Token": csrf},
-    )
-    bob.post(
+    ).json()["id"]
+    stage_b = bob.post(
         f"/api/v1/projects/{proj_b}/gpx",
         files={"file": ("b.gpx", gpx_b, "application/gpx+xml")},
         headers={"X-CSRF-Token": bob_csrf},
-    )
+    ).json()["id"]
 
     con = duckdb.connect(str(gold_dir / "trip_analytics.duckdb"))
     con.execute(
@@ -421,16 +421,22 @@ def test_analytics_career_heatmap_highlights_and_bola(
         "(?, 's1', 'Fictional Region A'), (?, 's2', 'Fictional Region B')",
         [proj_a, proj_b],
     )
+    con.execute("CREATE TABLE mart_stage_summary (trip_id VARCHAR, stage_id VARCHAR)")
+    con.execute(
+        "INSERT INTO mart_stage_summary VALUES (?, ?), (?, ?)", [proj_a, stage_a, proj_b, stage_b]
+    )
+    con.execute("CREATE TABLE gold_schema_info (schema_version INTEGER, built_at TIMESTAMP)")
+    con.execute("INSERT INTO gold_schema_info VALUES (1, now()::TIMESTAMP)")
     con.execute(
         "CREATE TABLE mart_spatial_coverage_h3 "
-        "(trip_id VARCHAR, h3_index VARCHAR, center_lat DOUBLE, center_lon DOUBLE, "
-        "point_count BIGINT, stage_count BIGINT, year INTEGER, activity_type VARCHAR)"
+        "(trip_id VARCHAR, stage_id VARCHAR, h3_index VARCHAR, center_lat DOUBLE, "
+        "center_lon DOUBLE, point_count BIGINT, year INTEGER)"
     )
     con.execute(
         "INSERT INTO mart_spatial_coverage_h3 VALUES "
-        "(?, 'hex_10_20', 0.1, 0.2, 100, 1, 2001, 'cycling'), "
-        "(?, 'hex_30_40', 0.3, 0.4, 200, 1, 2001, 'cycling')",
-        [proj_a, proj_b],
+        "(?, ?, 'hex_10_20', 0.1, 0.2, 100, 2001), "
+        "(?, ?, 'hex_30_40', 0.3, 0.4, 200, 2001)",
+        [proj_a, stage_a, proj_b, stage_b],
     )
     con.close()
 

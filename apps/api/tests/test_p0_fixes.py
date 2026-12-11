@@ -269,6 +269,8 @@ def test_heatmap_and_career_year_activity_filters_and_mutated_activity_type(
             "INSERT INTO mart_stage_summary VALUES (?, ?), (?, ?), (?, ?)",
             [proj1, s1, proj1, s2, proj2, s3],
         )
+        con.execute("CREATE TABLE gold_schema_info (schema_version INTEGER, built_at TIMESTAMP)")
+        con.execute("INSERT INTO gold_schema_info VALUES (1, now()::TIMESTAMP)")
         con.execute(
             "CREATE TABLE mart_spatial_coverage_h3 "
             "(trip_id VARCHAR, stage_id VARCHAR, year INTEGER, h3_index VARCHAR, "

@@ -21,6 +21,9 @@ from airflow.exceptions import AirflowTaskTerminated, AirflowTaskTimeout
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 from trip_airflow.dbt_gold import (
+    GOLD_FULL_REFRESH_TIMEOUT_SECONDS,
+    _dbt_gold_schema_version,
+    _validate_gold_db,
     discover_silver_parquets,
     materialize_gold_marts,
     validate_gold_marts,
@@ -705,7 +708,22 @@ def test_dbt_gold_task_replaces_the_stored_names_when_a_build_is_loaded(
     assert captured["summit_names_keep_stored"] is False
 
 
-def _write_minimal_marts(db_path: Path, stages: int = 1) -> None:
+def _write_schema_info(db_path: Path, version: int | None = None) -> None:
+    """Create `gold_schema_info` with `version`, defaulting to the dbt project's version."""
+    con = duckdb.connect(str(db_path))
+    try:
+        con.execute(
+            "CREATE OR REPLACE TABLE gold_schema_info AS "
+            "SELECT ?::INTEGER AS schema_version, now()::TIMESTAMP AS built_at",
+            [_dbt_gold_schema_version(None) if version is None else version],
+        )
+    finally:
+        con.close()
+
+
+def _write_minimal_marts(
+    db_path: Path, stages: int = 1, *, schema_version: int | None = None
+) -> None:
     """Create the smallest mart set that passes `validate_gold_marts` for `stages` stages."""
     con = duckdb.connect(str(db_path))
     try:
@@ -733,6 +751,7 @@ def _write_minimal_marts(db_path: Path, stages: int = 1) -> None:
             con.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT 1 AS x")
     finally:
         con.close()
+    _write_schema_info(db_path, schema_version)
 
 
 def _materialize_with_failing_incremental(
@@ -749,7 +768,7 @@ def _materialize_with_failing_incremental(
     gold_dir = tmp_path / "gold"
     gold_dir.mkdir()
     if seeded is None:
-        duckdb.connect(str(gold_dir / "trip_analytics.duckdb")).close()
+        _write_schema_info(gold_dir / "trip_analytics.duckdb")
     else:
         (gold_dir / "trip_analytics.duckdb").write_bytes(seeded)
     calls: list[dict[str, Any]] = []
@@ -809,6 +828,86 @@ def test_dbt_gold_task_falls_back_to_one_full_refresh_for_an_unusable_seeded_db(
     )
 
 
+def _seeded_bytes(tmp_path: Path, version: int | None) -> bytes:
+    path = tmp_path / "seed-source.duckdb"
+    if version is None:
+        duckdb.connect(str(path)).close()
+    else:
+        _write_schema_info(path, version)
+    return path.read_bytes()
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["names-loaded", "names-pending"])
+@pytest.mark.parametrize("stale", ["missing", "lower", "higher"])
+def test_dbt_gold_task_forces_a_full_refresh_when_the_seeded_schema_version_differs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stale: str, pending: bool
+) -> None:
+    current = _dbt_gold_schema_version(None)
+    version = {"missing": None, "lower": current - 1, "higher": current + 1}[stale]
+    loader = (
+        _unreachable_summit_names_loader(tmp_path) if pending else _summit_names_loader(tmp_path)
+    )
+    calls = _materialize_with_failing_incremental(
+        monkeypatch, tmp_path, loader, seeded=_seeded_bytes(tmp_path, version)
+    )
+    assert [bool(call.get("full_refresh")) for call in calls] == [True]
+
+
+def test_dbt_gold_task_gives_a_forced_full_refresh_the_long_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    calls = _materialize_with_failing_incremental(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path), seeded=_seeded_bytes(tmp_path, None)
+    )
+    assert [call.get("timeout_seconds") for call in calls] == [GOLD_FULL_REFRESH_TIMEOUT_SECONDS]
+
+
+def test_dbt_gold_task_gives_the_drift_fallback_full_refresh_the_long_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    drift = DbtNodeFailure("model.trip_telemetry_gold.fct_splits", "error", "Binder Error: x")
+    calls = _materialize_with_failing_incremental(
+        monkeypatch, tmp_path, _summit_names_loader(tmp_path), (drift,)
+    )
+    assert [call.get("timeout_seconds") for call in calls] == [
+        120.0,
+        GOLD_FULL_REFRESH_TIMEOUT_SECONDS,
+    ]
+
+
+def test_dbt_gold_task_keeps_the_incremental_run_when_the_seeded_version_matches(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pytest.raises(DbtBuildError, match="incremental failed"):
+        _materialize_with_failing_incremental(
+            monkeypatch,
+            tmp_path,
+            _unreachable_summit_names_loader(tmp_path),
+            seeded=_seeded_bytes(tmp_path, _dbt_gold_schema_version(None)),
+        )
+
+
+@pytest.mark.parametrize("stale", ["missing", "lower", "higher"])
+def test_validate_gold_db_rejects_a_schema_version_mismatch(tmp_path: Path, stale: str) -> None:
+    current = _dbt_gold_schema_version(None)
+    db = tmp_path / "gold.duckdb"
+    _write_minimal_marts(db, schema_version=current)
+    assert _validate_gold_db(db, expected_stage_count=1)["validated"] is True
+    con = duckdb.connect(str(db))
+    try:
+        if stale == "missing":
+            con.execute("DROP TABLE gold_schema_info")
+        else:
+            con.execute(
+                "UPDATE gold_schema_info SET schema_version = ?",
+                [current - 1 if stale == "lower" else current + 1],
+            )
+    finally:
+        con.close()
+    with pytest.raises(ValueError, match="gold_schema_info|schema version"):
+        _validate_gold_db(db, expected_stage_count=1)
+
+
 def test_dbt_gold_task_reraises_a_failure_before_any_node_ran_without_a_full_refresh(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -818,7 +917,7 @@ def test_dbt_gold_task_reraises_a_failure_before_any_node_ran_without_a_full_ref
     fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
     gold_dir = tmp_path / "gold"
     gold_dir.mkdir()
-    duckdb.connect(str(gold_dir / "trip_analytics.duckdb")).close()
+    _write_schema_info(gold_dir / "trip_analytics.duckdb")
     calls: list[dict[str, Any]] = []
 
     def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:
@@ -874,7 +973,7 @@ def test_dbt_gold_task_propagates_data_test_and_model_failures_without_a_full_re
     fake_store.put_bytes("silver/proj/stage.parquet", pq_path.read_bytes())
     gold_dir = tmp_path / "gold"
     gold_dir.mkdir()
-    duckdb.connect(str(gold_dir / "trip_analytics.duckdb")).close()
+    _write_schema_info(gold_dir / "trip_analytics.duckdb")
     calls: list[dict[str, Any]] = []
 
     def _fake_run(*args: Any, **kwargs: Any) -> dict[str, Any]:

@@ -10,8 +10,8 @@ SELECT
     SUM(moving_seconds)::DOUBLE AS total_moving_seconds,
     SUM(elapsed_seconds)::DOUBLE AS total_elapsed_seconds,
     MAX(max_speed_mps)::DOUBLE AS peak_speed_mps,
-    AVG(avg_hr_bpm)::DOUBLE AS avg_hr_bpm,
-    AVG(avg_watts)::DOUBLE AS avg_watts,
-    AVG(avg_cadence)::DOUBLE AS avg_cadence
+    (SUM(avg_hr_bpm * hr_sample_count) / NULLIF(SUM(hr_sample_count), 0))::DOUBLE AS avg_hr_bpm,
+    (SUM(avg_watts * watts_sample_count) / NULLIF(SUM(watts_sample_count), 0))::DOUBLE AS avg_watts,
+    (SUM(avg_cadence * cadence_sample_count) / NULLIF(SUM(cadence_sample_count), 0))::DOUBLE AS avg_cadence
 FROM {{ ref('mart_stage_summary') }}
 GROUP BY trip_id, started_at_local_date

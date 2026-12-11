@@ -733,7 +733,7 @@ def query_stage_export_points(
     ]
 
 
-def _resolve_dbt_project_dir(dbt_project_dir: Path | None) -> Path:
+def resolve_dbt_project_dir(dbt_project_dir: Path | None) -> Path:
     if dbt_project_dir is not None:
         resolved = Path(dbt_project_dir).resolve()
         if (resolved / "dbt_project.yml").is_file():
@@ -888,7 +888,7 @@ def run_dbt_gold_build(
     if not silver_glob_str or any(tok in silver_glob_str for tok in ("'", ";", "--", "\x00")):
         raise ValueError("Invalid silver_glob path pattern")
 
-    project_dir = _resolve_dbt_project_dir(dbt_project_dir)
+    project_dir = resolve_dbt_project_dir(dbt_project_dir)
     dbt_exe = _resolve_dbt_executable()
 
     gold_path = Path(gold_dir).resolve()

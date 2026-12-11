@@ -62,13 +62,20 @@ agg AS (
         COALESCE(SUM(CASE WHEN delta_elev_m > 0 THEN delta_elev_m ELSE 0.0 END), 0.0)::DOUBLE AS elevation_gain_m,
         COALESCE(SUM(CASE WHEN delta_elev_m < 0 THEN ABS(delta_elev_m) ELSE 0.0 END), 0.0)::DOUBLE AS elevation_loss_m,
         COALESCE(SUM(CASE WHEN is_moving THEN delta_sec ELSE 0.0 END), 0.0)::DOUBLE AS moving_seconds,
-        COALESCE(SUM(delta_sec), 0.0)::DOUBLE AS elapsed_seconds,
+        CASE
+            WHEN COUNT(ts_utc) = COUNT(*)
+            THEN GREATEST(EPOCH(MAX(ts_utc)) - EPOCH(MIN(ts_utc)), 0.0)
+            ELSE 0.0
+        END::DOUBLE AS elapsed_seconds,
         COALESCE(AVG(NULLIF(speed_mps, 0.0)), 0.0)::DOUBLE AS avg_moving_speed_mps,
         COALESCE(MAX(speed_mps), 0.0)::DOUBLE AS max_speed_mps,
         MAX(grade_pct)::DOUBLE AS max_grade_pct,
         AVG(hr_bpm)::DOUBLE AS avg_hr_bpm,
+        COUNT(hr_bpm)::BIGINT AS hr_sample_count,
         AVG(cadence)::DOUBLE AS avg_cadence,
+        COUNT(cadence)::BIGINT AS cadence_sample_count,
         AVG(watts)::DOUBLE AS avg_watts,
+        COUNT(watts)::BIGINT AS watts_sample_count,
         MIN(lat)::DOUBLE AS min_lat,
         MAX(lat)::DOUBLE AS max_lat,
         MIN(lon)::DOUBLE AS min_lon,

@@ -34,8 +34,8 @@ from trip_telemetry.duckdb_queries import (
     _lttb_downsample_indices,
     _normalize_ts_utc,
     _resolve_dbt_executable,
-    _resolve_dbt_project_dir,
     _validate_trim_args,
+    resolve_dbt_project_dir,
 )
 
 
@@ -267,13 +267,13 @@ def test_dbt_resolution_and_validation_guards(
     fake_dbt_dir = tmp_path / "fake_dbt"
     fake_dbt_dir.mkdir()
     with pytest.raises(FileNotFoundError, match="dbt_project.yml not found"):
-        _resolve_dbt_project_dir(fake_dbt_dir)
+        resolve_dbt_project_dir(fake_dbt_dir)
 
     (fake_dbt_dir / "dbt_project.yml").write_text("name: test\n", encoding="utf-8")
-    assert _resolve_dbt_project_dir(fake_dbt_dir) == fake_dbt_dir.resolve()
+    assert resolve_dbt_project_dir(fake_dbt_dir) == fake_dbt_dir.resolve()
 
     monkeypatch.setenv("TRIP_DBT_PROJECT_DIR", str(fake_dbt_dir))
-    assert _resolve_dbt_project_dir(None) == fake_dbt_dir.resolve()
+    assert resolve_dbt_project_dir(None) == fake_dbt_dir.resolve()
     monkeypatch.delenv("TRIP_DBT_PROJECT_DIR", raising=False)
 
     monkeypatch.setattr(sys, "executable", str(tmp_path / "no_venv" / "python"))

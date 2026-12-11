@@ -22,12 +22,15 @@ WITH base AS (
         segment_idx,
         lat,
         lon,
-        elev_m,
+        CASE WHEN ISNAN(elev_m) THEN NULL ELSE elev_m END AS elev_m,
         cum_dist_m,
-        grade_pct,
+        CASE WHEN ISNAN(grade_pct) THEN NULL ELSE grade_pct END AS grade_pct,
+        ROW_NUMBER() OVER (PARTITION BY trip_id, stage_id ORDER BY seq) AS rn,
+        COUNT(*) OVER (PARTITION BY trip_id, stage_id) AS stage_point_count,
         cum_dist_m - FIRST_VALUE(cum_dist_m) OVER (PARTITION BY trip_id, stage_id ORDER BY seq) AS rel_dist_m,
         LAG(segment_idx) OVER (PARTITION BY trip_id, stage_id ORDER BY seq) AS prev_seg,
-        LAG(elev_m) OVER (PARTITION BY trip_id, stage_id ORDER BY seq) AS prev_elev_m
+        LAG(CASE WHEN ISNAN(elev_m) THEN NULL ELSE elev_m END) OVER (PARTITION BY trip_id, stage_id ORDER BY seq) AS prev_elev_m,
+        LAG(cum_dist_m) OVER (PARTITION BY trip_id, stage_id ORDER BY seq) AS prev_dist_m
     FROM {{ ref('stg_telemetry_points') }}
     {% if is_incremental() %}
     WHERE stage_id IN (
@@ -48,56 +51,154 @@ WITH base AS (
     )
     {% endif %}
 ),
+segment_runs AS (
+    SELECT
+        *,
+        SUM(CASE WHEN segment_idx IS DISTINCT FROM prev_seg THEN 1 ELSE 0 END) OVER (
+            PARTITION BY trip_id, stage_id ORDER BY seq
+        ) AS seg_run
+    FROM base
+),
+steps AS (
+    SELECT
+        *,
+        cum_dist_m - prev_dist_m AS step_m,
+        prev_seg = segment_idx AND elev_m IS NOT NULL AND prev_elev_m IS NOT NULL AS is_step
+    FROM segment_runs
+),
+graded AS (
+    SELECT
+        *,
+        CASE
+            WHEN grade_pct IS NOT NULL THEN grade_pct
+            WHEN step_m >= 1.0 THEN (elev_m - prev_elev_m) / step_m * 100.0
+            ELSE 0.0
+        END AS local_grade_pct
+    FROM steps
+),
 flagged AS (
     SELECT
         *,
-        CASE
-            WHEN prev_seg = segment_idx
-                 AND elev_m IS NOT NULL
-                 AND prev_elev_m IS NOT NULL
-                 AND COALESCE(grade_pct, 0.0) >= 3.0
-            THEN 1
-            ELSE 0
-        END AS is_climb_pt,
-        CASE
-            WHEN prev_seg = segment_idx AND elev_m IS NOT NULL AND prev_elev_m IS NOT NULL
-            THEN GREATEST(elev_m - prev_elev_m, 0.0)
-            ELSE 0.0
-        END AS pos_elev_m
-    FROM base
+        COALESCE(
+            is_step
+            AND (
+                local_grade_pct >= 3.0
+                OR (elev_m - prev_elev_m > 0.0 AND step_m >= 5.0 AND local_grade_pct >= 2.5)
+            ),
+            FALSE
+        ) AS is_up
+    FROM graded
 ),
-islands AS (
+dips AS (
     SELECT
         *,
-        SUM(CASE WHEN is_climb_pt = 0 THEN 1 ELSE 0 END) OVER (
-            PARTITION BY trip_id, stage_id ORDER BY seq
-        ) AS island_grp
+        LAST_VALUE(CASE WHEN is_up THEN cum_dist_m END IGNORE NULLS) OVER w AS last_up_dist_m,
+        LAST_VALUE(CASE WHEN is_up THEN elev_m END IGNORE NULLS) OVER w AS last_up_elev_m
     FROM flagged
+    WINDOW w AS (PARTITION BY trip_id, stage_id, seg_run ORDER BY seq)
 ),
-climb_runs AS (
+breaks AS (
+    SELECT
+        *,
+        SUM(
+            CASE
+                WHEN is_step
+                     AND NOT is_up
+                     AND last_up_dist_m IS NOT NULL
+                     AND (cum_dist_m - last_up_dist_m > 300.0 OR last_up_elev_m - elev_m > 15.0)
+                THEN 1
+                ELSE 0
+            END
+        ) OVER (PARTITION BY trip_id, stage_id, seg_run ORDER BY seq) AS break_count
+    FROM dips
+),
+spans AS (
     SELECT
         trip_id,
         stage_id,
-        island_grp,
-        MIN(rel_dist_m)::DOUBLE AS start_dist_m,
-        MAX(rel_dist_m)::DOUBLE AS end_dist_m,
-        (MAX(rel_dist_m) - MIN(rel_dist_m))::DOUBLE AS distance_m,
-        SUM(pos_elev_m)::DOUBLE AS elevation_gain_m,
-        MAX(elev_m)::DOUBLE AS summit_elev_m,
-        MAX(grade_pct)::DOUBLE AS max_grade_pct,
-        ARG_MAX(lat, elev_m)::DOUBLE AS summit_lat,
-        ARG_MAX(lon, elev_m)::DOUBLE AS summit_lon
-    FROM islands
-    WHERE is_climb_pt = 1
-    GROUP BY trip_id, stage_id, island_grp
-    HAVING (MAX(rel_dist_m) - MIN(rel_dist_m)) >= 500.0
-       AND SUM(pos_elev_m) >= 30.0
+        seg_run,
+        break_count,
+        MIN(rn) - 1 AS start_rn,
+        MAX(rn) AS end_rn
+    FROM breaks
+    WHERE is_up AND stage_point_count >= 3
+    GROUP BY trip_id, stage_id, seg_run, break_count
+),
+span_points AS (
+    SELECT
+        s.trip_id,
+        s.stage_id,
+        s.start_rn,
+        p.rn,
+        p.rel_dist_m,
+        p.lat,
+        p.lon,
+        p.elev_m,
+        p.grade_pct,
+        p.rn = s.start_rn AS is_start,
+        p.rn = s.end_rn AS is_end
+    FROM spans AS s
+    JOIN base AS p
+      ON p.trip_id = s.trip_id
+     AND p.stage_id = s.stage_id
+     AND p.rn BETWEEN s.start_rn AND s.end_rn
+),
+valid_span_points AS (
+    SELECT
+        *,
+        elev_m - LAG(elev_m) OVER (PARTITION BY trip_id, stage_id, start_rn ORDER BY rn) AS delta_elev_m,
+        ROW_NUMBER() OVER (
+            PARTITION BY trip_id, stage_id, start_rn ORDER BY elev_m DESC, rn ASC
+        ) AS elev_rank
+    FROM span_points
+    WHERE elev_m IS NOT NULL
+),
+span_bounds AS (
+    SELECT
+        trip_id,
+        stage_id,
+        start_rn,
+        MAX(CASE WHEN is_start THEN rel_dist_m END)::DOUBLE AS start_dist_m,
+        MAX(CASE WHEN is_end THEN rel_dist_m END)::DOUBLE AS end_dist_m,
+        MAX(grade_pct)::DOUBLE AS max_grade_pct
+    FROM span_points
+    GROUP BY trip_id, stage_id, start_rn
+),
+span_gain AS (
+    SELECT
+        trip_id,
+        stage_id,
+        start_rn,
+        SUM(GREATEST(delta_elev_m, 0.0))::DOUBLE AS elevation_gain_m,
+        MAX(CASE WHEN elev_rank = 1 THEN elev_m END)::DOUBLE AS summit_elev_m,
+        MAX(CASE WHEN elev_rank = 1 THEN lat END)::DOUBLE AS summit_lat,
+        MAX(CASE WHEN elev_rank = 1 THEN lon END)::DOUBLE AS summit_lon
+    FROM valid_span_points
+    GROUP BY trip_id, stage_id, start_rn
+),
+climb_runs AS (
+    SELECT
+        b.trip_id,
+        b.stage_id,
+        b.start_rn,
+        b.start_dist_m,
+        b.end_dist_m,
+        (b.end_dist_m - b.start_dist_m)::DOUBLE AS distance_m,
+        g.elevation_gain_m,
+        g.summit_elev_m,
+        b.max_grade_pct,
+        g.summit_lat,
+        g.summit_lon
+    FROM span_bounds AS b
+    JOIN span_gain AS g USING (trip_id, stage_id, start_rn)
+    WHERE (b.end_dist_m - b.start_dist_m) >= 500.0
+      AND g.elevation_gain_m >= 30.0
 ),
 scored AS (
     SELECT
         trip_id,
         stage_id,
-        ROW_NUMBER() OVER (PARTITION BY stage_id ORDER BY start_dist_m ASC) AS climb_idx,
+        ROW_NUMBER() OVER (PARTITION BY stage_id ORDER BY start_rn ASC) AS climb_idx,
         start_dist_m,
         end_dist_m,
         distance_m,
@@ -274,7 +375,7 @@ SELECT
     s.stage_id,
     COALESCE(
         m.summit_name,
-        'Climb ' || CAST(s.climb_idx AS VARCHAR) || ' (' || CAST(ROUND(s.summit_elev_m) AS VARCHAR) || 'm)'
+        'Climb ' || CAST(s.climb_idx AS VARCHAR) || ' (' || CAST(CAST(ROUND(s.summit_elev_m) AS BIGINT) AS VARCHAR) || 'm)'
     ) AS name,
     m.summit_name AS summit_name,
     m.summit_name_kind AS summit_name_kind,
