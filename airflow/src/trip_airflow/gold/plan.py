@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -24,6 +25,29 @@ GOLD_STALE_AFTER = timedelta(hours=24)
 _EPOCH = datetime.min.replace(tzinfo=UTC)
 
 
+@dataclass(frozen=True)
+class _BuildState:
+    """Plain copy of a state row: ORM objects expire on rollback and would reload per access."""
+
+    built_input_fingerprint: str | None
+    built_at: datetime | None
+    last_attempt_at: datetime | None
+    next_attempt_at: datetime | None
+
+
+def _load_states(db: Session) -> dict[uuid.UUID, _BuildState]:
+    rows = db.execute(
+        select(
+            GoldBuildState.user_id,
+            GoldBuildState.built_input_fingerprint,
+            GoldBuildState.built_at,
+            GoldBuildState.last_attempt_at,
+            GoldBuildState.next_attempt_at,
+        )
+    ).all()
+    return {row[0]: _BuildState(*row[1:]) for row in rows}
+
+
 def _as_utc(value: datetime | None) -> datetime | None:
     # SQLite returns naive datetimes; Postgres returns aware ones.
     if value is not None and value.tzinfo is None:
@@ -40,7 +64,7 @@ def _housekeeping(
     store: ObjectStore,
     gold_dir: Path | str | None,
     fingerprints: dict[uuid.UUID, str],
-    states: dict[uuid.UUID, GoldBuildState],
+    states: dict[uuid.UUID, _BuildState],
 ) -> None:
     """Sweep orphan directories and the legacy shared Gold; a failure never blocks planning."""
     try:
@@ -74,7 +98,7 @@ def plan_gold_builds(
     last build is older than a day. Users in failure backoff are skipped.
     """
     fingerprints = all_gold_input_fingerprints(db, dbt_project_dir)
-    states = {state.user_id: state for state in db.scalars(select(GoldBuildState)).all()}
+    states = _load_states(db)
     db.rollback()
     _housekeeping(db, store, gold_dir, fingerprints, states)
 

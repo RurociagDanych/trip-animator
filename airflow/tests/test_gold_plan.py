@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from conftest import AirflowTaskHarness
-from sqlalchemy import delete, update
+from sqlalchemy import delete, event, update
 from test_airflow_tasks import _write_minimal_marts
 from test_gold_input_fingerprint import _dbt_dir
 from test_gold_per_user_build import _runtime
@@ -325,3 +325,20 @@ def test_a_whitespace_only_silver_key_is_cleaned_up_once_not_every_minute(
     assert result["reason"] == "no_silver"
     assert env.plan(NOW + timedelta(minutes=1)) == []
     assert env.plan(NOW + timedelta(minutes=2)) == []
+
+
+def test_the_planner_reads_the_state_table_with_a_single_query(env: _Env) -> None:
+    for _ in range(10):
+        env.built(env.user())
+    statements: list[str] = []
+
+    def _record(conn: Any, cursor: Any, statement: str, *args: Any) -> None:
+        statements.append(statement)
+
+    event.listen(env.h.engine, "before_cursor_execute", _record)
+    try:
+        assert env.plan() == []
+    finally:
+        event.remove(env.h.engine, "before_cursor_execute", _record)
+
+    assert len([s for s in statements if "gold_build_state" in s]) == 1
