@@ -61,8 +61,11 @@ def _sync_silver_cache_deltas(
     refs: list[SilverParquetRef],
     cache_dir: Path,
     current_key: Callable[[str], str | None],
-) -> tuple[int, int, list[SilverParquetRef], list[str]]:
-    """Stage `refs` into `cache_dir`; return (downloaded, reused, refs staged, skipped stage ids).
+) -> tuple[int, int, list[SilverParquetRef], list[str], list[str]]:
+    """Stage `refs` into `cache_dir`.
+
+    Returns (downloaded, reused, refs staged, skipped stage ids, stage ids whose object is
+    missing under an unchanged key).
 
     A missing object means the key was retired after the refs were read (trim, split, delete).
     `current_key` re-reads the stage once: a changed key is downloaded instead, a deleted stage
@@ -112,7 +115,7 @@ def _sync_silver_cache_deltas(
     new_manifest: dict[str, str] = {}
     staged: list[SilverParquetRef] = []
     skipped: list[str] = []
-    missing_unchanged = 0
+    missing_unchanged: list[str] = []
 
     for ref, rel_path, dest in staged_targets:
         tok = tokens.get(ref.key, "")
@@ -146,7 +149,7 @@ def _sync_silver_cache_deltas(
                 )
                 dest.unlink(missing_ok=True)
                 skipped.append(ref.stage_id)
-                missing_unchanged += 1
+                missing_unchanged.append(ref.stage_id)
                 continue
             logger.warning(
                 "Stage %s moved to a new Silver key while staging: %s -> %s",
@@ -175,9 +178,9 @@ def _sync_silver_cache_deltas(
 
     manifest_path.write_text(json.dumps(new_manifest, sort_keys=True), encoding="utf-8")
     allowed_missing = max(GOLD_MAX_MISSING_STAGES, int(GOLD_MAX_MISSING_FRACTION * len(refs)))
-    if missing_unchanged > allowed_missing:
+    if len(missing_unchanged) > allowed_missing:
         raise ValueError(
-            f"{missing_unchanged} of {len(refs)} referenced stages have a missing Silver object "
-            f"under an unchanged key, above the limit of {allowed_missing}"
+            f"{len(missing_unchanged)} of {len(refs)} referenced stages have a missing Silver "
+            f"object under an unchanged key, above the limit of {allowed_missing}"
         )
-    return downloaded, reused, staged, skipped
+    return downloaded, reused, staged, skipped, missing_unchanged

@@ -14,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 GOLD_BACKOFF_MAX = timedelta(minutes=60)
 INTERRUPTED_ERROR_CLASS = "Interrupted"
+SILVER_MISSING_ERROR_CLASS = "SilverMissing"
 
 
 def utcnow() -> datetime:
@@ -64,6 +65,22 @@ def record_build_success(
         state.consecutive_failures = 0
         state.next_attempt_at = None
         state.last_error_class = None
+        db.commit()
+
+
+def record_build_partial(
+    session_factory: sessionmaker[Session], user_id: uuid.UUID, error_class: str
+) -> None:
+    """Keep the stored fingerprint and the attempt-start backoff of a build that skipped Silver.
+
+    The Gold was published, but a stage it should contain is missing, so the user must stay
+    planned (after the backoff) instead of waiting for the staleness rule.
+    """
+    with session_factory() as db:
+        state = db.get(GoldBuildState, user_id)
+        if state is None:
+            return
+        state.last_error_class = error_class[:200]
         db.commit()
 
 

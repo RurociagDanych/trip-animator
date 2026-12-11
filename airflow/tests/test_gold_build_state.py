@@ -17,6 +17,7 @@ from test_gold_per_user_build import _runtime, _two_users, _write_marker_db
 from trip_airflow.gold import build_state, user_build
 from trip_airflow.gold.input_fingerprint import user_gold_input_fingerprint
 from trip_airflow.gold.layout import user_gold_db_path, user_gold_dir
+from trip_airflow.gold.plan import plan_gold_builds
 from trip_airflow.gold.user_build import build_user_gold
 from trip_api.db import Project, Stage
 from trip_api.gold_build_state import GoldBuildState
@@ -147,21 +148,9 @@ def test_a_change_during_the_build_leaves_the_stored_fingerprint_behind(
 
     def _materialize_after_a_write(*args: Any, **kwargs: Any) -> dict[str, Any]:
         with airflow_harness.session_factory() as db:
-            stage = db.query(Stage).filter(Stage.project_id.isnot(None)).first()
-            assert stage is not None
-            db.add(
-                Stage(
-                    project_id=stage.project_id,
-                    source_type="gpx",
-                    name="late",
-                    stage_order=9,
-                    bronze_object_key="b",
-                    silver_object_key="silver/late.parquet",
-                    point_count=1,
-                    distance_m=1.0,
-                )
-            )
-            db.commit()
+            project = db.query(Project).filter(Project.owner_user_id == alice.id).first()
+            assert project is not None
+        airflow_harness.ingest_sample_stage(project, name="late")
         return real(*args, **kwargs)
 
     monkeypatch.setattr(user_build, "materialize_gold_marts", _materialize_after_a_write)
@@ -236,3 +225,33 @@ def test_a_user_without_silver_loses_its_gold_and_its_state_row(
 
 def _project_ids(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
     return list(db.scalars(select(Project.id).where(Project.owner_user_id == user_id)))
+
+
+def test_a_stage_missing_under_an_unchanged_key_keeps_the_user_in_retry(
+    airflow_harness: AirflowTaskHarness, clock: list[datetime], fake_dbt: None
+) -> None:
+    h = airflow_harness
+    user = h.create_user("missing-silver@example.com")
+    project = h.create_project(user.id)
+    for name in ("a", "b", "c"):
+        h.ingest_sample_stage(project, name=name)
+    missing = h.ingest_sample_stage(project, name="missing")
+    h.store.delete(missing.silver_object_key)
+    with h.session_factory() as db:
+        db.add(GoldBuildState(user_id=user.id, built_input_fingerprint="g1:old", built_at=T0))
+        db.commit()
+
+    result = build_user_gold(_runtime(h), user.id, gold_dir=h.gold_dir)
+
+    assert result["status"] == "success"
+    assert result["skipped_count"] == 1
+    assert user_gold_db_path(h.gold_dir, user.id).is_file()
+    state = _state(h, user.id)
+    assert state is not None
+    assert state.built_input_fingerprint == "g1:old"
+    assert state.last_error_class == "SilverMissing"
+    assert state.consecutive_failures == 1
+    assert _aware(state.next_attempt_at) == T0 + timedelta(minutes=2)
+    with h.session_factory() as db:
+        assert plan_gold_builds(db, h.store, now=T0 + timedelta(minutes=1)) == []
+        assert plan_gold_builds(db, h.store, now=T0 + timedelta(minutes=3)) == [user.id]

@@ -118,7 +118,7 @@ def materialize_gold_marts(
     silver_cache_dir = user_silver_cache_dir(resolved_gold_dir, user_id)
 
     referenced_count = len(refs)
-    downloaded, reused, refs, skipped = _sync_silver_cache_deltas(
+    downloaded, reused, refs, skipped, missing_unchanged = _sync_silver_cache_deltas(
         store, refs, silver_cache_dir, lambda stage_id: _current_silver_key(db, stage_id)
     )
     if not refs:
@@ -257,4 +257,5 @@ def materialize_gold_marts(
         "cached_count": reused,
         "skipped_stage_ids": skipped,
         "skipped_count": len(skipped),
+        "missing_unchanged_stage_ids": missing_unchanged,
     }

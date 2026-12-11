@@ -120,9 +120,16 @@ def build_user_gold(
                 delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
                 return _skipped(user_id, "user_deleted")
             try:
-                build_state.record_build_success(
-                    runtime.session_factory, user_id, fingerprint, build_state.utcnow()
-                )
+                if materialized["missing_unchanged_stage_ids"]:
+                    build_state.record_build_partial(
+                        runtime.session_factory,
+                        user_id,
+                        build_state.SILVER_MISSING_ERROR_CLASS,
+                    )
+                else:
+                    build_state.record_build_success(
+                        runtime.session_factory, user_id, fingerprint, build_state.utcnow()
+                    )
             except IntegrityError:
                 logger.info("Removing Gold of user %s: the account was deleted", user_id)
                 delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
