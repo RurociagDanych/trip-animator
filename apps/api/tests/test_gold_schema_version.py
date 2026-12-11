@@ -189,7 +189,7 @@ def test_endpoints_return_gold_unavailable_results_on_a_stale_gold_db(
     gold_dir = tmp_path / "gold_data"
     gold_dir.mkdir()
     h = make_harness(gold_output_dir=str(gold_dir), rate_limit_gpx_max=30)
-    h.create_user("alice@example.com")
+    alice_id = h.create_user("alice@example.com").id
     alice, csrf = h.login_client("alice@example.com")
     proj = alice.post(
         "/api/v1/projects", json={"title": "Stale"}, headers={"X-CSRF-Token": csrf}
@@ -206,8 +206,10 @@ def test_endpoints_return_gold_unavailable_results_on_a_stale_gold_db(
         files={"file": ("a.gpx", gpx, "application/gpx+xml")},
         headers={"X-CSRF-Token": csrf},
     ).json()["id"]
-    _make_gold(gold_dir / "trip_analytics.duckdb", None)
-    con = duckdb.connect(str(gold_dir / "trip_analytics.duckdb"))
+    user_db = gold_dir / "users" / str(alice_id) / "trip_analytics.duckdb"
+    user_db.parent.mkdir(parents=True)
+    _make_gold(user_db, None)
+    con = duckdb.connect(str(user_db))
     con.execute("UPDATE mart_stage_geo_context SET trip_id = ?, stage_id = ?", [proj, stage])
     con.execute("UPDATE mart_spatial_coverage_h3 SET trip_id = ?, stage_id = ?", [proj, stage])
     con.close()

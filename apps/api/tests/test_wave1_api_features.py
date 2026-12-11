@@ -382,8 +382,8 @@ def test_analytics_career_heatmap_highlights_and_bola(
     gold_dir = tmp_path / "gold_data"
     gold_dir.mkdir(parents=True, exist_ok=True)
     h = make_harness(gold_output_dir=str(gold_dir), rate_limit_gpx_max=30)
-    h.create_user("alice@example.com")
-    h.create_user("bob@example.com")
+    alice_id = h.create_user("alice@example.com").id
+    bob_id = h.create_user("bob@example.com").id
     alice, csrf = h.login_client("alice@example.com")
     bob, bob_csrf = h.login_client("bob@example.com")
 
@@ -411,34 +411,39 @@ def test_analytics_career_heatmap_highlights_and_bola(
         headers={"X-CSRF-Token": bob_csrf},
     ).json()["id"]
 
-    con = duckdb.connect(str(gold_dir / "trip_analytics.duckdb"))
-    con.execute(
-        "CREATE TABLE mart_stage_geo_context "
-        "(trip_id VARCHAR, stage_id VARCHAR, primary_country VARCHAR)"
-    )
-    con.execute(
-        "INSERT INTO mart_stage_geo_context VALUES "
-        "(?, 's1', 'Fictional Region A'), (?, 's2', 'Fictional Region B')",
-        [proj_a, proj_b],
-    )
-    con.execute("CREATE TABLE mart_stage_summary (trip_id VARCHAR, stage_id VARCHAR)")
-    con.execute(
-        "INSERT INTO mart_stage_summary VALUES (?, ?), (?, ?)", [proj_a, stage_a, proj_b, stage_b]
-    )
-    con.execute("CREATE TABLE gold_schema_info (schema_version INTEGER, built_at TIMESTAMP)")
-    con.execute("INSERT INTO gold_schema_info VALUES (1, now()::TIMESTAMP)")
-    con.execute(
-        "CREATE TABLE mart_spatial_coverage_h3 "
-        "(trip_id VARCHAR, stage_id VARCHAR, h3_index VARCHAR, center_lat DOUBLE, "
-        "center_lon DOUBLE, point_count BIGINT, year INTEGER)"
-    )
-    con.execute(
-        "INSERT INTO mart_spatial_coverage_h3 VALUES "
-        "(?, ?, 'hex_10_20', 0.1, 0.2, 100, 2001), "
-        "(?, ?, 'hex_30_40', 0.3, 0.4, 200, 2001)",
-        [proj_a, stage_a, proj_b, stage_b],
-    )
-    con.close()
+    # Both files hold the rows of both users, so the project and stage filters are still tested.
+    for owner_id in (alice_id, bob_id):
+        user_dir = gold_dir / "users" / str(owner_id)
+        user_dir.mkdir(parents=True)
+        con = duckdb.connect(str(user_dir / "trip_analytics.duckdb"))
+        con.execute(
+            "CREATE TABLE mart_stage_geo_context "
+            "(trip_id VARCHAR, stage_id VARCHAR, primary_country VARCHAR)"
+        )
+        con.execute(
+            "INSERT INTO mart_stage_geo_context VALUES "
+            "(?, 's1', 'Fictional Region A'), (?, 's2', 'Fictional Region B')",
+            [proj_a, proj_b],
+        )
+        con.execute("CREATE TABLE mart_stage_summary (trip_id VARCHAR, stage_id VARCHAR)")
+        con.execute(
+            "INSERT INTO mart_stage_summary VALUES (?, ?), (?, ?)",
+            [proj_a, stage_a, proj_b, stage_b],
+        )
+        con.execute("CREATE TABLE gold_schema_info (schema_version INTEGER, built_at TIMESTAMP)")
+        con.execute("INSERT INTO gold_schema_info VALUES (1, now()::TIMESTAMP)")
+        con.execute(
+            "CREATE TABLE mart_spatial_coverage_h3 "
+            "(trip_id VARCHAR, stage_id VARCHAR, h3_index VARCHAR, center_lat DOUBLE, "
+            "center_lon DOUBLE, point_count BIGINT, year INTEGER)"
+        )
+        con.execute(
+            "INSERT INTO mart_spatial_coverage_h3 VALUES "
+            "(?, ?, 'hex_10_20', 0.1, 0.2, 100, 2001), "
+            "(?, ?, 'hex_30_40', 0.3, 0.4, 200, 2001)",
+            [proj_a, stage_a, proj_b, stage_b],
+        )
+        con.close()
 
     career = alice.get("/api/v1/analytics/career")
     assert career.status_code == 200, career.text
