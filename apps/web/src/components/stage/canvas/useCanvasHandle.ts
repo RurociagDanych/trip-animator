@@ -8,7 +8,7 @@ import { isMapPlacementSettled, markTerrainDepthDirty } from "./maplibre-interna
 import { awaitNextAnimationFrames, isInterleavedDeckInitialized, syncInterleavedDeck } from "./deck-sync";
 import { raceWithAbort, waitForAbortableTimeout, waitForMapEvent } from "./map-sync";
 import { preloadAndDecodeImages } from "./photo-preload";
-import { type TripStageCanvasHandle } from "../TripStageCanvas";
+import { type TripStageCanvasHandle } from "./types";
 
 export interface UseCanvasHandleArgs {
   matchedPhotos: readonly MatchedPhoto[];

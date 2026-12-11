@@ -15,8 +15,6 @@ import {
   type RenderSpecV2,
   usesWeatherMetric,
 } from "../../lib/api/types";
-import {
-} from "../../lib/geo/camera";
 import { buildElevationProfile } from "../../lib/geo/elevation-profile";
 import {
   firstDrawnStatisticsPanelIndex,
@@ -62,7 +60,7 @@ import { StatisticsHud } from "./StatisticsHud";
 import { isWebGlSupported } from "./canvas/map-sources";
 import { syncInterleavedDeckDrawingBuffer } from "./canvas/deck-sync";
 import { SvgFallbackLayer } from "./canvas/SvgFallbackLayer";
-import { type CanvasGeometryStatus, type TripTotals, type FitCameraSnapshot, type ManualCameraState } from "./canvas/types";
+import { type CanvasGeometryStatus, type TripStageCanvasHandle, type TripTotals, type FitCameraSnapshot, type ManualCameraState } from "./canvas/types";
 import { FrameLayer } from "./canvas/FrameLayer";
 import { useCanvasHandle } from "./canvas/useCanvasHandle";
 import { useSettlementLabels } from "./canvas/useSettlementLabels";
@@ -87,13 +85,7 @@ import { CinematicPhotoStop } from "./canvas/CinematicPhotoStop";
 const EMPTY_MATCHED_PHOTOS: readonly MatchedPhoto[] = [];
 const EMPTY_CLIMBS: readonly (ClimbHighlightOut | ManifestClimb)[] = [];
 
-export interface TripStageCanvasHandle {
-  waitForReady: () => Promise<void>;
-  waitForFrameSettle: (cameraChanged?: boolean) => Promise<void>;
-  redrawForLocalExport: (signal: AbortSignal, initial?: boolean) => Promise<void>;
-}
-
-export type { CanvasGeometryStatus };
+export type { CanvasGeometryStatus, TripStageCanvasHandle };
 
 export interface TripStageCanvasProps {
   stages: readonly TimelineStage[];

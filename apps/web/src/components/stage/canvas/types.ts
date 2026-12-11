@@ -57,3 +57,9 @@ export interface TripTotals {
   movingSeconds: number;
   stageCount: number;
 }
+
+export interface TripStageCanvasHandle {
+  waitForReady: () => Promise<void>;
+  waitForFrameSettle: (cameraChanged?: boolean) => Promise<void>;
+  redrawForLocalExport: (signal: AbortSignal, initial?: boolean) => Promise<void>;
+}
