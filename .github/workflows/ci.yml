@@ -223,6 +223,22 @@ jobs:
   airflow-tests:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      TEST_POSTGRES_URL: postgresql://trip:trip@127.0.0.1:5432/trip_test
+    services:
+      postgres:
+        image: postgres:17.6-bookworm
+        env:
+          POSTGRES_DB: trip_test
+          POSTGRES_USER: trip
+          POSTGRES_PASSWORD: trip
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U trip -d trip_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -233,6 +249,25 @@ jobs:
         run: uv sync --project airflow --frozen
       - name: Airflow DAG integrity & task suite
         run: make test-airflow
+      - name: Airflow Postgres tests (non-skipped)
+        shell: bash
+        run: |
+          set -euo pipefail
+          junit_xml="${RUNNER_TEMP}/pytest-airflow-postgres.xml"
+          uv run --project airflow pytest -m postgres --strict-markers -ra --junitxml="$junit_xml" airflow/tests
+          python3 -c '
+          import sys, xml.etree.ElementTree as ET
+          root = ET.parse(sys.argv[1]).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
+          total = sum(int(s.attrib.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.attrib.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.attrib.get("failures", 0)) for s in suites)
+          errors = sum(int(s.attrib.get("errors", 0)) for s in suites)
+          print(f"Airflow Postgres tests: total={total} skipped={skipped} failures={failures} errors={errors}")
+          assert total >= 1, "No Airflow Postgres tests executed"
+          assert skipped == 0, f"Airflow Postgres tests were skipped ({skipped})"
+          assert failures == 0 and errors == 0
+          ' "$junit_xml"
 
   web:
     runs-on: ubuntu-latest
