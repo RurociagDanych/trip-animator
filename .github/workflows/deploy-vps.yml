@@ -330,6 +330,18 @@ jobs:
             fail_deploy "Health check failed after 30 attempts for ${VPS_HEALTH_URL} (last HTTP status: ${last_http_code})"
           fi
 
+          echo "==> Unpausing trip_dbt_gold_pipeline"
+          gold_unpaused=false
+          for attempt in $(seq 1 10); do
+            if "${compose_cmd[@]}" exec -T airflow airflow dags unpause trip_dbt_gold_pipeline >/dev/null; then
+              gold_unpaused=true; echo "trip_dbt_gold_pipeline is unpaused."; break
+            fi
+            sleep 6
+          done
+          if [[ "$gold_unpaused" != "true" ]]; then
+            echo "Warning: could not unpause trip_dbt_gold_pipeline; run 'airflow dags unpause trip_dbt_gold_pipeline' by hand." >&2
+          fi
+
           if [[ "$PRUNE_BUILDER_CACHE" == "true" ]]; then
             echo "==> Pruning Docker BuildKit cache older than 168h"
             docker builder prune -f --filter until=168h || echo "Warning: builder cache prune failed." >&2
