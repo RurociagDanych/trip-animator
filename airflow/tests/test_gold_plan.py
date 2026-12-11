@@ -300,3 +300,9 @@ def test_a_real_silver_change_goes_before_a_schema_bump_wave(env: _Env, tmp_path
     assert planned[0] == changer
     assert len(planned) == 4
     assert set(planned[1:]) <= set(wave)
+
+
+def test_the_legacy_shared_file_stays_when_no_user_has_stage_silver(env: _Env) -> None:
+    env.h.store.put_bytes(LEGACY_SHARED_GOLD_KEY, b"legacy")
+    assert env.plan() == []
+    assert env.h.store.exists(LEGACY_SHARED_GOLD_KEY)

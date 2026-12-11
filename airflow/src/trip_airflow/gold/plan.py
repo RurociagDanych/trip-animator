@@ -48,7 +48,9 @@ def _housekeeping(
     except Exception as exc:
         logger.warning("Orphan Gold directory sweep failed: %s", type(exc).__name__)
     # A run builds only some users, so "no task failed" no longer means everyone was built.
-    everyone_built = all(uid in states and states[uid].built_at is not None for uid in fingerprints)
+    everyone_built = bool(fingerprints) and all(
+        uid in states and states[uid].built_at is not None for uid in fingerprints
+    )
     if not everyone_built:
         return
     try:
