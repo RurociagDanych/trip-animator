@@ -20,6 +20,7 @@ from trip_airflow.dbt_gold import (
     publish_gold_duckdb,
     validate_gold_marts,
 )
+from trip_airflow.gold.layout import user_gold_db_path
 from trip_airflow.ingest_worker import (
     cluster_activity_day_index,
     process_pending_ingest_jobs,
@@ -37,6 +38,7 @@ from trip_api.services import (
     stage_events_cache_key,
     stage_lod_cache_key,
 )
+from trip_object_store import gold_user_key, gold_user_prefix
 from trip_telemetry import CURRENT_ETL_VERSION
 
 if TYPE_CHECKING:
@@ -83,19 +85,25 @@ def test_incremental_dbt_gold_delta_cache_and_new_marts(
         discovered = discover_silver_parquets(db)
         assert discovered["silver_count"] == 1
 
-        run1 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+        run1 = materialize_gold_marts(
+            db, airflow_harness.store, user.id, gold_dir=airflow_harness.gold_dir
+        )
         assert run1["downloaded_count"] == 1
         assert run1["cached_count"] == 0
 
-        run2 = materialize_gold_marts(db, airflow_harness.store, gold_dir=airflow_harness.gold_dir)
+        run2 = materialize_gold_marts(
+            db, airflow_harness.store, user.id, gold_dir=airflow_harness.gold_dir
+        )
     assert run2["downloaded_count"] == 0
     assert run2["cached_count"] == 1
-    assert not object_exists(airflow_harness.store, "gold/trip_analytics.duckdb")
+    assert not object_exists(airflow_harness.store, gold_user_key(user.id))
 
-    validated = validate_gold_marts(gold_dir=airflow_harness.gold_dir, expected_stage_count=1)
+    validated = validate_gold_marts(
+        user_id=user.id, gold_dir=airflow_harness.gold_dir, expected_stage_count=1
+    )
     assert validated["validated"] is True
 
-    con = duckdb.connect(str(airflow_harness.gold_dir / "trip_analytics.duckdb"), read_only=True)
+    con = duckdb.connect(str(user_gold_db_path(airflow_harness.gold_dir, user.id)), read_only=True)
     try:
         geo_rows = con.execute(
             "SELECT stage_id, countries, primary_country FROM mart_stage_geo_context"
@@ -403,7 +411,25 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
             self.gold_get_calls = 0
             self.get_object_gold_calls = 0
             self.uploads: list[tuple[str, str, bytes, dict[str, Any]]] = []
+            self.copies: list[tuple[str, str]] = []
+            self.deletes: list[str] = []
             self.upload_error: Exception | None = None
+
+        def copy(
+            self,
+            copy_source: dict[str, Any],
+            Bucket: str,  # noqa: N803
+            Key: str,  # noqa: N803
+            **_: Any,
+        ) -> None:
+            _ = Bucket
+            self.copies.append((copy_source["Key"], Key))
+            self.objects[Key] = self.objects[copy_source["Key"]]
+
+        def delete_object(self, *, Bucket: str, Key: str) -> None:  # noqa: N803
+            _ = Bucket
+            self.deletes.append(Key)
+            self.objects.pop(Key, None)
 
         def upload_file(
             self,
@@ -415,7 +441,9 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
         ) -> None:
             if self.upload_error is not None:
                 raise self.upload_error
-            self.uploads.append((Bucket, Key, Path(Filename).read_bytes(), ExtraArgs or {}))
+            payload = Path(Filename).read_bytes()
+            self.uploads.append((Bucket, Key, payload, ExtraArgs or {}))
+            self.objects[Key] = payload
 
         def download_file(
             self,
@@ -458,64 +486,56 @@ def test_materialize_gold_marts_seeds_existing_duckdb_from_s3_in_ephemeral_conta
     fake_client = _FakeClient()
     s3_store = S3ObjectStore(bucket="trip-test", client=fake_client)
 
+    user_key = gold_user_key(user.id)
     ephemeral_gold_1 = tmp_path / "ephemeral_run_1"
     with airflow_harness.session_factory() as db:
-        res1 = materialize_gold_marts(db, s3_store, gold_dir=ephemeral_gold_1)
+        res1 = materialize_gold_marts(db, s3_store, user.id, gold_dir=ephemeral_gold_1)
     assert res1["silver_count"] == 1
     assert fake_client.gold_get_calls == 1
     assert fake_client.get_object_gold_calls == 0
     assert fake_client.uploads == []
-    built_1 = (ephemeral_gold_1 / "trip_analytics.duckdb").read_bytes()
+    built_1 = user_gold_db_path(ephemeral_gold_1, user.id).read_bytes()
 
-    published = publish_gold_duckdb(s3_store, gold_dir=ephemeral_gold_1)
-    assert published == {"published": True, "key": "gold/trip_analytics.duckdb"}
-    assert fake_client.uploads == [
-        (
-            "trip-test",
-            "gold/trip_analytics.duckdb",
-            built_1,
-            {"ContentType": "application/octet-stream"},
-        )
-    ]
+    published = publish_gold_duckdb(s3_store, user.id, gold_dir=ephemeral_gold_1)
+    assert published == {"published": True, "key": user_key}
+    assert len(fake_client.uploads) == 1
+    _, candidate_key, uploaded, _ = fake_client.uploads[0]
+    assert candidate_key.startswith(f"{gold_user_prefix(user.id)}candidates/")
+    assert uploaded == built_1
+    assert fake_client.copies == [(candidate_key, user_key)]
+    assert fake_client.deletes == [candidate_key]
+    assert fake_client.objects[user_key] == built_1
+    assert candidate_key not in fake_client.objects
 
-    fake_client.objects["gold/trip_analytics.duckdb"] = built_1
     ephemeral_gold_2 = tmp_path / "ephemeral_run_2"
     with airflow_harness.session_factory() as db:
-        res2 = materialize_gold_marts(db, s3_store, gold_dir=ephemeral_gold_2)
+        res2 = materialize_gold_marts(db, s3_store, user.id, gold_dir=ephemeral_gold_2)
     assert res2["silver_count"] == 1
     assert fake_client.gold_get_calls == 2
     assert fake_client.get_object_gold_calls == 0
-    validated = validate_gold_marts(gold_dir=ephemeral_gold_2, expected_stage_count=1)
+    validated = validate_gold_marts(
+        user_id=user.id, gold_dir=ephemeral_gold_2, expected_stage_count=1
+    )
     assert validated["validated"] is True
     assert len(fake_client.uploads) == 1
 
     fake_client.upload_error = OSError("upload refused")
     with pytest.raises(OSError, match="upload refused"):
-        publish_gold_duckdb(s3_store, gold_dir=ephemeral_gold_2)
-
-    fake_client.upload_error = None
-    fake_client.objects["custom/gold.duckdb"] = built_1
-    with airflow_harness.session_factory() as db:
-        res3 = materialize_gold_marts(
-            db, s3_store, gold_dir=tmp_path / "ephemeral_run_3", gold_key="custom/gold.duckdb"
-        )
-    assert res3["silver_count"] == 1
-    assert fake_client.gold_get_calls == 3
-    published = publish_gold_duckdb(
-        s3_store, key="custom/gold.duckdb", gold_dir=tmp_path / "ephemeral_run_3"
-    )
-    assert published == {"published": True, "key": "custom/gold.duckdb"}
-    assert fake_client.uploads[-1][1] == "custom/gold.duckdb"
+        publish_gold_duckdb(s3_store, user.id, gold_dir=ephemeral_gold_2)
+    assert fake_client.objects[user_key] == built_1
+    assert len(fake_client.deletes) == 2
 
 
 def test_publish_gold_duckdb_local_store_uploads_nothing_and_requires_file(
     airflow_harness: Any,
 ) -> None:
+    user_id = uuid.uuid4()
     with pytest.raises(FileNotFoundError):
-        publish_gold_duckdb(airflow_harness.store, gold_dir=airflow_harness.gold_dir)
-    airflow_harness.gold_dir.mkdir(parents=True, exist_ok=True)
-    (airflow_harness.gold_dir / "trip_analytics.duckdb").write_bytes(b"x")
-    assert publish_gold_duckdb(airflow_harness.store, gold_dir=airflow_harness.gold_dir) == {
-        "published": False
-    }
-    assert not object_exists(airflow_harness.store, "gold/trip_analytics.duckdb")
+        publish_gold_duckdb(airflow_harness.store, user_id, gold_dir=airflow_harness.gold_dir)
+    db_path = user_gold_db_path(airflow_harness.gold_dir, user_id)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    db_path.write_bytes(b"x")
+    assert publish_gold_duckdb(
+        airflow_harness.store, user_id, gold_dir=airflow_harness.gold_dir
+    ) == {"published": False}
+    assert not object_exists(airflow_harness.store, gold_user_key(user_id))

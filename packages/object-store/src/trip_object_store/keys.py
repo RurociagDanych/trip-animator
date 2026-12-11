@@ -6,7 +6,6 @@ import uuid
 
 # Only the migration cleanup may touch this key; reads and writes go through the per-user helpers.
 LEGACY_SHARED_GOLD_KEY = "gold/trip_analytics.duckdb"
-GOLD_DUCKDB_KEY = LEGACY_SHARED_GOLD_KEY
 _GOLD_USERS_PREFIX = "gold/users/"
 _GOLD_DB_NAME = "trip_analytics.duckdb"
 

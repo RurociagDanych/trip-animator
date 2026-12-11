@@ -12,7 +12,7 @@ from typing import Any
 
 import duckdb
 from sqlalchemy.orm import Session
-from trip_object_store import GOLD_DUCKDB_KEY, ObjectStore, S3ObjectStore
+from trip_object_store import ObjectStore, S3ObjectStore, gold_user_key
 from trip_telemetry import (
     DbtBuildError,
     SummitNamesLoader,
@@ -20,6 +20,7 @@ from trip_telemetry import (
     summit_names_loader,
 )
 
+from trip_airflow.gold.layout import user_gold_db_path, user_gold_dir, user_silver_cache_dir
 from trip_airflow.gold.publish import publish_gold_duckdb
 from trip_airflow.gold.refs import (
     SilverParquetRef,
@@ -84,14 +85,17 @@ GOLD_FULL_REFRESH_TIMEOUT_SECONDS = 1800.0
 def materialize_gold_marts(
     db: Session,
     store: ObjectStore,
+    user_id: uuid.UUID,
     *,
     gold_dir: Path | str | None = None,
     dbt_project_dir: Path | None = None,
     timeout_seconds: float = 120.0,
     summit_names: SummitNamesLoader | None = None,
-    gold_key: str = GOLD_DUCKDB_KEY,
 ) -> dict[str, Any]:
-    """Delta-stage active stage Silver GeoParquets, run incremental dbt Gold build, and swap DB.
+    """Delta-stage one user's active Silver GeoParquets, run an incremental dbt build, swap the DB.
+
+    Only stages of projects the user owns are built, into `users/{user_id}/` under the Gold
+    directory; the seed is that user's own local file or object, never another user's.
 
     The built DB is staged next to the target and validated there; only a candidate that passes
     replaces the previous DB, so a failed validation leaves the served Gold DB untouched.
@@ -101,16 +105,17 @@ def materialize_gold_marts(
     `MARKED_TRAILS_BASE_URL`, a published build or a file in it, Climbs get no Summit Names and
     the run still succeeds.
     """
-    refs = _list_active_stage_silver_refs(db)
+    refs = _list_active_stage_silver_refs(db, user_id)
     # Release the read transaction before S3 downloads and the dbt subprocess run.
     db.rollback()
     if not refs:
         raise ValueError("No Silver Parquet objects referenced by active stages")
 
     resolved_gold_dir = resolve_gold_output_dir(gold_dir)
-    resolved_gold_dir.mkdir(parents=True, exist_ok=True)
-    target_db = resolved_gold_dir / "trip_analytics.duckdb"
-    silver_cache_dir = resolved_gold_dir / ".silver_cache"
+    user_dir = user_gold_dir(resolved_gold_dir, user_id)
+    user_dir.mkdir(parents=True, exist_ok=True)
+    target_db = user_gold_db_path(resolved_gold_dir, user_id)
+    silver_cache_dir = user_silver_cache_dir(resolved_gold_dir, user_id)
 
     referenced_count = len(refs)
     downloaded, reused, refs, skipped = _sync_silver_cache_deltas(
@@ -137,7 +142,7 @@ def materialize_gold_marts(
                 seeded_existing = False
         elif isinstance(store, S3ObjectStore):
             try:
-                store.get_file(gold_key, tmp_gold_dir / "trip_analytics.duckdb")
+                store.get_file(gold_user_key(user_id), tmp_gold_dir / "trip_analytics.duckdb")
                 seeded_existing = True
             except FileNotFoundError:
                 seeded_existing = False
@@ -231,7 +236,7 @@ def materialize_gold_marts(
             chk_con.close()
 
         # Same directory as the target so os.replace stays an atomic same-filesystem rename.
-        staged_swap = resolved_gold_dir / f".trip_analytics.duckdb.tmp.{uuid.uuid4().hex}"
+        staged_swap = user_dir / f".trip_analytics.duckdb.tmp.{uuid.uuid4().hex}"
         # finally rather than except Exception: Airflow's timeout and termination exceptions
         # derive from BaseException and must not leave the candidate behind either.
         try:

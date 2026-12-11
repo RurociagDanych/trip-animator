@@ -1,0 +1,100 @@
+"""Build, validate and publish the Gold DuckDB of a single user."""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from pathlib import Path
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session, sessionmaker
+from trip_api.db import User
+from trip_telemetry import SummitNamesLoader
+
+from trip_airflow.dbt_gold import materialize_gold_marts
+from trip_airflow.gold.build_lock import user_build_lock
+from trip_airflow.gold.cleanup import delete_user_gold
+from trip_airflow.gold.publish import publish_gold_duckdb
+from trip_airflow.gold.refs import _list_active_stage_silver_refs
+from trip_airflow.gold.validate import validate_gold_marts
+from trip_airflow.runtime import AirflowRuntime
+
+logger = logging.getLogger(__name__)
+
+
+def _skipped(user_id: uuid.UUID, reason: str) -> dict[str, Any]:
+    return {"status": "skipped", "reason": reason, "user_id": str(user_id)}
+
+
+def _user_exists(session_factory: sessionmaker[Session], user_id: uuid.UUID) -> bool:
+    # A fresh transaction selecting one column, so a deletion committed meanwhile is seen.
+    with session_factory() as db:
+        return db.scalar(select(User.id).where(User.id == user_id)) is not None
+
+
+def _has_silver(session_factory: sessionmaker[Session], user_id: uuid.UUID) -> bool:
+    with session_factory() as db:
+        found = bool(_list_active_stage_silver_refs(db, user_id))
+        db.rollback()
+    return found
+
+
+def build_user_gold(
+    runtime: AirflowRuntime,
+    user_id: uuid.UUID,
+    *,
+    gold_dir: Path | str | None = None,
+    dbt_project_dir: Path | None = None,
+    summit_names: SummitNamesLoader | None = None,
+    timeout_seconds: float = 120.0,
+) -> dict[str, Any]:
+    """Materialize, validate and publish one user's Gold DuckDB; skipped results are not failures.
+
+    A user whose build lock is held elsewhere or who no longer exists is skipped. When the
+    account disappears while the build runs, the Gold just published is removed again so deleting
+    an account never leaves a Gold file behind.
+    """
+    with user_build_lock(runtime.engine, user_id) as acquired:
+        if not acquired:
+            logger.info("Skipping Gold build for user %s: another build holds the lock", user_id)
+            return _skipped(user_id, "build_in_progress")
+        if not _user_exists(runtime.session_factory, user_id):
+            logger.info("Skipping Gold build for user %s: the account no longer exists", user_id)
+            return _skipped(user_id, "user_missing")
+        if not _has_silver(runtime.session_factory, user_id):
+            logger.info("Skipping Gold build for user %s: no Silver Parquet objects", user_id)
+            return _skipped(user_id, "no_silver")
+
+        with runtime.session_factory() as db:
+            materialized = materialize_gold_marts(
+                db,
+                runtime.store,
+                user_id,
+                gold_dir=gold_dir,
+                dbt_project_dir=dbt_project_dir,
+                timeout_seconds=timeout_seconds,
+                summit_names=summit_names,
+            )
+        stage_count = int(materialized["silver_count"])
+        validate_gold_marts(user_id=user_id, gold_dir=gold_dir, expected_stage_count=stage_count)
+        published = publish_gold_duckdb(
+            runtime.store, user_id, gold_dir=gold_dir, dbt_project_dir=dbt_project_dir
+        )
+
+        if not _user_exists(runtime.session_factory, user_id):
+            logger.info(
+                "Removing Gold of user %s: the account was deleted during the build", user_id
+            )
+            delete_user_gold(runtime.store, user_id, gold_dir=gold_dir)
+            return _skipped(user_id, "user_deleted")
+
+    return {
+        "status": "success",
+        "user_id": str(user_id),
+        "stage_count": stage_count,
+        "published": bool(published.get("published")),
+        "downloaded_count": materialized["downloaded_count"],
+        "cached_count": materialized["cached_count"],
+        "skipped_count": materialized["skipped_count"],
+    }

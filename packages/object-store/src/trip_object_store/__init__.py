@@ -3,7 +3,6 @@
 from trip_object_store.base import ObjectInfo, ObjectStore
 from trip_object_store.config import ObjectStoreConfig, build_object_store, materialize
 from trip_object_store.keys import (
-    GOLD_DUCKDB_KEY,
     LEGACY_SHARED_GOLD_KEY,
     UnsafeKeyError,
     gold_user_candidate_key,
@@ -17,7 +16,6 @@ from trip_object_store.s3 import DEFAULT_TRANSFER_CONFIG, S3ObjectStore, is_not_
 
 __all__ = [
     "DEFAULT_TRANSFER_CONFIG",
-    "GOLD_DUCKDB_KEY",
     "InvalidRangeError",
     "LEGACY_SHARED_GOLD_KEY",
     "LocalObjectStore",

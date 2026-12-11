@@ -1,29 +1,25 @@
-"""Hourly Silver GeoParquet -> dbt-duckdb Gold mart pipeline DAG."""
+"""Hourly Silver GeoParquet -> dbt-duckdb Gold pipeline DAG with one Gold DuckDB per user."""
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from airflow.sdk import dag, task
-from trip_airflow.dbt_gold import (
-    discover_silver_parquets as discover_silver_parquets_fn,
-)
-from trip_airflow.dbt_gold import (
-    materialize_gold_marts as materialize_gold_marts_fn,
-)
-from trip_airflow.dbt_gold import (
-    publish_gold_duckdb as publish_gold_duckdb_fn,
-)
-from trip_airflow.dbt_gold import (
-    validate_gold_marts as validate_gold_marts_fn,
-)
+from trip_airflow.gold.cleanup import remove_legacy_shared_gold, remove_orphan_user_dirs
+from trip_airflow.gold.refs import list_users_with_silver
+from trip_airflow.gold.user_build import build_user_gold
 from trip_airflow.runtime import open_runtime
+
+# Each dbt-duckdb build needs up to about 1-2 GB and the VPS has 8 GB, so two builds run at once.
+# A task-level cap works without creating an Airflow pool by hand.
+GOLD_BUILD_PARALLELISM = 2
 
 
 @dag(
     dag_id="trip_dbt_gold_pipeline",
-    description="Materialize and validate dbt-duckdb Gold marts from Silver GeoParquet objects.",
+    description="Build, validate and publish one dbt-duckdb Gold database per user.",
     schedule="0 * * * *",
     start_date=datetime(2026, 1, 1, tzinfo=UTC),
     catchup=False,
@@ -37,36 +33,32 @@ from trip_airflow.runtime import open_runtime
 )
 def trip_dbt_gold_pipeline() -> None:
     @task
-    def discover_silver_parquets() -> dict[str, int]:
+    def sweep_orphan_gold_dirs() -> list[str]:
         with open_runtime() as rt:
             with rt.session_factory() as db:
-                return discover_silver_parquets_fn(db)
-
-    @task.short_circuit
-    def has_silver_parquets(discovery: dict[str, int]) -> bool:
-        return int(discovery.get("silver_count", 0)) > 0
+                return remove_orphan_user_dirs(db)
 
     @task
-    def materialize_gold_marts() -> dict[str, Any]:
+    def list_gold_users() -> list[str]:
         with open_runtime() as rt:
             with rt.session_factory() as db:
-                return materialize_gold_marts_fn(db, rt.store, gold_key=rt.settings.gold_s3_key)
+                return [str(user_id) for user_id in list_users_with_silver(db)]
 
-    @task
-    def validate_gold_marts(materialize_result: dict[str, Any]) -> dict[str, Any]:
-        expected = int(materialize_result["silver_count"])
-        return validate_gold_marts_fn(expected_stage_count=expected)
-
-    @task
-    def publish_gold_duckdb(_: dict[str, Any]) -> dict[str, Any]:
+    @task(max_active_tis_per_dagrun=GOLD_BUILD_PARALLELISM)
+    def build_gold_for_user(user_id: str) -> dict[str, Any]:
         with open_runtime() as rt:
-            return publish_gold_duckdb_fn(rt.store, key=rt.settings.gold_s3_key)
+            return build_user_gold(rt, uuid.UUID(user_id))
 
-    discovery = discover_silver_parquets()
-    gate = has_silver_parquets(discovery)
-    materialized = materialize_gold_marts()
-    gate >> materialized
-    publish_gold_duckdb(validate_gold_marts(materialized))
+    @task(trigger_rule="all_success")
+    def remove_legacy_shared_gold_files() -> dict[str, Any]:
+        with open_runtime() as rt:
+            return remove_legacy_shared_gold(rt.store)
+
+    swept = sweep_orphan_gold_dirs()
+    users = list_gold_users()
+    swept >> users
+    built = build_gold_for_user.expand(user_id=users)
+    built >> remove_legacy_shared_gold_files()
 
 
 trip_dbt_gold_pipeline()

@@ -14,7 +14,7 @@ from trip_telemetry import rewrite_silver_parquet_ids
 
 from trip_airflow.gold.refs import SilverParquetRef
 
-_MANIFEST_FILE = ".silver_cache_manifest.json"
+MANIFEST_FILE = ".silver_cache_manifest.json"
 _MANIFEST_FORMAT_VERSION = "v2"
 # A retire race (trim, split, delete during staging) costs one or two objects; more misses under
 # an unchanged key mean store and database disagree, so the build fails rather than publish a Gold
@@ -70,7 +70,7 @@ def _sync_silver_cache_deltas(
     do not count. Any other download error propagates.
     """
     cache_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = cache_dir / _MANIFEST_FILE
+    manifest_path = cache_dir / MANIFEST_FILE
     prev_manifest: dict[str, str] = {}
     if manifest_path.is_file():
         try:

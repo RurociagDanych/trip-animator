@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
 import duckdb
 from trip_telemetry.duckdb_queries import resolve_dbt_project_dir
 
+from trip_airflow.gold.layout import user_gold_db_path
 from trip_airflow.runtime import resolve_gold_output_dir
 
 _PARITY_TOLERANCE = 1e-6
@@ -38,11 +40,12 @@ def _gold_schema_version(db_path: Path) -> int | None:
 
 def validate_gold_marts(
     *,
+    user_id: uuid.UUID,
     gold_dir: Path | str | None = None,
     expected_stage_count: int | None = None,
 ) -> dict[str, Any]:
-    """Validate Gold DuckDB marts for existence, completeness, non-negativity, and parity."""
-    duckdb_path = resolve_gold_output_dir(gold_dir) / "trip_analytics.duckdb"
+    """Validate one user's Gold DuckDB marts for existence, completeness, non-negativity, parity."""
+    duckdb_path = user_gold_db_path(resolve_gold_output_dir(gold_dir), user_id)
     return _validate_gold_db(duckdb_path, expected_stage_count=expected_stage_count)
 
 
