@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from trip_airflow.gold import build_state
 from trip_airflow.gold.build_lock import user_build_lock
 from trip_airflow.gold.cleanup import delete_user_gold
 from trip_airflow.gold.input_fingerprint import user_gold_input_fingerprint
+from trip_airflow.gold.plan import GOLD_STALE_AFTER
 from trip_airflow.gold.publish import publish_gold_duckdb
 from trip_airflow.gold.refs import _list_active_stage_silver_refs
 from trip_airflow.gold.validate import validate_gold_marts
@@ -42,6 +44,29 @@ def _has_silver(session_factory: sessionmaker[Session], user_id: uuid.UUID) -> b
         found = bool(_list_active_stage_silver_refs(db, user_id))
         db.rollback()
     return found
+
+
+def _skip_reason(
+    runtime: AirflowRuntime, user_id: uuid.UUID, fingerprint: str | None, now: datetime
+) -> str | None:
+    """Tell why a task that waited for a slot must not build, or None when it should.
+
+    A second run may have planned the user while the first task was still queued; the state row
+    written meanwhile (a lease, a backoff or a finished build) is the only record of that.
+    """
+    state = build_state.read_build_state(runtime.session_factory, user_id)
+    if state is None:
+        return None
+    if state.next_attempt_at is not None and state.next_attempt_at > now:
+        return "not_due"
+    if (
+        fingerprint is not None
+        and state.built_input_fingerprint == fingerprint
+        and state.built_at is not None
+        and state.built_at > now - GOLD_STALE_AFTER
+    ):
+        return "up_to_date"
+    return None
 
 
 def _remove_gold_if_user_gone(
@@ -121,6 +146,10 @@ def build_user_gold(
             return {**_skipped(user_id, "no_silver"), "gold_removed": True}
 
         attempt_at = build_state.utcnow()
+        reason = _skip_reason(runtime, user_id, fingerprint, attempt_at)
+        if reason is not None:
+            logger.info("Skipping Gold build for user %s: %s", user_id, reason)
+            return _skipped(user_id, reason)
         try:
             build_state.record_attempt_start(runtime.session_factory, user_id, attempt_at)
         except (IntegrityError, StaleDataError) as exc:

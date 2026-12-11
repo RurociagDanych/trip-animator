@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session, sessionmaker
 from trip_api.gold_build_state import GoldBuildState
 
@@ -27,6 +28,39 @@ def utcnow() -> datetime:
 def backoff_delay(consecutive_failures: int) -> timedelta:
     """Wait after the n-th consecutive failure: 2, 4, 8, ... minutes, capped at an hour."""
     return min(timedelta(minutes=2**consecutive_failures), GOLD_BACKOFF_MAX)
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    """Attach UTC to naive datetimes, which SQLite returns; Postgres returns aware ones."""
+    if value is not None and value.tzinfo is None:
+        return value.replace(tzinfo=UTC)
+    return value
+
+
+@dataclass(frozen=True)
+class BuildStateSnapshot:
+    """Plain copy of a state row, safe to use after its transaction ended."""
+
+    built_input_fingerprint: str | None
+    built_at: datetime | None
+    next_attempt_at: datetime | None
+
+
+def read_build_state(
+    session_factory: sessionmaker[Session], user_id: uuid.UUID
+) -> BuildStateSnapshot | None:
+    """Read a user's state row in a fresh transaction, or None when there is none."""
+    with session_factory() as db:
+        row = db.execute(
+            select(
+                GoldBuildState.built_input_fingerprint,
+                GoldBuildState.built_at,
+                GoldBuildState.next_attempt_at,
+            ).where(GoldBuildState.user_id == user_id)
+        ).one_or_none()
+    if row is None:
+        return None
+    return BuildStateSnapshot(row[0], as_utc(row[1]), as_utc(row[2]))
 
 
 def _get_or_create(db: Session, user_id: uuid.UUID) -> GoldBuildState:

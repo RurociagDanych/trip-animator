@@ -66,6 +66,52 @@ def test_silver_arriving_during_the_no_silver_cleanup_is_planned_again(
     assert env.plan(NOW + timedelta(minutes=1)) == [alice]
 
 
+def test_an_overlapping_run_does_not_build_an_up_to_date_user_again(
+    env: _Env, fake_dbt: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(build_state, "utcnow", lambda: NOW)
+    alice = env.user()
+    assert alice in env.plan(NOW)
+    assert alice in env.plan(NOW + timedelta(minutes=1))
+    first = _build(env, alice)
+    second = _build(env, alice)
+    assert first["status"] == "success"
+    assert (second["status"], second["reason"]) == ("skipped", "up_to_date")
+    assert len(fake_dbt) == 1
+
+
+def test_a_build_older_than_a_day_is_not_skipped_as_up_to_date(
+    env: _Env, fake_dbt: list[int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    alice = env.user()
+    monkeypatch.setattr(build_state, "utcnow", lambda: NOW - timedelta(hours=25))
+    assert _build(env, alice)["status"] == "success"
+    monkeypatch.setattr(build_state, "utcnow", lambda: NOW)
+    assert _build(env, alice)["status"] == "success"
+    assert len(fake_dbt) == 2
+
+
+def test_a_queued_duplicate_task_respects_the_failure_backoff(
+    env: _Env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(build_state, "utcnow", lambda: NOW)
+    alice = env.user()
+    calls: list[int] = []
+
+    def _boom(*_: Any, **__: Any) -> dict[str, Any]:
+        calls.append(1)
+        raise RuntimeError("dbt failed")
+
+    monkeypatch.setattr("trip_airflow.dbt_gold.run_dbt_gold_build", _boom)
+    assert alice in env.plan(NOW)
+    assert alice in env.plan(NOW + timedelta(minutes=1))
+    with pytest.raises(RuntimeError):
+        _build(env, alice)
+    second = _build(env, alice)
+    assert (second["status"], second["reason"]) == ("skipped", "not_due")
+    assert len(calls) == 1
+
+
 def test_a_first_partial_build_opens_the_legacy_gate(
     env: _Env, fake_dbt: list[int], monkeypatch: pytest.MonkeyPatch
 ) -> None:

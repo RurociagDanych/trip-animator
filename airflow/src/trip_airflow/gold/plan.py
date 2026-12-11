@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from trip_api.gold_build_state import GoldBuildState
 from trip_object_store import ObjectStore
 
+from trip_airflow.gold.build_state import as_utc
 from trip_airflow.gold.cleanup import remove_legacy_shared_gold, remove_orphan_user_dirs
 from trip_airflow.gold.input_fingerprint import all_gold_input_fingerprints
 
@@ -46,13 +47,6 @@ def _load_states(db: Session) -> dict[uuid.UUID, _BuildState]:
         )
     ).all()
     return {row[0]: _BuildState(*row[1:]) for row in rows}
-
-
-def _as_utc(value: datetime | None) -> datetime | None:
-    # SQLite returns naive datetimes; Postgres returns aware ones.
-    if value is not None and value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value
 
 
 def _schema_prefix(fingerprint: str) -> str:
@@ -108,12 +102,12 @@ def plan_gold_builds(
     stale: list[tuple[datetime, uuid.UUID]] = []
     for user_id, existing in states.items():
         if user_id not in fingerprints:
-            changed.append((1, _as_utc(existing.last_attempt_at) or _EPOCH, user_id))
+            changed.append((1, as_utc(existing.last_attempt_at) or _EPOCH, user_id))
     for user_id, fingerprint in fingerprints.items():
         state = states.get(user_id)
-        built_at = _as_utc(state.built_at) if state is not None else None
+        built_at = as_utc(state.built_at) if state is not None else None
         if state is None or state.built_input_fingerprint != fingerprint or built_at is None:
-            last_attempt = _as_utc(state.last_attempt_at) if state is not None else None
+            last_attempt = as_utc(state.last_attempt_at) if state is not None else None
             built = state.built_input_fingerprint if state is not None else None
             real_change = (
                 built is not None
@@ -126,7 +120,7 @@ def plan_gold_builds(
 
     def _eligible(user_id: uuid.UUID) -> bool:
         state = states.get(user_id)
-        next_attempt = _as_utc(state.next_attempt_at) if state is not None else None
+        next_attempt = as_utc(state.next_attempt_at) if state is not None else None
         return next_attempt is None or next_attempt <= now
 
     ordered = [uid for _, _, uid in sorted(changed) if _eligible(uid)]
