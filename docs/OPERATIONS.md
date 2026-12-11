@@ -13,6 +13,7 @@ Sections:
 - Weather Sync
 - Quotas, scaling, and VPS backups
 - Marked Trails build in Airflow (under Apache Airflow 3 Orchestration)
+- Gold per user: migration and dbt start-up
 
 Deployment, integration and maintenance notes for self-hosting Trip Animator.
 
@@ -376,5 +377,20 @@ Terraform fails the plan when the memory is not a valid Fargate size for the CPU
 Cost: about 0.24 USD per running hour in us-east-1 (4 vCPU, 16 GB, 30 GB of extra ephemeral storage and one public IPv4 address, at the AWS Price List prices of 2026-11-28), so a 2 to 4 hour Europe run costs about 0.48 to 0.97 USD, and the estimated 35 to 55 minutes of the Summit Names step add about 0.14 to 0.22 USD. Fargate has no free tier. A stopped task is not billed.
 
 Rollback to the VPS: set `MARKED_TRAILS_BUILD_BACKEND` to `local` (or remove its value) in `.env`, recreate the Airflow service, and keep at least 24 GiB free in `marked_trails_work` as described above. The Terraform resources can stay: idle, they cost only the ECR image storage (five images are kept) and the log group; set `marked_trails_builder_enabled = false` and apply to remove them. After any interrupted run check `aws ecs list-tasks --cluster <cluster>`; a task that is still running can be stopped with `aws ecs stop-task --cluster <cluster> --task <task arn> --reason "stopped by operator"`, and the next run stops it by itself.
+
+### Gold per user: migration and dbt start-up
+
+Migration from the shared `trip_analytics.duckdb`:
+
+1. Deploy the release (API and Airflow together). The API reads only `GOLD_OUTPUT_DIR/users/{user_id}/trip_analytics.duckdb` or, on S3, `gold/users/{user_id}/trip_analytics.duckdb`.
+2. Trigger `trip_dbt_gold_pipeline` once instead of waiting for the next hour. Every user with Silver data gets a mapped task. The first run for a user is a full build (no seed exists), which uses the long full-refresh timeout.
+3. Check the result: one `users/{user_id}/trip_analytics.duckdb` per user under `GOLD_OUTPUT_DIR`, one `gold/users/{user_id}/trip_analytics.duckdb` object per user on S3, and no failed mapped task. A failed user is retried by the next hourly run and does not affect the others.
+4. After every mapped task succeeded, the last task `remove_legacy_shared_gold_files` deletes the shared `gold/trip_analytics.duckdb` object, the shared local `trip_analytics.duckdb` and the shared `.silver_cache` in `GOLD_OUTPUT_DIR`. It runs again on every later run and does nothing once they are gone. If any user failed, the shared files stay until a run succeeds for everyone.
+
+Until a user's first per-user build has finished, the API finds no Gold file for that user. `GET /api/v1/analytics/career` still returns its totals, year and activity buckets from PostgreSQL but `countries_visited` is empty, and `GET /api/v1/analytics/heatmap` returns no hex cells; there is no fallback to the shared file. The shared file is no longer read after the deploy.
+
+dbt start-up. Every user build starts its own dbt process, so the fixed cost of one invocation is paid per user and per hourly run. Local fixture measurement (the deterministic CI Silver fixture of `make dbt-build`: one user, two stages, 43 points, dbt-duckdb 1.12 on a development machine; not production data): `dbt ls`, which parses the project and runs nothing, took 3.0 to 3.1 s after a 5.3 s cold first call; a full `dbt build` into a new file took 5.1 s; an incremental `dbt build` with no changed stage took 5.0 to 5.4 s. Method: `time` around each `uv run dbt ...` call with the `--project-dir dbt --profiles-dir dbt --vars` arguments of the CI step, three repetitions, no other load. Of a few seconds per user, most is fixed start-up, so the hourly run cost grows with the number of users, bounded by the two parallel builds.
+
+Post-deploy step: measure one user with all current data. Pick the user with the most stages, run `trip_dbt_gold_pipeline`, and record from the Airflow task log the duration of that user's mapped task for a full build (first run) and for an incremental build (second run), together with the user's stage count and the number of users, in this section.
 
 See [SECURITY.md](../SECURITY.md) before exposing a deployment to a network.
