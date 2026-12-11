@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from airflow.task.priority_strategy import _AbsolutePriorityWeightStrategy
 
 pytest.importorskip("airflow")
 
@@ -57,26 +58,30 @@ def test_dag_schedules_tasks_edges_and_zero_secret_literals(
     dagbag = _load_dagbag(tmp_path, monkeypatch)
 
     gold_dag = dagbag.dags["trip_dbt_gold_pipeline"]
-    assert str(gold_dag.schedule) == "0 * * * *"
+    assert str(gold_dag.schedule) == "* * * * *"
+    assert gold_dag.is_paused_upon_creation is False
+    assert gold_dag.max_active_runs == 1
     assert set(gold_dag.tags) == {"trip-animator", "medallion", "dbt", "gold"}
-    assert set(gold_dag.task_ids) == {
-        "sweep_orphan_gold_dirs",
-        "list_gold_users",
-        "build_gold_for_user",
-        "remove_legacy_shared_gold_files",
-    }
-    assert gold_dag.get_task("sweep_orphan_gold_dirs").downstream_task_ids == {"list_gold_users"}
-    assert gold_dag.get_task("list_gold_users").downstream_task_ids == {"build_gold_for_user"}
+    assert set(gold_dag.task_ids) == {"plan_gold_builds", "build_gold_for_user"}
+    plan_task = gold_dag.get_task("plan_gold_builds")
+    assert plan_task.downstream_task_ids == {"build_gold_for_user"}
+    assert plan_task.execution_timeout == timedelta(minutes=2)
+    assert plan_task.retries == 0
     build_task = gold_dag.get_task("build_gold_for_user")
-    assert build_task.downstream_task_ids == {"remove_legacy_shared_gold_files"}
+    assert build_task.downstream_task_ids == set()
     assert build_task.max_active_tis_per_dagrun == 2
+    assert build_task.execution_timeout == timedelta(minutes=45)
+    assert build_task.retries == 0
     assert build_task.is_mapped
-    legacy_task = gold_dag.get_task("remove_legacy_shared_gold_files")
-    assert legacy_task.trigger_rule == "none_failed"
 
     strava_dag = dagbag.dags["trip_strava_incremental_sync"]
     assert str(strava_dag.schedule) == "* * * * *"
     assert strava_dag.is_paused_upon_creation is False
+    assert strava_dag.get_task("schedule_and_process_vault_syncs").priority_weight == 10
+    assert isinstance(
+        strava_dag.get_task("schedule_and_process_vault_syncs").weight_rule,
+        _AbsolutePriorityWeightStrategy,
+    )
     assert set(strava_dag.tags) == {"trip-animator", "strava", "vault"}
     assert set(strava_dag.task_ids) == {"schedule_and_process_vault_syncs"}
     serialized = SerializedDAG.to_dict(strava_dag)

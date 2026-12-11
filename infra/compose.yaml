@@ -455,7 +455,7 @@ services:
       TRIP_SUMMIT_NAMES_CACHE_DIR: /data/summit-names/airflow
       TRIP_DBT_PROJECT_DIR: /app/dbt
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      # A Marked Trails build holds one slot for hours; two more keep the minutely Strava sync and the hourly dbt run going.
+      # A Marked Trails build holds one slot for hours; two more keep the minutely Strava sync and the minutely Gold planner and builds going.
       AIRFLOW__CORE__PARALLELISM: "3"
       AIRFLOW__CORE__DAGS_FOLDER: /app/airflow/dags
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
