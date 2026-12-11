@@ -50,6 +50,10 @@ _Avoid_: Session sync, page-load sync
 The per-user rolling hourly allowance limiting how many times a user may manually start a Strava Activity Library synchronization.
 _Avoid_: Strava rate limit (the upstream provider quota), API throttle
 
+**Gold Input Fingerprint**:
+A digest of the stage Silver references a user's Gold build reads (project id, stage id and Silver object key of every stage with Silver) plus the Gold schema version. A user's Gold is rebuilt when it differs from the value stored with the last build.
+_Avoid_: fingerprint (alone: Weather Sync and Library reuse verification use other fingerprints)
+
 ## Trip Playback
 
 **Cinematic Photo Stop**:

@@ -77,7 +77,7 @@ def _seeded_db_problem(db_path: Path) -> str | None:
     return None
 
 
-# A full build covers every stage, unlike the hourly delta, and must not time out forever
+# A full build covers every stage, unlike the incremental delta, and must not time out forever
 # while the API serves the Gold-unavailable result for a stale schema version.
 GOLD_FULL_REFRESH_TIMEOUT_SECONDS = 1800.0
 
