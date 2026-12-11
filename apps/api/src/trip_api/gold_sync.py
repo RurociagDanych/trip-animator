@@ -1,4 +1,4 @@
-"""Synchronize Gold DuckDB analytics database from S3 to local ephemeral storage."""
+"""Synchronize one user's Gold DuckDB from S3 to local ephemeral storage."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from typing import Any
 
 import duckdb
 from botocore.exceptions import ClientError
-from trip_object_store import ObjectStore, S3ObjectStore, is_not_found_error
+from trip_object_store import ObjectStore, S3ObjectStore, gold_user_key, is_not_found_error
 
 from trip_api.config import Settings
 
@@ -28,14 +28,42 @@ class _GoldSyncState:
     cached_etag: str | None
 
 
-_sync_lock = threading.Lock()
-_sync_states: dict[tuple[str, str, Path], _GoldSyncState] = {}
+# The registry lock only guards the two dicts; downloads run under the per-user lock so a slow
+# download for one user never delays another user.
+_registry_lock = threading.Lock()
+_user_locks: dict[uuid.UUID, threading.Lock] = {}
+_sync_states: dict[tuple[str, uuid.UUID, Path], _GoldSyncState] = {}
 
 
 def reset_gold_sync_cache() -> None:
     """Clear in-process Gold DuckDB ETag/TTL sync state (intended for tests)."""
-    with _sync_lock:
+    with _registry_lock:
         _sync_states.clear()
+        _user_locks.clear()
+
+
+def _user_lock(user_id: uuid.UUID) -> threading.Lock:
+    with _registry_lock:
+        return _user_locks.setdefault(user_id, threading.Lock())
+
+
+def gold_local_path(settings: Settings, user_id: uuid.UUID) -> Path:
+    """Return the local Gold DuckDB path of one user; the id is typed so no input forms a path."""
+    if not isinstance(user_id, uuid.UUID):
+        raise TypeError(f"user_id must be a uuid.UUID, got {type(user_id).__name__}")
+    return Path(settings.gold_output_dir) / "users" / str(user_id) / "trip_analytics.duckdb"
+
+
+def _nearest_existing_dir(path: Path) -> Path | None:
+    for candidate in (path, *path.parents):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _set_state(key: tuple[str, uuid.UUID, Path], checked: float, etag: str | None) -> None:
+    with _registry_lock:
+        _sync_states[key] = _GoldSyncState(last_check_mono=checked, cached_etag=etag)
 
 
 def _write_stream_to_file(body_stream: Any, dest_path: Path) -> None:
@@ -51,9 +79,13 @@ def _write_stream_to_file(body_stream: Any, dest_path: Path) -> None:
                 fh.write(data)
 
 
-def ensure_local_gold_duckdb(store: ObjectStore, settings: Settings) -> Path:
-    """Return path to local Gold DuckDB, syncing from S3 on ETag changes when configured."""
-    target_path = Path(settings.gold_output_dir) / "trip_analytics.duckdb"
+def ensure_local_gold_duckdb(store: ObjectStore, settings: Settings, user_id: uuid.UUID) -> Path:
+    """Return the local Gold DuckDB path of `user_id`, syncing that user's object on ETag changes.
+
+    The file and object key derive only from `user_id`, so no call can open another user's Gold.
+    """
+    target_path = gold_local_path(settings, user_id)
+    object_key = gold_user_key(user_id)
     if settings.object_store_backend != "s3":
         return target_path
 
@@ -66,15 +98,17 @@ def ensure_local_gold_duckdb(store: ObjectStore, settings: Settings) -> Path:
         s3_client = store.client
         s3_bucket = store.bucket
 
-    if target_path.parent.exists() and not os.access(target_path.parent, os.W_OK):
+    existing_dir = _nearest_existing_dir(target_path.parent)
+    if existing_dir is not None and not os.access(existing_dir, os.W_OK):
         # Preserve read-only shared volume mounts (e.g., Docker Compose gold_data:/data/gold:ro).
         return target_path
 
-    cache_key = (str(s3_bucket), settings.gold_s3_key, target_path)
+    cache_key = (str(s3_bucket), user_id, target_path)
 
-    with _sync_lock:
+    with _user_lock(user_id):
         now = time.monotonic()
-        state = _sync_states.get(cache_key)
+        with _registry_lock:
+            state = _sync_states.get(cache_key)
         if (
             target_path.is_file()
             and settings.gold_sync_interval_s > 0.0
@@ -84,13 +118,10 @@ def ensure_local_gold_duckdb(store: ObjectStore, settings: Settings) -> Path:
             return target_path
 
         try:
-            head = s3_client.head_object(Bucket=str(s3_bucket), Key=settings.gold_s3_key)
+            head = s3_client.head_object(Bucket=str(s3_bucket), Key=object_key)
         except ClientError as exc:
             if is_not_found_error(exc):
-                _sync_states[cache_key] = _GoldSyncState(
-                    last_check_mono=time.monotonic(),
-                    cached_etag=None,
-                )
+                _set_state(cache_key, time.monotonic(), None)
                 return target_path
             logger.warning(
                 "Gold DuckDB S3 head_object failed (%s); using local path if present",
@@ -118,7 +149,7 @@ def ensure_local_gold_duckdb(store: ObjectStore, settings: Settings) -> Path:
         tmp_path = target_path.parent / f".trip_analytics.duckdb.tmp.{uuid.uuid4().hex}"
         body_stream: Any = None
         try:
-            resp = s3_client.get_object(Bucket=str(s3_bucket), Key=settings.gold_s3_key)
+            resp = s3_client.get_object(Bucket=str(s3_bucket), Key=object_key)
             body_stream = resp["Body"]
             _write_stream_to_file(body_stream, tmp_path)
 
@@ -130,16 +161,10 @@ def ensure_local_gold_duckdb(store: ObjectStore, settings: Settings) -> Path:
 
             os.replace(tmp_path, target_path)
             resolved_etag = remote_etag or (str(resp.get("ETag") or "").strip() or None)
-            _sync_states[cache_key] = _GoldSyncState(
-                last_check_mono=time.monotonic(),
-                cached_etag=resolved_etag,
-            )
+            _set_state(cache_key, time.monotonic(), resolved_etag)
         except ClientError as exc:
             if is_not_found_error(exc):
-                _sync_states[cache_key] = _GoldSyncState(
-                    last_check_mono=time.monotonic(),
-                    cached_etag=None,
-                )
+                _set_state(cache_key, time.monotonic(), None)
             else:
                 logger.warning(
                     "Gold DuckDB S3 get_object failed (%s); serving stale local file if present",

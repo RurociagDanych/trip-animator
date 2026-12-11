@@ -16,6 +16,7 @@ from sqlalchemy import case, delete, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
+from trip_object_store import gold_user_prefix
 
 from trip_api.config import Settings
 from trip_api.db import (
@@ -1476,6 +1477,7 @@ async def delete_account(
             logger.warning("Failed to delete object key %s during account cleanup", obj_key)
     for project_id in cleanup.silver_project_ids:
         await asyncio.to_thread(delete_objects_by_prefix, store, f"silver/{project_id}/")
+    await asyncio.to_thread(delete_objects_by_prefix, store, gold_user_prefix(user_id))
 
     resp = Response(status_code=204)
     resp.delete_cookie(

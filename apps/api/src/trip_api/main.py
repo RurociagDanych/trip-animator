@@ -33,7 +33,6 @@ from trip_api.db import (
     create_db_engine,
     create_session_factory,
 )
-from trip_api.gold_sync import ensure_local_gold_duckdb
 from trip_api.http_metrics import HttpMetrics
 from trip_api.reaper import build_object_store
 from trip_api.remote_renders import process_remote_renders_once
@@ -121,11 +120,6 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
-        if cfg.object_store_backend == "s3":
-            try:
-                await asyncio.to_thread(ensure_local_gold_duckdb, store, cfg)
-            except Exception as exc:
-                logger.warning("Startup Gold DuckDB sync skipped: %s", type(exc).__name__)
         try:
             await asyncio.to_thread(current_summit_names, cfg)
         except Exception as exc:
