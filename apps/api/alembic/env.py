@@ -4,6 +4,7 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 from trip_api.db import Base
+from trip_api.gold_build_state import GoldBuildState  # noqa: F401  # registers build-state metadata
 from trip_api.library_view import LibraryView  # noqa: F401  # registers saved-view metadata
 
 config = context.config

@@ -46,7 +46,7 @@ flowchart TB
 
     subgraph Jobs["Background Jobs"]
         Ingest["Ingest Worker (Strava webhook IngestJobs, Weather Sync, retention reaper)"]
-        Airflow["Airflow 3 (Strava sync, hourly dbt Gold, maintenance, Marked Trails build)"]
+        Airflow["Airflow 3 (Strava sync, per-user dbt Gold, maintenance, Marked Trails build)"]
     end
 
     subgraph RenderTier["Async Render Tier"]

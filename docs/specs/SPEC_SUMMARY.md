@@ -10,6 +10,7 @@ Sections:
 - Activity Library
 - Activity Weather
 - Cinematic Photos
+- Gold rebuild after Silver changes
 - Marked Trails
 - Observability
 - Public Launch and Credits
@@ -78,6 +79,19 @@ Status: shipped (`cinematic_stop` photo card style, 100 photos per project).
 - Photos close in marker travel time form one group with one zoom-in; the gap is `photo_group_gap_seconds` (default 1.0, range 0 to 180), compared with the preceding photo in route order.
 - The base duration setting excludes photo holds. The film length is not capped by the 180 second duration limit and nothing is truncated silently; the worker probes the real frame count before chunking.
 - A preview shortens only the journey, so preview and export group the same photos.
+
+## Gold rebuild after Silver changes
+
+Status: shipped.
+
+- Gold is rebuilt per user when that user's Gold Input Fingerprint changes, not when a writer says so. One mechanism covers every stage Silver writer in the API and in Airflow, present and future, without Airflow credentials in the API.
+- The fingerprint covers `(project_id, stage_id, silver_object_key)` of every stage with Silver, plus `gold_schema_version`, so a schema bump rebuilds every user. It is read after the build lock is taken and before the build reads its Silver references, so a write during a build leaves a mismatch and costs one follow-up build, never a missed change.
+- Invariant: stage Silver objects are immutable. A content change (trim, split, replay) writes a new key and a new stage gets a new id, so the key is enough and no content column is needed. The 24 h staleness rule is the net for a future writer that breaks the invariant.
+- `trip_dbt_gold_pipeline` runs every minute with `max_active_runs=2` (a controller decision after a heavy review, so one slow build does not block follow-ups of other users): one planner task, then one build per planned user (two at a time across runs, `max_active_tis_per_dag=2`). A started build holds a lease of the 45 minute task timeout in `gold_build_state.next_attempt_at`, so a later run does not plan it while the lease runs. A mapped task that waited for a slot re-reads the state row under the advisory lock and skips with `not_due` or `up_to_date` when another run already built or failed the user. A run plans at most 4 users, changed users first, then at most 2 users whose last build is older than 24 h. There is no quiet period, so a bulk import that commits stages over several minutes can cause one incremental build per minute for that user.
+- Failures back off per user by `min(2^n, 60)` minutes, recorded when an attempt starts so a killed build counts as failed. A Silver change during backoff does not bypass it.
+- A user left with no stage Silver has their Gold removed within about a minute, and the state row too unless the user still has a fingerprint (only blank Silver keys), in which case the row is kept marked as built. The legacy shared Gold file is removed once every user with Silver has a completed build (a partial build counts), and the planner checks for it with one S3 HEAD every minute afterwards.
+- Only stage Silver counts. A Strava import that only adds Vault (Library) activities changes no Gold input and triggers no build.
+- The owner asked for Gold rebuilds right after new Silver. The change-detection mechanism (a fingerprint instead of an Asset or an explicit trigger), the 24 h per-user staleness rule in place of the hourly safety net, and the decoupling of overlapping DAG runs are controller decisions taken after a heavy review, not owner decisions.
 
 ## Marked Trails
 

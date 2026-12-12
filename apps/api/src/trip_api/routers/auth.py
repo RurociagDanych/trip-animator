@@ -57,6 +57,7 @@ from trip_api.email import (
     send_password_reset_email,
     send_verification_email,
 )
+from trip_api.gold_build_state import GoldBuildState
 from trip_api.gold_sync import forget_local_gold
 from trip_api.google_oidc import (
     GOOGLE_OIDC_COOKIE_NAME,
@@ -1385,6 +1386,7 @@ def _delete_account_records(
             delete(CreditVoucherRedemption).where(CreditVoucherRedemption.user_id == user_id)
         )
         db.execute(delete(LibraryView).where(LibraryView.user_id == user_id))
+        db.execute(delete(GoldBuildState).where(GoldBuildState.user_id == user_id))
         db.execute(delete(VaultActivityTile).where(VaultActivityTile.user_id == user_id))
         db.execute(delete(VaultActivity).where(VaultActivity.user_id == user_id))
         db.execute(delete(VaultSyncState).where(VaultSyncState.user_id == user_id))

@@ -29,6 +29,7 @@ from trip_api.db import (
     VaultManualSyncCharge,
     VaultSyncState,
 )
+from trip_api.gold_build_state import GoldBuildState
 from trip_api.library_view import LibraryView
 from trip_api.security import encrypt_secret
 from trip_api.services import (
@@ -914,6 +915,8 @@ def test_delete_account_cleans_chunked_manifest_remote_backend_and_library_views
         )
         db.add(VaultManualSyncCharge(user_id=user.id, created_at=datetime.now(UTC)))
         db.add(VaultManualSyncCharge(user_id=other_user.id, created_at=datetime.now(UTC)))
+        db.add(GoldBuildState(user_id=user.id, built_input_fingerprint="g1:1:abc"))
+        db.add(GoldBuildState(user_id=other_user.id, built_input_fingerprint="g1:1:def"))
         db.commit()
 
     harness.store.put_bytes(manifest_key, b"{}")
@@ -939,6 +942,8 @@ def test_delete_account_cleans_chunked_manifest_remote_backend_and_library_views
         harness.store.get_bytes(chunk_key)
     with harness.session_factory() as db:
         assert db.scalars(select(LibraryView).where(LibraryView.user_id == user.id)).all() == []
+        assert db.get(GoldBuildState, user.id) is None
+        assert db.get(GoldBuildState, other_user.id) is not None
         assert (
             db.scalars(
                 select(VaultManualSyncCharge).where(VaultManualSyncCharge.user_id == user.id)

@@ -21,8 +21,9 @@ from trip_airflow.vault_sync_scheduler import discover_queue_and_process_vault_s
     default_args={"owner": "trip-animator", "retries": 1},
 )
 def trip_strava_incremental_sync() -> None:
-    # A hung run would block the next minute runs (max_active_runs=1), so cap it.
-    @task(execution_timeout=timedelta(minutes=5))
+    # A hung run would block the next minute runs (max_active_runs=1), so cap it. The absolute
+    # weight wins a free slot over Gold builds while a Marked Trails build holds one of three.
+    @task(execution_timeout=timedelta(minutes=5), priority_weight=10, weight_rule="absolute")
     def schedule_and_process_vault_syncs() -> dict[str, int]:
         with open_runtime() as runtime:
             return discover_queue_and_process_vault_syncs(
